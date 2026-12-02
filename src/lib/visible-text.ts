@@ -22,17 +22,32 @@ function marker(character: string): string {
 }
 
 export function visibleText(value: string, maxLength = 4096): string {
+  if (maxLength <= 0) return "";
   let shown = "";
+  let consumedUtf16 = 0;
   // for...of walks code points, so astral characters (tags, variation selectors supplement) are handled whole.
+  // Stop as soon as maxLength is reached so a multi-megabyte metadata value cannot freeze the webview (W2).
   for (const character of value) {
-    shown += isHidden(character) ? marker(character) : character;
+    const piece = isHidden(character) ? marker(character) : character;
+    if (shown.length + piece.length > maxLength) {
+      if (shown.length === 0) {
+        shown = piece.slice(0, maxLength);
+      }
+      const remaining = value.length - consumedUtf16;
+      return `${shown}... (${remaining} more characters)`;
+    }
+    shown += piece;
+    consumedUtf16 += character.length;
   }
-  return shown.length > maxLength ? `${shown.slice(0, maxLength)}... (${shown.length - maxLength} more characters)` : shown;
+  return shown;
 }
 
-export function hasHiddenCharacters(value: string): boolean {
+export function hasHiddenCharacters(value: string, maxScan = 65_536): boolean {
+  let scanned = 0;
   for (const character of value) {
     if (isHidden(character)) return true;
+    scanned += character.length;
+    if (scanned >= maxScan) return false;
   }
   return false;
 }

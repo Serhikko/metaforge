@@ -281,17 +281,17 @@ metaforge/
   - [x] Install Rust (`rust-toolchain.toml` ≥ 1.99) + MSVC Build Tools; add `scripts/fetch-exiftool.ps1` (pinned SHA-256)
   - [x] Scaffold Tauri v2 (2.x pinned) + React + TypeScript + Tailwind + shadcn/ui + local fonts + `THIRD-PARTY-NOTICES`
   - [x] Implement `FileRegistry` (opaque 128-bit `FileId`, native `DragDrop` + Rust dialog ingress), `AppManifest::commands` capabilities, strict CSP, `incognito: true`, `on_navigation` guard
-  - [x] Add GitHub Actions CI (`windows-latest`: `fmt`, `clippy -D warnings`, `cargo test`, `cargo-deny`, `tsc`, `npm run build`) — written, not yet run (no GitHub remote)
+  - [x] Add GitHub Actions CI (`windows-latest`: `fmt`, `clippy -D warnings`, `cargo test`, `cargo-deny`, `tsc`, `npm run build`)
   - [x] **M1 Exit Gate:** `npm run tauri dev` boots with ExifTool `-ver` probe; the built app makes no network requests of its own and loads nothing remote, with WebView2's required diagnostic connection as the only, disclosed exception (ADR-015); CI green.
     - [x] `tauri dev` boots; startup probe reports ExifTool 13.64 from the bundled resources; `tauri dev` copies resources next to the debug exe
     - [x] All local checks pass; `scripts/check-webview.ps1` passes 18/18 on the release build (CSP, IPC capability gating, navigation guard)
     - [x] Outbound check: `scripts/check-network.ps1` (NetLog + process-tree TCP/UDP) passes on the release build, with the ADR-015 connection as the only accepted endpoint; it fails as intended on a forced `example.com` request
     - [x] CI green on GitHub (private repository; first green run 2026-12-02 after the lockfile moved off a yanked crate)
-- [ ] **M2 — Safety Layer & Timestamp Rule Engine (Rust + Tests)**
-  - [ ] Implement `safety/replace.rs` (`ReplaceFileW`, fallback, read-only & hard-link checks, `Zone.Identifier` carry/inspect, Controlled Folder Access mapping)
-  - [ ] Implement `safety/staging.rs` (same-volume temp staging, free-space check, startup orphan sweep)
-  - [ ] Implement `engines/timestamps/` (`TypedTime`, no-atime read, `fs::set_times`, volume FS & cloud-folder detection, per-producer precision + explanation rule engine)
-  - [ ] **M2 Exit Gate:** Automated NTFS tests covering the entire `F1` replace matrix, tunneling isolation, 100 ns round-trip, and table-tested timestamp explanation rules.
+- [x] **M2 — Safety Layer & Timestamp Rule Engine (Rust + Tests)** (completed 2026-12-02)
+  - [x] Implement `safety/replace.rs` (`ReplaceFileW`, fallback, read-only & hard-link checks, `Zone.Identifier` carry/inspect, Controlled Folder Access mapping)
+  - [x] Implement `safety/staging.rs` (same-volume temp staging, free-space check, startup orphan sweep)
+  - [x] Implement `engines/timestamps/` (`TypedTime`, no-atime read, `set_os_timestamps`, volume FS & cloud-folder detection, per-producer precision + explanation rule engine)
+  - [x] **M2 Exit Gate:** Automated NTFS tests covering the entire `F1` replace matrix, tunneling isolation, 100 ns round-trip, and table-tested timestamp explanation rules.
 - [ ] **M3 — Native OOXML Engine (`.docx`, `.xlsx`, `.pptx`) + Real Office Gate**
   - [ ] Implement strict ZIP pre-validator, counting-reader caps, `raw_copy_file` + 1980 stamps, relationship-type discovery
   - [ ] Implement typed `core.xml`/`app.xml`/`custom.xml`/`*.rels`/`[Content_Types].xml` + streaming `quick-xml` story filter

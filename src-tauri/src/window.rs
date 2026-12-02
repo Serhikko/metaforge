@@ -63,8 +63,9 @@ fn on_drag_drop(app: &AppHandle, event: &DragDropEvent) {
             events::emit_to_main(app, DRAG_STATE, DragState { active: false });
             let app = app.clone();
             let paths = paths.clone();
-            // Off the UI thread: a drop from a slow network share must not freeze the window.
-            std::thread::spawn(move || {
+            // Off the UI thread via Tauri's bounded blocking pool: a drop from a slow network share must not
+            // freeze the window or spawn unbounded OS threads.
+            tauri::async_runtime::spawn_blocking(move || {
                 let registry = Arc::clone(app.state::<Arc<FileRegistry>>().inner());
                 let result = guard(|| Ok(ingest_paths(&registry, &paths)))
                     .unwrap_or_else(|error| AddFilesResult::failed(&error));

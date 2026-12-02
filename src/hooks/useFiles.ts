@@ -47,7 +47,9 @@ export function useFiles(): FilesState {
       .then((existing) => {
         if (!disposed) setFiles((current) => merge(existing, current));
       })
-      .catch((cause: unknown) => setError(errorMessage(cause)));
+      .catch((cause: unknown) => {
+        if (!disposed) setError(errorMessage(cause));
+      });
     return () => {
       disposed = true;
       for (const pending of unlisteners) void pending.then((unlisten) => unlisten());
@@ -67,7 +69,12 @@ export function useFiles(): FilesState {
   const forgetFile = useCallback((id: FileId) => {
     ipc
       .forgetFile(id)
-      .then(() => setFiles((current) => current.filter((file) => file.id !== id)))
+      .then(() => {
+        setFiles((current) => current.filter((file) => file.id !== id));
+        setChecks((current) =>
+          id in current ? Object.fromEntries(Object.entries(current).filter(([key]) => key !== id)) : current,
+        );
+      })
       .catch((cause: unknown) => setError(errorMessage(cause)));
   }, []);
 

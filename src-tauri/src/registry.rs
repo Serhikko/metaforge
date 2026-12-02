@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -111,6 +112,28 @@ struct Inner {
     order: Vec<FileId>,
 }
 
+/// An already-open read handle whose identity, size, modified time and change time matched the registry
+/// snapshot on that exact handle (closing the path-level TOCTOU window).
+pub struct VerifiedFile {
+    pub path: PathBuf,
+    pub snapshot: Snapshot,
+    pub file: File,
+}
+
+/// Compares a live snapshot against the recorded snapshot from when the file was added.
+pub fn compare_snapshots(recorded: Snapshot, current: Snapshot) -> Result<(), AppError> {
+    if current.identity != recorded.identity {
+        return Err(AppError::FileReplaced);
+    }
+    if current.size != recorded.size
+        || current.modified != recorded.modified
+        || current.changed != recorded.changed
+    {
+        return Err(AppError::FileChanged);
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct FileRegistry {
     inner: Mutex<Inner>,
@@ -173,25 +196,66 @@ impl FileRegistry {
         Ok(())
     }
 
+    /// Returns the recorded path and snapshot without touching the disk.
+    pub fn lookup(&self, id: FileId) -> Result<(PathBuf, Snapshot), AppError> {
+        let inner = self.lock();
+        let entry = inner.entries.get(&id).ok_or(AppError::UnknownFile)?;
+        Ok((entry.path.clone(), entry.snapshot))
+    }
+
     /// Re-checks the file on disk and returns its path only if it is still exactly the file that was added.
-    /// Every engine must call this immediately before reading or writing (ADR-009).
+    /// Every engine must call this (or [`Self::open_verified`]) immediately before reading or writing (ADR-009).
     pub fn verify(&self, id: FileId) -> Result<PathBuf, AppError> {
-        let (path, recorded) = {
-            let inner = self.lock();
-            let entry = inner.entries.get(&id).ok_or(AppError::UnknownFile)?;
-            (entry.path.clone(), entry.snapshot)
-        };
+        let (path, recorded) = self.lookup(id)?;
         let current = platform::snapshot(&path)?;
-        if current.identity != recorded.identity {
-            return Err(AppError::FileReplaced);
-        }
-        if current.size != recorded.size
-            || current.modified != recorded.modified
-            || current.changed != recorded.changed
-        {
-            return Err(AppError::FileChanged);
-        }
+        compare_snapshots(recorded, current)?;
         Ok(path)
+    }
+
+    /// Opens the registered file without updating last-access time and verifies identity, size, modified time
+    /// and change time on the opened handle itself (closing the TOCTOU gap between check and open).
+    ///
+    /// If `allow_cloud_recall` is false and the file is an online-only cloud placeholder (OneDrive Files
+    /// On-Demand), refuses before opening data so inspection cannot silently trigger a multi-GB download (T5).
+    pub fn open_verified(
+        &self,
+        id: FileId,
+        allow_cloud_recall: bool,
+    ) -> Result<VerifiedFile, AppError> {
+        let (path, recorded) = self.lookup(id)?;
+        if !allow_cloud_recall {
+            let attr_handle = platform::open_attributes_only(&path)?;
+            let attrs = platform::read_attributes_info(&attr_handle)?;
+            if attrs.cloud_placeholder {
+                return Err(AppError::CloudPlaceholder);
+            }
+        }
+        let file = platform::open_read_no_atime(&path)?;
+        let current = platform::snapshot_handle(&file)?;
+        compare_snapshots(recorded, current)?;
+        Ok(VerifiedFile {
+            path,
+            snapshot: current,
+            file,
+        })
+    }
+
+    /// Updates a registered entry's snapshot after MetaForge itself intentionally saved in-place.
+    pub fn refresh_after_save(&self, id: FileId) -> Result<FileSummary, AppError> {
+        let path = {
+            let inner = self.lock();
+            inner
+                .entries
+                .get(&id)
+                .ok_or(AppError::UnknownFile)?
+                .path
+                .clone()
+        };
+        let snapshot = platform::snapshot(&path)?;
+        let mut inner = self.lock();
+        let entry = inner.entries.get_mut(&id).ok_or(AppError::UnknownFile)?;
+        entry.snapshot = snapshot;
+        Ok(summarize(id, entry))
     }
 
     pub fn check(&self, id: FileId) -> Result<FileCheckStatus, AppError> {

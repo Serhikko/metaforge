@@ -1,33 +1,51 @@
 # Session Handoff
 
 - **Last updated:** 2026-12-02
-- **Current Milestone:** M1 — complete (exit gate passed, CI green on GitHub). Next: **M2 — Safety Layer & Timestamp Rule Engine**.
-- **History:** the repository history starts with a single commit (2026-12-02) containing the planning documents, the plan review and M1. Branch `main`, private GitHub repository (`origin`).
+- **Current Milestone:** M2 — complete (all local checks and NTFS integration tests passing). Next: **M3 — Native OOXML Engine (`.docx`, `.xlsx`, `.pptx`) + Real Office Gate**.
+- **Branch:** `main` (private GitHub repository `origin`).
 
 ## State
-- Toolchain installed this session: rustup 1.29.3 (winget, per-user), Rust 1.100.1 pinned in `rust-toolchain.toml`. MSVC Build Tools 2022 / VS 2026 / Windows SDK 10.0.26100 were already present. cargo-deny 0.22.2 installed locally.
-- ExifTool 13.64 fetched and SHA-256-verified by `scripts/fetch-exiftool.ps1` into gitignored `src-tauri/resources/exiftool/` (re-run it on a fresh clone; CI runs it).
-- Stack pins: tauri 2.13.0, tauri-build 2.8.0, tauri-plugin-dialog 2.9.0, @tauri-apps/cli 2.13.0, React 19.3.1, TypeScript 6.0.3 (7.x is outside typescript-eslint's range), Vite 8.4.1, Tailwind 4.3.5, ESLint 10.16.0.
-- Local checks, all passing: `npm run lint`, `npm run build` (includes `tsc --noEmit` for both tsconfigs), `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` (31 tests), `cargo deny --locked check`.
+- Toolchain: Rust `1.100.1` (`rust-toolchain.toml`), Node.js `v24.16.0`, `cargo-deny 0.22.2`, ExifTool `13.64` (SHA-256 verified in `src-tauri/resources/exiftool/`).
+- Dependencies unchanged (`Cargo.lock` untouched — only enabled `Win32_System_Time` feature on already-locked `windows-sys 0.61`).
+- Local checks, all passing:
+  - `npm run lint` (ESLint, including DOM-sink bans)
+  - `npm run build` (`tsc --noEmit` for both tsconfigs + Vite build)
+  - `cargo fmt --check`
+  - `cargo clippy --all-targets --locked -- -D warnings`
+  - `cargo test --locked` (**57 tests**: 46 unit tests + 11 NTFS integration tests in `src-tauri/tests/m2_ntfs_safety.rs`)
+  - `cargo deny --locked check` (`advisories ok, bans ok, licenses ok, sources ok`)
 
-## What M1 built (where to look)
-- **IPC contract (ADR-009):** `src-tauri/src/registry.rs` (random 128-bit `FileId`; snapshot = volume + file id + size + mtime + NTFS change time; `verify()` before any use; re-adding a file refreshes its entry), `ingest.rs`, `commands.rs` (5 commands, none takes a path), `build.rs` (`AppManifest::commands`), `capabilities/main.json` (only those commands + event listen/unlisten).
-- **Webview hardening:** `window.rs` (window built in Rust: navigation guard for the served scheme only, new windows denied, downloads cancelled, native drag-drop ingress), `tauri.conf.json` (strict CSP, `freezePrototype`, `incognito`, `withGlobalTauri: false`, WebView2 background-networking switches with wry's defaults kept).
-- **Sidecar (ADR-007):** `engines/exiftool/sidecar.rs` (`spawn_sidecar()`: `-config ""` first, cleared env with `PERL5LIB`/`PERLLIB`/`PERL5OPT` pinned empty, private cwd/temp, `CREATE_NO_WINDOW`, kill-on-close job object), `probe.rs` (startup `-ver`), `mod.rs` (ASCII short-path launch).
-- **Guard rails:** `security_audit.rs` unit tests fail the build if the capability, command list, CSP, browser flags or download/navigation guards drift.
-- **Scripts:** `scripts/check-webview.ps1` (18 runtime checks on a built app: CSP, IPC rejection, navigation), `scripts/check-network.ps1` (network gate: NetLog + TCP/UDP, only the ADR-015 connection allowed), `scripts/fetch-exiftool.ps1`. Run both checks on every release build.
-- **Frontend:** minimal M1 shell (`src/`), typed IPC (`src/lib/ipc.ts`, `src/types/ipc.ts`), `visibleText()` marks invisible/bidi characters by Unicode property.
+## What M2 built (where to look)
+- **Win32 platform layer (`src-tauri/src/platform/windows.rs`, Unix stubs in `unix.rs`):**
+  - `open_read_no_atime()` using `FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES` + full sharing + `SetFileTime` `(-1, -1)` sentinel (falls back cleanly on restricted shares).
+  - `read_basic_times()` (all 4 NTFS timestamps at 100 ns precision), `read_attributes_info()` (read-only, hidden, system, hard-link count, OneDrive cloud placeholder flags), `set_os_timestamps()` (via `FILE_WRITE_ATTRIBUTES`, works on read-only files, rejects zero/negative FILETIME).
+  - `replace_file_w()`, `move_file_ex_replace()`, `read_dacl_descriptor()`/`write_dacl_descriptor()`, `read_file_attributes()`/`write_file_attributes()`, `read_zone_identifier()`/`write_zone_identifier()` (capped at 64 KB).
+  - `volume_filesystem()` (`GetVolumePathNameW` + `GetVolumeInformationW`), `available_disk_space()` (`GetDiskFreeSpaceExW`), `is_protected_user_folder()` (Controlled Folder Access heuristic).
+  - `utc_to_local_historical()` / `local_to_utc_historical()` via Win32 `DYNAMIC_TIME_ZONE_INFORMATION` + `SystemTimeToTzSpecificLocalTimeEx` / `TzSpecificLocalTimeToSystemTimeEx` (N11).
+- **Registry handle-level verification (`src-tauri/src/registry.rs`):**
+  - Added `lookup()`, `open_verified(id, allow_cloud_recall)` (checks cloud placeholder before opening data, opens no-atime, verifies `Snapshot` on the opened handle itself), and `refresh_after_save()`.
+- **Safety layer (`src-tauri/src/safety/`):**
+  - `staging.rs`: `StagedFile` RAII guard (free-space pre-check + 1 MiB headroom, `create_new` temp file, `verify_with()` pre-replace hook, auto-deletes on drop unless disarmed), `sweep_orphan_temps()` (wired into `lib.rs` startup).
+  - `replace.rs`: `MarkOfTheWeb` parser/reader, `SaveMode` (`Copy`, `CopyToPath`, `OverwriteInPlace` requiring `confirmed_irreversible: true`), suffix validation & non-clobbering copy path derivation (`_clean`, `_clean_2`, ...), atomic Save-as-Copy with `Zone.Identifier` carry, `ReplaceFileW` in-place save with `MoveFileExW` DACL/attrs/ADS/Created fallback, RAII Read-Only clear/restore guard, hard-link warning, and strictly post-placement `set_os_timestamps()`.
+- **3-layer Timestamp Engine (`src-tauri/src/engines/timestamps/`):**
+  - `typed_time.rs`: lossless `TypedTime` (`Instant` / `Local` / `WithOffset`, serialized as ISO-8601 strings for IPC), `TimestampIntent`, minute/second truncation, sentinel checks.
+  - `precision.rs`: per-producer precision table (Word = minute, Excel/PPT/PDF/EXIF = second, ZIP/FAT32 = 2s, exFAT = 10 ms, NTFS/ReFS = 100 ns) and coarser-precision comparison.
+  - `rules.rs`: table-tested 10-rule plain-English explanation analyzer (`Info` / `Notable` / `Anomaly`), exempting QuickTime from naive cross-layer skew rules and treating Office `1980-01-01` ZIP stamps as standard.
+  - `mod.rs`: `read_os_timestamps()`, `build_timestamp_report()`, `apply_os_timestamps()`, and `detect_cloud_sync()` (OneDrive / Dropbox / Google Drive / iCloud Drive).
+- **M1 follow-up fixes included:**
+  - `src/lib/visible-text.ts`: early-stop once `maxLength` is reached (prevents O(n) freeze on multi-MB metadata values, W2) and bounded `hasHiddenCharacters` scan.
+  - `src/hooks/useFiles.ts`: removes `checks[id]` on `forgetFile` and guards initial load `.catch` on unmount.
+  - `src-tauri/src/window.rs`: switched drag-drop ingest from raw `std::thread::spawn` to `tauri::async_runtime::spawn_blocking`.
+- **Integration test suite (`src-tauri/tests/m2_ntfs_safety.rs`):**
+  - 11 isolated-directory NTFS & rule-engine tests covering `ReplaceFileW` preserving Created + explicit `BUILTIN\Guests` ACE + `Zone.Identifier` + Hidden (contrasted against raw `MoveFileExW`), Read-Only guard/restore, hard-link warning, Save-as-Copy auto-increment + MOTW carry, abort/verification temp cleanup, orphan sweep, 100 ns round-trip + zero-FILETIME rejection + ChangeTime check, 200 KB no-atime read via `open_verified`, tunnelling isolation, and rule-table cases.
 
-## Exit gate status (PLAN §8 M1)
-1. Done: `tauri dev` boots, the probe reports ExifTool 13.64, resources are copied next to the debug exe, and the release build passes `check-webview.ps1` 18/18.
-2. Done (decided by the project owner, **ADR-015**): the app and its page make no requests, and WebView2's optional background networking is off. The one remaining HTTPS connection from the WebView2 browser process (required diagnostic data, not app-controllable) is an accepted, disclosed exception (README "Privacy and network" section and the app footer). `scripts/check-network.ps1` now combines a WebView2 NetLog with process-tree TCP/UDP sampling and fails on anything else. It passes on the release build, and failed as intended when the engine was forced to fetch `example.com` with CSP bypassed.
-3. Done: CI is green on GitHub (`windows-latest`, about 7 minutes with a cold cache). The first attempt failed only at `cargo deny`, because crates.io had yanked `pin-project-lite` 0.2.18 after the lockfile was made; the lockfile now pins 0.2.19. Expect the same kind of failure whenever a locked crate is yanked: run `cargo update -p <crate>` and re-run the checks.
-
-## Notes for the next work session
-- `cargo` is not on PATH in new shells until the shell is restarted. Use `$env:USERPROFILE\.cargo\bin` explicitly.
-- WebView2 keeps an `EBWebView` folder in `%LOCALAPPDATA%\org.metaforge.desktop` even in incognito mode (browser component data, not page data). Incognito also means `localStorage` is gone on every launch, so the theme toggle doesn't persist yet (M6).
-- The bundled ExifTool launcher fails from non-ANSI folder paths. MetaForge now launches it via 8.3 short names; volumes without short names get a clear error. M5 must pass file names through a UTF-8 argfile, never argv.
-- Deferred review items are filed in PLAN §8 under M5, M6 and M7, each marked "(from M1)".
-
-## Exact Next Step (M2)
-Implement `safety/replace.rs` and `safety/staging.rs` plus `engines/timestamps/` per PLAN §5.4–5.5 and the M2 checklist. Turn the `scripts/labs/ntfs-lab.ps1` matrix (ReplaceFileW vs MoveFileEx, read-only, hard links, tunnelling, 100 ns round-trip) into Rust integration tests, each test in its own fresh directory (tunnelling). Re-check identity on the opened handle, not just through `registry.verify()` (see the registry module docs).
+## Exact Next Step (M3 — Native OOXML Engine)
+1. Read `docs/HANDOFF.md`, `docs/DECISIONS.md` (`ADR-003`, `ADR-011`, `ADR-013`), `docs/CONVENTIONS.md`, and `docs/PLAN.md` (§4 routing table, §5.1 OOXML spec & preset table, §8 M3).
+2. Add exact-pinned `zip` (`default-features = false`, deflate only — no `time`, no encryption, no legacy codecs) and `quick-xml` to `src-tauri/Cargo.toml` and verify `cargo deny --locked check`.
+3. Implement `src-tauri/src/engines/ooxml/`:
+   - Strict ZIP central-directory pre-validator (`O3`, `O6`), counting-reader byte budgets (`O7`: 256 MB/XML part, 1 GB total, 10,000 entries), `raw_copy_file` preserving entry order, `1980-01-01` timestamps on written entries (`O2`).
+   - Relationship-type discovery walked from `/_rels/.rels` (`O1`, `O12`, including OLE2 stream distinction).
+   - Typed read-modify-write structs for `core.xml`, `app.xml`, `custom.xml`, `*.rels`, `[Content_Types].xml` + streaming `quick-xml` `NsReader` -> `Writer` for story parts (`T2`).
+   - Broad detectors + narrow 4-layer graph cleanups (`O4`, `O5`, `O8`–`O11`) + `Corporate Clean` and `Fresh Document` presets (`O14`).
+4. Commit sanitized Office-authored + LibreOffice fixtures under `src-tauri/tests/fixtures/` with a CI PII-leak grep check (`O13`).
+5. Pass the M3 exit gate: no-op byte-identity property tests, malformed/duplicate-entry/zip-bomb tests, and real Microsoft 365 automation open-check (using `scripts/labs/office-lab.ps1` pattern) + Open XML SDK validation.

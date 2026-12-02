@@ -26,6 +26,32 @@ pub enum AppError {
     NotARegularFile,
     #[error("Windows denied access to this file.")]
     AccessDenied,
+    #[error(
+        "Windows blocked saving to this protected folder. Allow MetaForge in Controlled Folder Access or choose another folder."
+    )]
+    ProtectedFolderDenied,
+    #[error(
+        "This file is marked read-only. Confirm to temporarily clear the read-only attribute while saving."
+    )]
+    ReadOnlyFile,
+    #[error("Overwriting the original file cannot be undone and requires explicit confirmation.")]
+    OverwriteNotConfirmed,
+    #[error("There is not enough free disk space on the target drive to stage this save safely.")]
+    InsufficientDiskSpace,
+    #[error(
+        "The requested timestamp is invalid or outside the range supported by this file system."
+    )]
+    InvalidTimestamp,
+    #[error("The filename suffix contains characters that Windows does not allow.")]
+    InvalidSuffix,
+    #[error(
+        "The staged file failed verification before saving. Your original file was not modified."
+    )]
+    VerificationFailed,
+    #[error(
+        "This file is stored online-only (cloud placeholder). Confirm before opening to avoid an unexpected download."
+    )]
+    CloudPlaceholder,
     #[error("Another program is using this file. Close it there and try again.")]
     FileInUse,
     #[error("The file could not be read ({0}).")]
@@ -46,6 +72,14 @@ impl AppError {
             Self::IsDirectory => "is_directory",
             Self::NotARegularFile => "not_a_regular_file",
             Self::AccessDenied => "access_denied",
+            Self::ProtectedFolderDenied => "protected_folder_denied",
+            Self::ReadOnlyFile => "read_only_file",
+            Self::OverwriteNotConfirmed => "overwrite_not_confirmed",
+            Self::InsufficientDiskSpace => "insufficient_disk_space",
+            Self::InvalidTimestamp => "invalid_timestamp",
+            Self::InvalidSuffix => "invalid_suffix",
+            Self::VerificationFailed => "verification_failed",
+            Self::CloudPlaceholder => "cloud_placeholder",
             Self::FileInUse => "file_in_use",
             Self::Io(_) => "io",
             Self::SessionFull(_) => "session_full",
