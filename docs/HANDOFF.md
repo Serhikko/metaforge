@@ -1,7 +1,7 @@
 # Session Handoff
 
 - **Last updated:** 2026-12-02
-- **Current Milestone:** M1 — code complete; the only open exit-gate item is "CI green" on GitHub. Next: **M2 — Safety Layer & Timestamp Rule Engine**.
+- **Current Milestone:** M1 — complete (exit gate passed, CI green on GitHub). Next: **M2 — Safety Layer & Timestamp Rule Engine**.
 - **History:** the repository history starts with a single commit (2026-12-02) containing the planning documents, the plan review and M1. Branch `main`, private GitHub repository (`origin`).
 
 ## State
@@ -21,7 +21,7 @@
 ## Exit gate status (PLAN §8 M1)
 1. Done: `tauri dev` boots, the probe reports ExifTool 13.64, resources are copied next to the debug exe, and the release build passes `check-webview.ps1` 18/18.
 2. Done (decided by the project owner, **ADR-015**): the app and its page make no requests, and WebView2's optional background networking is off. The one remaining HTTPS connection from the WebView2 browser process (required diagnostic data, not app-controllable) is an accepted, disclosed exception (README "Privacy and network" section and the app footer). `scripts/check-network.ps1` now combines a WebView2 NetLog with process-tree TCP/UDP sampling and fails on anything else. It passes on the release build, and failed as intended when the engine was forced to fetch `example.com` with CSP bypassed.
-3. **Open:** CI green on GitHub. The first run passed every step except `cargo deny`, which rejected `pin-project-lite` 0.2.18 because crates.io yanked it after the lockfile was made; the lockfile now pins 0.2.19. Confirm the run for the current commit is green, then tick the box in PLAN §8.
+3. Done: CI is green on GitHub (`windows-latest`, about 7 minutes with a cold cache). The first attempt failed only at `cargo deny`, because crates.io had yanked `pin-project-lite` 0.2.18 after the lockfile was made; the lockfile now pins 0.2.19. Expect the same kind of failure whenever a locked crate is yanked: run `cargo update -p <crate>` and re-run the checks.
 
 ## Notes for the next work session
 - `cargo` is not on PATH in new shells until the shell is restarted. Use `$env:USERPROFILE\.cargo\bin` explicitly.

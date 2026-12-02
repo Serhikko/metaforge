@@ -277,16 +277,16 @@ metaforge/
   - [x] Round 1 plan drafted (`docs/PLAN.md`)
   - [x] Round 2 skeptical critique & empirical labs (`docs/PLAN_REVIEW.md`, `scripts/labs/`)
   - [x] Round 3 reconciliation, 7 owner decisions & ADRs locked (`docs/DECISIONS.md`)
-- [ ] **M1 — Toolchain, Scaffold, CI & Security Skeleton** (code complete; only "CI green" remains, see below and `docs/HANDOFF.md`)
+- [x] **M1 — Toolchain, Scaffold, CI & Security Skeleton** (completed 2026-12-02)
   - [x] Install Rust (`rust-toolchain.toml` ≥ 1.99) + MSVC Build Tools; add `scripts/fetch-exiftool.ps1` (pinned SHA-256)
   - [x] Scaffold Tauri v2 (2.x pinned) + React + TypeScript + Tailwind + shadcn/ui + local fonts + `THIRD-PARTY-NOTICES`
   - [x] Implement `FileRegistry` (opaque 128-bit `FileId`, native `DragDrop` + Rust dialog ingress), `AppManifest::commands` capabilities, strict CSP, `incognito: true`, `on_navigation` guard
   - [x] Add GitHub Actions CI (`windows-latest`: `fmt`, `clippy -D warnings`, `cargo test`, `cargo-deny`, `tsc`, `npm run build`) — written, not yet run (no GitHub remote)
-  - [ ] **M1 Exit Gate:** `npm run tauri dev` boots with ExifTool `-ver` probe; the built app makes no network requests of its own and loads nothing remote, with WebView2's required diagnostic connection as the only, disclosed exception (ADR-015); CI green.
+  - [x] **M1 Exit Gate:** `npm run tauri dev` boots with ExifTool `-ver` probe; the built app makes no network requests of its own and loads nothing remote, with WebView2's required diagnostic connection as the only, disclosed exception (ADR-015); CI green.
     - [x] `tauri dev` boots; startup probe reports ExifTool 13.64 from the bundled resources; `tauri dev` copies resources next to the debug exe
     - [x] All local checks pass; `scripts/check-webview.ps1` passes 18/18 on the release build (CSP, IPC capability gating, navigation guard)
     - [x] Outbound check: `scripts/check-network.ps1` (NetLog + process-tree TCP/UDP) passes on the release build, with the ADR-015 connection as the only accepted endpoint; it fails as intended on a forced `example.com` request
-    - [ ] CI green on GitHub (needs a remote and a push)
+    - [x] CI green on GitHub (private repository; first green run 2026-12-02 after the lockfile moved off a yanked crate)
 - [ ] **M2 — Safety Layer & Timestamp Rule Engine (Rust + Tests)**
   - [ ] Implement `safety/replace.rs` (`ReplaceFileW`, fallback, read-only & hard-link checks, `Zone.Identifier` carry/inspect, Controlled Folder Access mapping)
   - [ ] Implement `safety/staging.rs` (same-volume temp staging, free-space check, startup orphan sweep)
