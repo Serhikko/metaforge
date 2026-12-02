@@ -1,0 +1,52 @@
+# MetaForge — Shared Engineering Conventions
+
+Everyone working on MetaForge follows these rules in every work session.
+
+---
+
+## 1. Workflow Rules
+1. **Start of session:** Read `docs/HANDOFF.md`, `docs/DECISIONS.md`, `docs/CONVENTIONS.md`, and `docs/PLAN.md` (plus `git log -n 5`) before making edits. (`docs/PLAN_REVIEW.md` is archival and need not be read routinely.)
+2. **Never undo a `LOCKED` ADR** in `docs/DECISIONS.md` without explicit approval from the project owner.
+3. **End of a work session:**
+   - Run all relevant checks (`cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, `tsc --noEmit`, `npm run build` once scaffolded).
+   - Commit clean progress on the active branch (never leave broken uncommitted half-edits for whoever works next).
+   - Check off completed items in `docs/PLAN.md`.
+   - Overwrite `docs/HANDOFF.md` with exact state, commit hash, test results, and the single clearest next task.
+4. **Only one work session writes to the working tree at a time**, to prevent collisions.
+
+---
+
+## 2. Security & Privacy Standards (Non-Negotiable)
+- **Local & Offline:** Zero telemetry, zero analytics, zero outbound network calls from MetaForge's own code or page. The only permitted connection is WebView2's required diagnostic data (ADR-015), which is disclosed. Run `scripts/check-network.ps1` on release builds; it fails on anything else. Never claim "zero outbound" or "offline" (ADR-013).
+- **No Shell Execution:** Never spawn `cmd.exe`, `powershell`, or `/bin/sh` to call ExifTool or manipulate files. Launch sidecars exclusively through `spawn_sidecar()` (`-config ""` first, `env_clear()` + minimal Windows env, `CREATE_NO_WINDOW`, kill-on-close Job Object, private empty CWD).
+- **Zero JS Path Trust:** File paths never cross JS → Rust IPC. All commands operate on Rust-minted 128-bit `FileId`s verified against file identity + size + mtime on every read/write. Every app command is declared via `AppManifest::commands` and capability-gated.
+- **No WebView XSS Surface:** Ban `dangerouslySetInnerHTML` and `innerHTML` via ESLint. Keep script CSP strict (`script-src 'self'`), bundle fonts locally, cap/virtualize large metadata values, and render control/bidi characters visibly.
+- **No Personal Data in Repo & Fixture Policy (`O13`):**
+  - Never commit personal emails, phone numbers, real legal names, Windows usernames, machine names, API keys, or real university documents.
+  - Commit **synthetic Office-authored fixtures** (Word, Excel, PowerPoint, plus LibreOffice) under `src-tauri/tests/fixtures/`, scrubbed with a documented sanitization checklist and verified by an automated CI grep test that checks unzipped fixture parts for any PII/username/machine-name strings.
+- **Safe File Replacement:** Never mutate a user's original file directly. Stage edits to a same-volume temp file, verify payload/structural invariants, then commit via Save-as-Copy (default) or Windows `ReplaceFileW` (opt-in Overwrite). Sweep stray `*.metaforge.tmp.*` / `*_exiftool_tmp` files on startup. Session Undo is out of v1 (no local backup store).
+
+---
+
+## 3. Code Quality, Pinning & Testing
+- **Toolchain & Dependency Pinning (`S4`, `N7`):**
+  - Pin Rust toolchain in `rust-toolchain.toml` (≥ 1.99 for `std::fs::set_times`).
+  - Pin exact versions (`=x.y.z`) for security-critical dependencies: `tauri`, `zip` (`default-features = false`, deflate only), `lopdf`, and `quick-xml`.
+  - Run `cargo-deny` (advisories + licenses) in GitHub Actions CI (`windows-latest`) from M1.
+- **Rust (`src-tauri/`):**
+  - Use `thiserror` for structured, user-friendly typed errors serialized cleanly to the frontend — never `.unwrap()` / `.expect()` on untrusted file input or external tool output.
+  - Keep Tauri `commands/` thin, async (`spawn_blocking`), wrapped in `catch_unwind` at the engine boundary (any panic is treated as a bug to fix). Put all domain logic in pure, unit-testable `engines/` and `safety/` modules.
+  - Run `cargo fmt --check`, `cargo clippy -- -D warnings`, and `cargo test` before every commit.
+- **Frontend (`src/`):**
+  - Strict TypeScript (`strict: true`); zero `any`.
+  - Use per-engine TS DTOs + a thin display projection synchronized with Rust (`src/types/`). Never echo untouched timestamps back through JS `Date`.
+  - Support Dark (default) and Light themes via CSS variables / shadcn tokens — never hardcode raw hex colors that break Light mode.
+  - Run `tsc --noEmit` and `npm run build` before every commit.
+- **Shift-Left Real-App Gates (`S5`):** Verify engine outputs with real Microsoft 365 automation / Open XML SDK in M3, `qpdf --check` + ExifTool in M4, and pixel/orientation + ExifTool checks in M5.
+
+---
+
+## 4. Honesty & Documentation Style
+- Keep user-facing docs (`README.md`, UI copy, error messages) clear, direct, and jargon-free — accessible to students, lawyers, and everyday users.
+- Never claim `"forensic"`, `"verified clean"`, `"wiped"` (for file deletion), or `"zero outbound"` unless backed by an automated test and matched to the exact technical truth (ADR-013).
+- Keep internal technical docs concise and structured so they stay quick to read.

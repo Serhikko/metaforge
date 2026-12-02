@@ -1,0 +1,329 @@
+# MetaForge — Engineering & Architecture Plan (Locked v1 Spec)
+
+> **Status:** Locked after Round 2 skeptical review (`docs/PLAN_REVIEW.md`, now archival) and Round 3 consensus (2026-12-02).
+> **Repository:** this repository (root folder `metaforge/`)
+> **Licence:** MIT (with `THIRD-PARTY-NOTICES` for bundled runtimes)
+> **Stack:** Tauri v2 (2.x pinned) · Rust (`rust-toolchain.toml` ≥ 1.99) · React + TypeScript · Tailwind CSS · shadcn/ui
+
+---
+
+## 1. Product Vision, Positioning & Core Principle
+
+**v1 Guiding Principle:** **Inspect everything, modify narrowly, verify every write.**
+
+**MetaForge** is a fast, local-first desktop **File Metadata Inspector, Privacy Auditor, Document Cleaner & Timestamp Inspector/Repair Tool** built for students, lawyers, journalists, and privacy-conscious users who should never have to touch PowerShell or CLI tools.
+
+### Why MetaForge Stands Out (Accurate Competitive Positioning)
+- **vs. ExifCleaner (v4.x, Electron):** ExifCleaner is actively maintained (v4.8.0+) and uses ExifTool's stay-open mode, *but* it is a strip-only drop box with no field-level metadata editor, no timestamp inspector/sync, no native Office OOXML deep cleanup, and ships as a heavier Electron app (and documents ExifTool's PDF incremental-update caveat).
+- **vs. ExifToolGUI:** Dated UI, weak OOXML structural cleanup, no Office/NTFS timestamp explanation engine, and inherits ExifTool's PDF incremental-update caveat.
+- **vs. MAT2 (prior art):** Excellent privacy engineering (MAT2 already strips OOXML rsids, cleans comment anchors, and normalises ZIP timestamps — credit MAT2 as prior art in the README), *but* is CLI/Linux-centric and strip-only.
+- **MetaForge's Hook:** Native Rust + Tauri v2 desktop UX (Linear/Raycast studio aesthetic) combining **plain-English timestamp layer explanation & repair**, **corruption-safe native OOXML (`.docx`, `.xlsx`, `.pptx`) editing & cleaning**, **true full-rewrite PDF scrubbing**, and **media inspection/editing/stripping** — with real-file pre-save diff verification.
+
+### Claims & Honesty Policy (ADR-013)
+- **Never claim** `"forensic"`, `"forensically clean"`, `"verified clean"`, or `"zero outbound network"` unless backed by a reproducible automated test.
+- **Explicit UI & README disclosures:**
+  1. *Timestamps:* Editing OS/internal timestamps changes what Explorer and normal apps display; it is **not** hidden from forensic examination (NTFS `$STANDARD_INFORMATION` change time, `$FILE_NAME`, USN journal). MetaForge never adds anti-forensic tampering features.
+  2. *Disk & Cloud:* MetaForge cleans the file you share; it does **not** erase prior copies in freed disk clusters, Volume Shadow Copies, File History, or cloud version history (OneDrive/Dropbox).
+  3. *Coverage:* Publish an explicit per-format **Coverage Matrix** (`Removed` / `Detected only` / `Not examined`) in both UI and README.
+
+---
+
+## 2. Scope (v1 vs. v1.1)
+
+### In Scope for v1 (Windows-First Polished Release)
+1. **Timestamp Layer Inspector & Repair Tool (Signature Feature — ADR-002)**
+   - **3-Layer Inspection:**
+     - **Layer 1 (Internal Metadata):** All date/time fields (`dcterms:created`/`modified` + `cp:lastPrinted` for OOXML; `/CreationDate`/`/ModDate` + XMP for PDF; full ExifTool `Time` group list for media).
+     - **Layer 2 (OOXML Archive Metadata):** ZIP entry min/max timestamps & compliance with the Microsoft 365 convention (`1980-01-01 00:00:00`). Single write action: **"Normalise to 1980-01-01"** (custom ZIP dates cut per N1).
+     - **Layer 3 (OS Filesystem):** NTFS `Created` & `Modified` (editable) plus `Accessed` & `Changed` (read-only, captured without modifying `Accessed`).
+   - **Plain-English Rule Engine (N2/N3):** Per-producer precision comparison (Word = minute; Excel/PPT/PDF = second; ZIP = 2s local; EXIF = second; NTFS = 100 ns; FAT/exFAT = coarser) with explained `info` / `notable` / `anomaly` findings instead of noisy mismatch alarms.
+   - **Repair & Sync Actions:** Edit Layer 1 / Layer 3 dates or sync between them, with explicit note that OS timestamps do not travel over email/web upload.
+2. **Native Rust Microsoft Office OOXML Engine (`.docx`, `.xlsx`, `.pptx` — ADR-003, ADR-011)**
+   - Edit `docProps/core.xml` and `docProps/app.xml` safely (valid W3CDTF dates, Word minute truncation).
+   - Detect broadly across hidden leak surfaces; remove narrowly with full 4-layer graph cleanup verified against real Microsoft 365 automation.
+   - Explicitly defined presets: **Corporate Clean** and **Fresh Document**.
+3. **Native PDF Metadata Engine (ADR-008)**
+   - Pinned `lopdf` behind a `PdfEngine` trait (gated by a time-boxed M4 corpus spike; `qpdf` Apache-2.0 sidecar is test oracle from day one and approved fallback writer if `lopdf` fails exit criteria).
+   - Full rewrite removing unreachable objects, stale trailer keys, `/Info`, `/Metadata`, `/PieceInfo`, thumbnails, and regenerating `/ID` on strip; structural re-parse verification + ExifTool cross-check.
+4. **Universal Media Engine via Bundled ExifTool (ADR-001, ADR-007, ADR-012)**
+   - Capability table generated from ExifTool `-listwf` at startup:
+     - **Writable Images** (`JPEG`, `PNG`, `WebP`, `HEIC`, `AVIF`, `TIFF`, `GIF`, `JXL`, `PSD`): Inspect, curated-field edit, colour/orientation-safe Strip All.
+     - **Video** (`MP4`, `MOV`): Inspect + container-level Strip (labelled `"Container tags only"`) with post-strip `-ee` residual report; opt-in `-ee` deep scan. No per-tag video editing in v1.
+     - **Audio** (`MP3`, `FLAC`, `WAV`, `OGG`, `AAC`, `AIFF`), **Matroska** (`MKV`, `WebM`), **RAW**: Inspect-only in v1 (plus OS timestamp inspect/edit).
+   - **All Raw Tags** table is strictly **read-only** (searchable, copyable) to eliminate arbitrary tag-name injection surface.
+5. **Safe Save Model (ADR-004, ADR-010)**
+   - Default: **Save as Copy** (configurable suffix, default `_clean`, or Rust Save As dialog; carries `Zone.Identifier` and surfaces it as a finding; uses current OS times by default unless user chooses to preserve/set).
+   - Opt-in: **Overwrite In-Place** using Windows `ReplaceFileW` (preserving ACLs, `Zone.Identifier`, Created time, attributes) with explicit **"Cannot be undone"** confirmation. Session Undo is **cut from v1** to remove the local backup leak surface.
+6. **Sleek Studio UI (ADR-006)**
+   - Linear/Raycast-inspired dark-first UI + Light mode toggle, drag-and-drop queue (single/multi-file drop; directories rejected with friendly message), tabbed inspector (`Overview & Privacy`, `Timestamps`, `All Tags`), Privacy Risk Badges, and **real staged Before/After Diff Preview**.
+7. **Windows Packaging (ADR-005)**
+   - Ship **both NSIS `.exe` and `.msi`** Windows installers (unsigned in v1 with published SHA-256 checksums + transparent SmartScreen README note; WebView2 bootstrapper mode documented explicitly).
+
+### Deferred to v1.1+ (Non-Goals for v1)
+- Multi-folder recursive batch queue / bulk preset runner.
+- Session Undo for Overwrite mode (if added later, use Windows delete-on-close handles).
+- Audio write/strip support (e.g., via `lofty` crate) and per-tag video editing.
+- Embedded-media EXIF stripping inside OOXML archives (detect-only in v1).
+- macOS `.dmg` & Linux `.AppImage`/`.deb` release pipelines (Rust abstractions remain cross-platform-ready).
+- Windows file associations ("Open with MetaForge") and legacy binary Office (`.doc`/`.xls`/`.ppt`).
+
+---
+
+## 3. Local Environment Prerequisites (Verified 2026-12-01 / 2026-12-02)
+
+| Tool | Status | Action Needed Before M1 |
+| --- | --- | --- |
+| `git` | Installed (`2.54.0.windows.1`) | Ready |
+| `node` / `npm` | Installed (`v24.16.0` / `11.13.0`) | Ready |
+| Microsoft 365 | Installed (`16.0.20625` x64) | Available for M3 local Office open-check (`scripts/labs/`) |
+| `rustc` / `cargo` | Installed 2026-12-02 (`rustup` 1.29.3 via winget; toolchain `1.100.1` pinned in `rust-toolchain.toml`); MSVC Build Tools 2022 + VS 2026 + Windows SDK 10.0.26100 present | Ready |
+| ExifTool Windows bundle | Fetched 2026-12-02 (13.64, SHA-256 verified) into gitignored `src-tauri/resources/exiftool/` | Re-run `scripts/fetch-exiftool.ps1` on a fresh clone |
+| `qpdf` (dev/CI oracle) | **Not downloaded** | Install for M4 corpus spike & CI `qpdf --check` oracle |
+
+---
+
+## 4. Repository Structure
+
+```text
+metaforge/
+├── .github/workflows/ci.yml    # windows-latest: fmt, clippy, cargo test, cargo-deny, tsc, build
+├── LICENSE                     # MIT
+├── THIRD-PARTY-NOTICES         # ExifTool, bundled Perl runtime (and qpdf if adopted)
+├── rust-toolchain.toml         # Exact pinned Rust channel (≥ 1.99)
+├── docs/
+│   ├── PLAN.md                 # This locked spec
+│   ├── DECISIONS.md            # Locked ADRs (ADR-001..015) + Round 2 disposition table
+│   ├── CONVENTIONS.md          # Shared engineering, security & fixture rules
+│   ├── HANDOFF.md              # Live session handoff
+│   └── PLAN_REVIEW.md          # Archival Round 2 review
+├── scripts/
+│   ├── fetch-exiftool.ps1      # Pinned ExifTool download + SHA-256 verification
+│   └── labs/                   # Empirical NTFS & Office verification scripts + recorded outputs
+├── src/                        # React + TypeScript + Tailwind + shadcn/ui
+│   ├── components/
+│   │   ├── layout/             # AppShell, SidebarQueue, TopBar, ThemeToggle
+│   │   ├── inspector/          # OverviewTab, TimestampsTab, RawTagsTab (read-only), RiskBadges
+│   │   ├── diff/               # StagedBeforeAfterDiffModal
+│   │   └── actions/            # PresetBar, SaveModeToggle, CoverageMatrixDrawer
+│   ├── hooks/                  # Tauri IPC hooks (FileId-based only), dirty intent tracking
+│   ├── types/                  # Per-engine TS DTOs + thin display projection
+│   └── lib/                    # Formatting, control/bidi char escaping, risk rendering
+└── src-tauri/
+    ├── build.rs                # AppManifest::commands capability registration
+    ├── tauri.conf.json         # Strict CSP, bundle.resources for exiftool, NSIS + MSI targets
+    ├── capabilities/           # Single-window minimal capability file (no fs/shell/opener/http)
+    ├── resources/exiftool/     # gitignored (populated by scripts/fetch-exiftool.ps1)
+    ├── tests/fixtures/         # Synthetic sanitized Office/PDF/Media fixtures + CI leak check
+    └── src/
+        ├── main.rs / lib.rs    # App builder, native DragDrop ingress, on_navigation guard, startup sweep
+        ├── state.rs            # Session FileRegistry (128-bit FileId -> Path + Volume/FileIndex + Size + Mtime)
+        ├── commands/           # Thin async IPC commands (spawn_blocking + catch_unwind + Channel progress)
+        ├── models/             # Per-engine DTOs, TypedTime enum, DisplayProjection, CoverageMatrix
+        ├── router.rs           # Strict magic-byte + OPC content-type router (rejects PDF+ZIP polyglots)
+        ├── engines/
+        │   ├── ooxml/          # Strict ZIP pre-validator, rel-type discovery, typed core/app/rels, streaming story filter
+        │   ├── pdf/            # PdfEngine trait + pinned lopdf impl + structural verifier (+ qpdf fallback if triggered)
+        │   ├── exiftool/       # spawn_sidecar(), persistent reader + one-shot writer, catalogue, #[CSTR] encoder
+        │   └── timestamps/     # Layer 1/2/3 reader, Windows no-atime open, set_times, precision & explanation rules
+        └── safety/
+            ├── replace.rs      # ReplaceFileW + fallback, read-only & hard-link checks, Zone.Identifier handling
+            └── staging.rs      # Same-volume temp staging, pre-replace verification (F2), startup orphan sweep
+```
+
+### Routing & File-Type Support Table (O12, P6, E1, E15)
+1. **Polyglot Guard:** Reject files qualifying as both ZIP (magic `PK\x03\x04` at offset 0) and PDF (`%PDF-` within first 1024 bytes).
+2. **OOXML (ZIP at offset 0 + `/_rels/.rels` main-part content type):**
+   - `.docx`, `.xlsx`, `.pptx` (Transitional) → **Supported** (Inspect, Edit, Clean).
+   - Strict OOXML, macro-enabled (`.docm`, `.xlsm`, `.pptm`), templates (`.dotx`, `.xltx`, `.potx`) → **Inspect-only** in v1 (explicit badge; revisit after M3 fixtures).
+   - `.xlsb`, digitally signed OOXML packages → **Inspect-only** (warn that editing breaks signatures / binary workbook unsupported).
+   - OLE2 container (`\xD0\xCF\x11\xE0`): inspect OLE2 streams to distinguish **Password-encrypted OOXML** (`EncryptionInfo`), **RMS/IRM protected**, vs **Legacy `.doc`/`.xls`/`.ppt`** and show the exact accurate message.
+3. **PDF (`%PDF-` within first 1024 bytes):**
+   - Standard unencrypted PDF → **Supported** (Inspect, Edit, Strip) via `PdfEngine`.
+   - Encrypted (`is_encrypted() || was_encrypted()`) or reconstructed xref (`xref_recovery`) → **Inspect-only / Refused** in v1.
+   - Digitally signed (`/ByteRange` / signature field) or PDF/A → **Warn** before save (invalidates signature / removes conformance).
+4. **Media (identified by ExifTool):**
+   - Capability (`inspect` / `edit` / `strip`) driven by ExifTool `-listwf` intersected with v1 policy: writable images = full; MP4/MOV = inspect + container strip; audio/MKV/RAW = inspect-only.
+5. **Other / Unknown files:** OS Filesystem Timestamp inspect/edit only.
+
+---
+
+## 5. Deep-Dive Backend Specifications
+
+### 5.1 Native OOXML Engine (`.docx`, `.xlsx`, `.pptx`)
+- **Strict ZIP Pre-Validation (`O3`, `O6`, `O7`):**
+  - Pin exact `zip` crate version with `default-features = false` (deflate only — no `time`, no encryption, no legacy codecs). Never call extraction APIs.
+  - Before parsing entries, validate the central directory and headers: reject case-insensitive duplicate names, `\`, `..`, leading `/`, encrypted entries, compression methods other than stored/deflate, local-vs-central header disagreements, mismatched Unicode-path extra field, leading/trailing non-ZIP garbage, multi-disk archives, and > 10,000 entries.
+  - Drop compression-ratio caps; bound actual inflated bytes with a counting reader (**256 MB per XML part, 1 GB total**). Copy untouched entries raw (`raw_copy_file`) preserving original entry order; write modified entries with explicit `1980-01-01 00:00:00` and no extra fields (`O2`).
+- **Part Discovery (`O1`):** Walk `/_rels/.rels` and part `.rels` by **relationship type URI** (supporting Transitional & Strict URIs — e.g., discovers PowerPoint's `ppt/comments/modernComment_*.xml` and `ppt/authors.xml` automatically). Report unknown relationship types cleanly.
+- **XML Mutation (`T2`):**
+  - **Typed read-modify-write structs** (preserving unknown child elements verbatim) for `core.xml`, `app.xml`, `custom.xml`, `*.rels`, and `[Content_Types].xml`. Enforce valid `xsi:type="dcterms:W3CDTF"`, numeric `cp:revision`, single occurrence per property, and minute truncation for Word dates (`N2`).
+  - **Streaming `quick-xml` `NsReader` → `Writer`** matching `(namespace URI, local name)` for story parts (`document.xml`, headers, footers, footnotes, endnotes, sheets, slides).
+  - Reject any XML part with a `DOCTYPE`, encoding other than UTF-8/UTF-16, or excessive nesting depth.
+  - Property test: no-op edit yields byte-identical output for every part.
+- **Detection vs. Removal Coverage (`O4`, `O5`, `O8`–`O11`):**
+  - **Removed in v1 (with full 4-layer graph cleanup: part → `.rels` → `[Content_Types].xml` → in-part refs):**
+    - `docProps/custom.xml`, `docProps/thumbnail.*`
+    - `w:rsid*` & `w:rsids`, `w14:docId` & `w15:docId`, `xl/workbook.xml` `x15ac:absPath`
+    - Word comments (`comments*` parts + `people.xml` + `commentRangeStart`/`End`/`Reference` anchors across story parts)
+    - Excel legacy notes (4-piece cleanup: `comments*.xml`, note shapes in `vmlDrawing*.vml` removing the drawing only if no form controls remain, `<legacyDrawing>`, both relationships) + threaded comments (`threadedComments`, `persons`)
+    - PowerPoint comments (`modernComment_*.xml`, `authors.xml`, legacy `commentAuthors.xml`)
+    - `customXml/` parts classified as SharePoint / document-management properties only (preserve bibliography/citation & content-control parts!)
+    - Tracked changes (`O10`): detect & count all revision elements + `w:delText` across story parts; **block** clean with clear warning (*"Contains N tracked changes including deleted text — accept or reject in Word first"*), with explicit override that anonymizes author/date attributes across all story parts (never silently "accepts" changes).
+  - **Detected Only in v1 (surfaced as findings with location & risk):**
+    - Speaker notes, external `TargetMode="External"` templates/links, printer settings parts, sensitivity labels (`docMetadata/LabelInfo.xml`, `MSIP_Label_*` — never auto-removed), pivot caches, embedded chart workbooks, cropped-picture remnants, cached `AUTHOR`/`FILENAME` fields, embedded media EXIF (`*/media/*`), macros.
+- **Explicit OOXML Preset Definitions (`O14`):**
+
+| Field / Surface | **Corporate Clean** | **Fresh Document** |
+| --- | --- | --- |
+| `dc:creator`, `cp:lastModifiedBy` | Clear | Leave as-is (or clear if checkbox ticked) |
+| `Company`, `Manager` (`app.xml`) | Clear | Leave as-is |
+| `Template` (`app.xml`) | Reset to `Normal.dotm` / clear | Leave as-is |
+| `cp:revision` | Reset to `1` | Reset to `1` |
+| `TotalTime` (`app.xml`) | Reset to `0` | Reset to `0` |
+| `dcterms:created` / `modified` | Leave as-is | Set both to current UTC time (minute-truncated for Word) |
+| `cp:lastPrinted` | Clear | Clear |
+| ZIP entry timestamps | Normalise to `1980-01-01` | Normalise to `1980-01-01` |
+| Comments, `people.xml`, `custom.xml`, thumbnails, `rsids`, `docIds`, `absPath`, SharePoint `customXml` | Remove (4-layer cleanup; blocks if tracked changes exist unless overridden) | Leave comments/content untouched; normalise ZIP + remove `rsids`/`docIds` optional toggle |
+
+### 5.2 Native PDF Engine (`T1`, `P1`–`P6`)
+- **Architecture:** Pinned `lopdf` behind a `PdfEngine` trait; `qpdf` (12.4.2+, Apache-2.0) serves as CI/dev test oracle from day one and is the owner-approved fallback writer if `lopdf` fails the M4 spike.
+- **M4 Corpus Spike (Gate before engine code, ≤ 1–2 days):**
+  - Run load → prune → save over a curated real-world corpus (100–300 diverse PDFs: Word/LibreOffice/LaTeX exports, scanned PDFs, PDF/A, signed, incremental updates, non-ASCII, large files; not committed).
+  - **Exit Criteria:** ≥ 98% clean load on valid unencrypted PDFs, 0 escaping panics (behind `catch_unwind`), 0 `qpdf --check` errors on outputs, 0 visual page-raster diffs on sampled/rendered pages, acceptable peak memory (used to set v1 max PDF file-size cap).
+  - If `lopdf` passes, ship `lopdf` and document its `f32` real-number precision limitation in README. If it fails, switch writer implementation behind `PdfEngine` to bundled `qpdf` (Apache-2.0, added to `THIRD-PARTY-NOTICES`).
+- **Mandatory Save Rules (Every Edit or Strip):**
+  - Remove stale trailer keys (`Prev`, `XRefStm`), call `prune_objects()`, never use `IncrementalDocument`.
+  - Use `lopdf::Object::string_literal` / `text_string()` & `decode_text_string()` for proper UTF-16BE / PDFDocEncoding (tested with Cyrillic & CJK).
+  - On **Edit:** synchronize `/Info` and regenerate a minimal XMP packet (preserving PDF/A markers with warning).
+  - On **Strip:** remove `/Info`, catalog & per-object `/Metadata`, `/PieceInfo`, page thumbnails, and regenerate both `/ID` strings. Optional toggle to anonymize annotation authors.
+  - **Detectors (Coverage Matrix):** `/Info`, `/ID`, catalog & per-object `/Metadata`/XMP history, annotations, `/PieceInfo`, embedded files, thumbnails, embedded JPEG EXIF/XMP (via ExifTool `-ee`), form values, scripts, hidden layers, digital signatures.
+- **Structural Verification (`P1`, replaces raw-byte scan):**
+  - Re-parse written PDF and assert: (1) expected `/Info` keys only / absent, (2) no catalog `/Metadata` (report any per-object streams), (3) all objects reachable from trailer, (4) single revision, (5) search decoded strings & decompressed streams for removed values and report by *location* (`metadata structure` vs `page content`), (6) cross-check via ExifTool read-only parse (plus `qpdf --check` in CI).
+  - UI wording: `"No document-level metadata structures remain"`.
+
+### 5.3 Persistent ExifTool Sidecar Bridge (`T3`, `T5`, `E1`–`E15`)
+- **Packaging & Integrity:**
+  - `scripts/fetch-exiftool.ps1` downloads exact pinned Windows 64-bit zip (newest release with all security fixes, ≥ 13.60) and verifies SHA-256 against `checksums.txt`. Fails build on mismatch.
+  - Bundled via Tauri `bundle.resources` (`"resources/exiftool/": "exiftool/"`), resolved via `BaseDirectory::Resource` + `dunce::simplified`. Startup `-ver` probe only (no runtime SHA check).
+  - Cross-platform launcher abstraction: `(program, leading_args, env)`.
+- **Process Hygiene & Isolation (`W4`, `E3`, `E11`, `E12`):**
+  - Single `spawn_sidecar()` helper: `CREATE_NO_WINDOW`, Windows kill-on-close Job Object (with active-process limit of 1 once M5 confirms launcher spawns no child), `env_clear()` + minimal Windows system env (no Perl vars), private empty working directory, concurrent stdout/stderr reader tasks.
+  - First CLI arg is always `-config ""` to disable `.ExifTool_config` autoloading.
+  - **Split Reader / Writer (`T5`):** One persistent `-stay_open True -@ -` worker for fast interactive reads (random numeric nonce `-execute<rand>` / `{ready<rand>}`, JSON-only stdout, `-echo4` stderr sentinel, lossy UTF-8 decode, kill & respawn on desync); **one-shot process per write job** so large video scrubs never block UI inspection, monitored by a temp-file growth watchdog (not fixed wall-clock timeout) with clean kill-and-delete cancellation.
+- **Write Contract & Injection Defense (`E2`, `E4`–`E9`, `E13`):**
+  - **Capability Table:** Built from `-listwf` at startup intersected with v1 policy.
+  - **Server-Side Tag Catalogue:** Writable tags = `(tags read from file ∪ curated editable list) ∩ writable list − denylist` (`System` group, `FileName`, `Directory`, `HardLink`, `SymLink`, `FilePermissions`, `FileModifyDate`, `FileCreateDate`, `Geotag`, `json`, `j`, `csv`, etc.). Require `Group:Tag`; always emit `-Group:Tag=`. Presets use Rust constants.
+  - **Escaping:** Every write line emitted as `#[CSTR]-Group:Tag=<escaped>` (escaping `\`, CR, LF, control bytes; rejecting NUL; never enabling `-ec`). Property-tested with injection strings (`\n-FileName=x`, `#`, `<`, `=`, leading spaces, non-BMP/Cyrillic).
+  - **Temp-Copy Writes (`E5`):** Never run ExifTool on the user's original. Copy to target-volume temp file → run `exiftool -overwrite_original -XMPToolkit= ...` → verify `ImageDataHash` (`E13`) + re-read diff → finalize via Save-as-Copy or `ReplaceFileW`. Sweep `*_exiftool_tmp` on error/startup.
+  - **Safe Image Strip (`E6`):** Strip all then copy back `ColorSpaceTags` and `Orientation` (exact args verified in M5), with opt-in "Also remove ICC colour profile". Verify identical decoded pixels & orientation in tests.
+  - **Video Strip (`E9`):** Labelled `"Container tags only"`; run post-strip `-ee` pass and report any residual timed GPS/telemetry metadata honestly.
+
+### 5.4 Timestamp Engine (`N1`–`N11`, `E10`)
+- **Typed Time Model (`N6`):** Rust enum `TypedTime` (`Instant { secs, nanos }`, `Local { year..nanos }`, `WithOffset { .. }`) serialized as strings; frontend sends typed intents (`Set`, `CopyFrom`, `NormaliseArchive1980`, `Leave`) and never echoes untouched timestamps back.
+- **No-Atime Read (`N5`):** Capture `Created`, `Modified`, `Accessed`, `Changed` before first read; open inspection handles with Windows `SetFileTime` do-not-update-atime sentinel (`-1`) and full file sharing (`FILE_SHARE_READ | WRITE | DELETE`).
+- **Precision & Explanation Rules (`N2`, `N3`, `N10`, `N11`):**
+  - Per-producer precision table (Word: minute; Excel/PPT/PDF: second; ZIP: 2s local; EXIF: second; NTFS: 100 ns; FAT/exFAT detected via `GetVolumeInformationW`). Historical DST-aware local/UTC conversion.
+  - Explain differences with severity (`info` / `notable` / `anomaly`) — e.g., *"OS Created is later than Modified — typical of a copied or downloaded file"* (`info`) vs. *"Internal Created is after Internal Modified"* (`anomaly`). Exclude QuickTime dates from naive mismatch rules (`E9`).
+  - Detect cloud-synced folders (OneDrive/Dropbox/iCloud) and OneDrive Files On-Demand placeholders (`T5`, `N10`) before opening/writing.
+- **OS Timestamp Mutation (`N7`):** Use `std::fs::set_times` (Rust ≥ 1.99) + `FileTimesExt::set_created` strictly **after** final file placement, validating against zero FILETIME.
+
+### 5.5 IPC Security, Staging, Verification & Atomic Replace (`T4`, `W1`–`W10`, `F1`–`F7`)
+- **Opaque `FileId` IPC (`T4`, `W1`):**
+  - Paths **never** cross JS → Rust IPC. Rust ingests paths solely from `WindowEvent::DragDrop` and Rust-invoked dialog plugin (`pick_files`/`save_file`), minting a random 128-bit `FileId` bound to `{ path, volume_serial, file_index, size, mtime }`.
+  - Every command is registered in `build.rs` (`AppManifest::commands`), explicitly allowed in the single-window capability file (no `fs`, `shell`, `opener`, `http` plugins; `withGlobalTauri: false`; `incognito: true`; `on_navigation` app-origin guard).
+  - Before every read/write, re-open and verify file identity + size + mtime (detects external Word edits or swap races).
+- **Staged Temp + Pre-Replace Verification (`F2`, `F3`):**
+  - Check free disk space on target volume first (`T5`).
+  - Execute the edit/strip onto a same-volume temp file (`<target>.metaforge.tmp.<rand>`).
+  - Re-open temp file with the same engine, verify payload invariants (OOXML: untouched entries identical name/CRC/size; Media: `ImageDataHash`; PDF: page count + non-metadata stream hashes) + structural checks (`P1`).
+  - **Staged Before/After Diff (`F3`):** Compute the Diff Preview directly from the verified temp file vs. original; when the user clicks Confirm, commit that exact verified temp file without re-running the engine! (For very large files > 50 MB, show an intent confirmation first before staging so UI feels instant.)
+- **Windows File Placement (`F1`, `F6`, `F7`, `W9`):**
+  - **Save as Copy (Default):** Configurable suffix (default `_clean`, auto-incrementing if exists) or Save As dialog; carries `Zone.Identifier` and surfaces it as a finding; uses current OS times by default.
+  - **Overwrite In-Place (Opt-in, explicit "Cannot be undone" confirm):** Uses Windows **`ReplaceFileW`** (preserving Created time, explicit ACLs, `Zone.Identifier`, Hidden attribute), with documented `MoveFileEx` + security-descriptor/attribute copy fallback + warning. Checks read-only targets (prompt before clear/restore) and hard-link count > 1 (warn). Maps sharing violations (*"Close file in Microsoft Word"*) and Controlled Folder Access (`W9`) to actionable errors.
+  - Startup sweeps any stray `*.metaforge.tmp.*` / `*_exiftool_tmp` from prior crashes.
+
+---
+
+## 6. Frontend UI & UX Architecture
+
+- **Aesthetic (ADR-006):** Linear/Raycast-inspired dark-first studio UI (`zinc-950`/`zinc-900`, crisp `1px` borders, semantic emerald/amber/rose badges) with full Light mode toggle via CSS tokens and locally bundled fonts (`W3`).
+- **XSS & Large-Payload Hardening (`W2`):** ESLint ban on `dangerouslySetInnerHTML`/`innerHTML`, CSP (`script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'`), virtualized tag table, truncated/expandable large values, visible rendering of control & bidi characters.
+- **Note on Sidebar Drag-Drop (`T4`):** Because native Tauri drag-drop is enabled on Windows (disabling HTML5 drag-drop inside WebView2), sidebar file re-ordering does not rely on HTML5 DnD.
+- **Views:**
+  1. **Empty State:** Drag-and-drop canvas + Rust Open Files button + supported format & capability summary + local/offline honesty note.
+  2. **Workspace:** Left file queue sidebar (opaque `FileId`, engine/capability badge, risk dot) | Main Inspector (`Overview & Privacy` + Presets + Coverage Matrix drawer, `Timestamps` 3-layer cards + plain-English explanation rules + Sync/Normalise, `All Raw Tags` read-only searchable table) | Sticky Bottom Bar (`Save as Copy` [default] / `Overwrite In-Place` toggle, `Review Diff & Save`).
+
+---
+
+## 7. Security & Threat Model
+
+| Threat | Mitigation | Verification |
+| --- | --- | --- |
+| ExifTool `-@ -` argfile / pseudo-tag injection (`E2`, `E4`) | Server-side tag catalogue (`Group:Tag`), denylist (`FileName`, `Directory`, `Geotag`, `json`, etc.), read-only raw tag table, `#[CSTR]` line encoding, no shell, `-config ""`, clean env | Property tests with `\n-FileName=x`, `#`, `<`, `=`, NUL, Cyrillic |
+| WebView XSS from malicious metadata (`W2`) | No `dangerouslySetInnerHTML`/`innerHTML` (lint-enforced), strict script CSP, control/bidi char escaping, virtualized/capped rendering | Permanent XSS-payload metadata fixture test |
+| Compromised WebView reading/writing arbitrary files (`T4`, `W1`) | Paths never cross JS→Rust; opaque 128-bit `FileId` minted from native drop/dialog; `AppManifest::commands` capability gating; `on_navigation` guard; no `fs`/`shell`/`opener`/`http` plugins | Capability & IPC audit in M1 + unit tests |
+| ACL / Mark-of-the-Web loss on replace (`F1`) | `ReplaceFileW` for in-place overwrite; explicit `Zone.Identifier` carry + finding on Save-as-Copy; hard-link & read-only checks | Automated NTFS integration tests in M2 |
+| `zip` crate DoS / parser-differential bypass (`O3`, `O6`, `O7`) | Exact `zip` pin (`default-features = false`, deflate only), strict central-directory pre-validator, counting-reader byte caps (256 MB/part, 1 GB total), `cargo-deny` in CI | Malformed/duplicate-entry/zip-bomb fixture tests in M3 |
+| Office file corruption after clean (`O1`, `O8`–`O11`) | Relationship-type discovery, 4-layer graph cleanup, tracked-change block, `raw_copy_file` + 1980 stamps, pre-replace CRC invariant check | Microsoft 365 automation open-check + Open XML SDK validator in M3 |
+| PDF metadata surviving scrub (`T1`, `P1`, `P2`) | Full rewrite (`prune_objects()`, drop `Prev`/`XRefStm`, regen `/ID`), structural re-parse verification, ExifTool cross-check | M4 corpus spike + `qpdf --check` + ExifTool cross-check in CI |
+| Unexpected outbound network / WebView profile leaks (`W8`) | `incognito: true`, wry default flags kept plus `--disable-background-networking --disable-component-update --disable-domain-reliability --no-pings` (M1), CSP `connect-src` limited to IPC, bundled local fonts. Accepted, disclosed exception: WebView2's required diagnostic data (ADR-015) | `scripts/check-network.ps1` (NetLog + TCP/UDP, fails on anything but the ADR-015 connection), `scripts/check-webview.ps1`; config pinned by `security_audit` tests |
+| Un-scrubbed backup files left on disk (`S3`, `F4`) | Session Undo cut from v1; ExifTool writes only to temp (`-overwrite_original`); startup orphan temp sweep | Integration tests checking zero leftover `*_original` / `*.tmp` |
+
+---
+
+## 8. Milestones & Exit Criteria (Re-ordered per S5 & S7)
+
+- [x] **M0 — Consensus & Repo Setup**
+  - [x] Round 1 plan drafted (`docs/PLAN.md`)
+  - [x] Round 2 skeptical critique & empirical labs (`docs/PLAN_REVIEW.md`, `scripts/labs/`)
+  - [x] Round 3 reconciliation, 7 owner decisions & ADRs locked (`docs/DECISIONS.md`)
+- [ ] **M1 — Toolchain, Scaffold, CI & Security Skeleton** (code complete; only "CI green" remains, see below and `docs/HANDOFF.md`)
+  - [x] Install Rust (`rust-toolchain.toml` ≥ 1.99) + MSVC Build Tools; add `scripts/fetch-exiftool.ps1` (pinned SHA-256)
+  - [x] Scaffold Tauri v2 (2.x pinned) + React + TypeScript + Tailwind + shadcn/ui + local fonts + `THIRD-PARTY-NOTICES`
+  - [x] Implement `FileRegistry` (opaque 128-bit `FileId`, native `DragDrop` + Rust dialog ingress), `AppManifest::commands` capabilities, strict CSP, `incognito: true`, `on_navigation` guard
+  - [x] Add GitHub Actions CI (`windows-latest`: `fmt`, `clippy -D warnings`, `cargo test`, `cargo-deny`, `tsc`, `npm run build`) — written, not yet run (no GitHub remote)
+  - [ ] **M1 Exit Gate:** `npm run tauri dev` boots with ExifTool `-ver` probe; the built app makes no network requests of its own and loads nothing remote, with WebView2's required diagnostic connection as the only, disclosed exception (ADR-015); CI green.
+    - [x] `tauri dev` boots; startup probe reports ExifTool 13.64 from the bundled resources; `tauri dev` copies resources next to the debug exe
+    - [x] All local checks pass; `scripts/check-webview.ps1` passes 18/18 on the release build (CSP, IPC capability gating, navigation guard)
+    - [x] Outbound check: `scripts/check-network.ps1` (NetLog + process-tree TCP/UDP) passes on the release build, with the ADR-015 connection as the only accepted endpoint; it fails as intended on a forced `example.com` request
+    - [ ] CI green on GitHub (needs a remote and a push)
+- [ ] **M2 — Safety Layer & Timestamp Rule Engine (Rust + Tests)**
+  - [ ] Implement `safety/replace.rs` (`ReplaceFileW`, fallback, read-only & hard-link checks, `Zone.Identifier` carry/inspect, Controlled Folder Access mapping)
+  - [ ] Implement `safety/staging.rs` (same-volume temp staging, free-space check, startup orphan sweep)
+  - [ ] Implement `engines/timestamps/` (`TypedTime`, no-atime read, `fs::set_times`, volume FS & cloud-folder detection, per-producer precision + explanation rule engine)
+  - [ ] **M2 Exit Gate:** Automated NTFS tests covering the entire `F1` replace matrix, tunneling isolation, 100 ns round-trip, and table-tested timestamp explanation rules.
+- [ ] **M3 — Native OOXML Engine (`.docx`, `.xlsx`, `.pptx`) + Real Office Gate**
+  - [ ] Implement strict ZIP pre-validator, counting-reader caps, `raw_copy_file` + 1980 stamps, relationship-type discovery
+  - [ ] Implement typed `core.xml`/`app.xml`/`custom.xml`/`*.rels`/`[Content_Types].xml` + streaming `quick-xml` story filter
+  - [ ] Implement broad detectors + narrow 4-layer cleanups (Word/Excel/PowerPoint comments, Excel 4-piece notes, rsids, docIds, `absPath`, SharePoint `customXml`, tracked-change block/anonymize) + `Corporate Clean` & `Fresh Document` presets
+  - [ ] Commit sanitized Office-authored & LibreOffice fixtures + CI PII-leak grep check
+  - [ ] **M3 Exit Gate:** No-op byte-identity property tests pass; malformed/duplicate-entry/zip-bomb tests pass; real Microsoft 365 automation open-check (Word/Excel/PowerPoint) + Open XML SDK validation pass on every cleaned fixture.
+- [ ] **M4 — PDF Corpus Spike & PDF Engine**
+  - [ ] Run time-boxed `lopdf` corpus spike (100–300 real-world PDFs) against `qpdf --check`, `catch_unwind`, raster equality, and memory budget; lock `lopdf` vs `qpdf` fallback decision
+  - [ ] Implement `PdfEngine` (`/Info` + XMP sync edit, full-rewrite strip with `prune_objects()` & `/ID` regen, Cyrillic/CJK encoding, encrypted/signed/PDF-A handling)
+  - [ ] Implement structural verifier (`P1`) + ExifTool cross-check
+  - [ ] **M4 Exit Gate:** Spike exit criteria met (or `qpdf` fallback integrated); zero `qpdf --check` errors; structural + ExifTool cross-check pass on Cyrillic/CJK/incremental/complex fixtures.
+- [ ] **M5 — ExifTool Sidecar Bridge & Media Engine**
+  - [ ] Implement `spawn_sidecar()` (`CREATE_NO_WINDOW`, Job Object, `-config ""`, clean env, concurrent stderr drain) + verify launcher process tree
+  - [ ] Implement persistent `-stay_open` reader (random nonce, `-echo4`) + one-shot writer with temp-growth watchdog & cancellation
+  - [ ] Implement `-listwf` capability table, server-side tag catalogue, `#[CSTR]` encoder, temp-copy writes, `ImageDataHash` invariant, colour/orientation-preserving image strip, container-only video strip + `-ee` residual report
+  - [ ] (from M1) The bundled launcher uses ANSI Windows APIs: keep launching via ASCII short paths (`platform::ascii_path`) and pass every file name through the UTF-8 `-@` argfile with `-charset filename=utf8`, never argv
+  - [ ] (from M1) Probe warns when `HKCU`/`HKLM\SOFTWARE\Perl` holds `lib`/`sitelib`/`vendorlib` or `PERL*` values (they reach the bundled Perl despite `env_clear()`)
+  - [ ] **M5 Exit Gate:** Injection property tests pass; long-path (>260) + Cyrillic filename tests pass; image strip preserves decoded pixels & orientation; video strip produces honest `-ee` residual report; zero `*_original` leaks.
+- [ ] **M6 — Frontend UI (Linear/Raycast Studio Experience)**
+  - [ ] App shell, Dark/Light theme, drag-and-drop workspace & `FileId` sidebar
+  - [ ] Overview & Privacy tab (Risk Badges, Presets, human-readable forms, Coverage Matrix drawer)
+  - [ ] Timestamps tab (3-layer cards, explained rules, Sync & Normalise 1980 actions, forensic honesty note)
+  - [ ] Read-only searchable/virtualized All Raw Tags tab (with control/bidi escaping)
+  - [ ] Staged Before/After Diff Preview modal + Save-as-Copy / Overwrite ("cannot be undone") UX
+  - [ ] (from M1) Fail-closed native WebView2 `NavigationStarting` handler: tauri-runtime-wry 2.13 lets through any navigation whose URL `url::Url` cannot parse
+  - [ ] (from M1) Persist the theme preference on the Rust side: the incognito webview forgets `localStorage` on every launch
+  - [ ] (from M1) Frontend unit tests (e.g. Vitest) for `visibleText` and IPC error mapping; extend `scripts/check-webview.mjs` with the XSS-payload fixture
+  - [ ] **M6 Exit Gate:** Permanent XSS-payload fixture renders safely with zero execution; strict TypeScript (`tsc --noEmit`) & ESLint no-`innerHTML` pass; full manual E2E flow on Office, PDF, image, video, and audio files.
+- [ ] **M7 — Packaging, Final QA & GitHub Launch**
+  - [ ] Build & test **both NSIS `.exe` and `.msi`** installers on Windows (document WebView2 bootstrapper mode & unsigned SHA-256 verification)
+  - [ ] Final manual real-app QA (Word, Excel, PowerPoint, Edge/Acrobat PDF, Photos, external `exiftool`)
+  - [ ] (from M1, ADR-015) Keep WebView2 crash dumps on the user's computer (`IsCustomCrashReportingEnabled`): add the option to wry upstream or carry a small patch, then update the README note
+  - [ ] (from M1, ADR-015) Windows Firewall test (admin; approve the UAC prompt): block all of the app's traffic, confirm every feature still works, remove the rules
+  - [ ] (from M1) Installer QA from a profile/install folder with non-ANSI characters; decide what the uninstaller does with `%LOCALAPPDATA%\org.metaforge.desktop` (WebView2 keeps an `EBWebView` folder there even in incognito); ship full OFL font licence texts and a generated dependency licence list
+  - [ ] Write polished `README.md` (demo screenshots/GIF, accurate comparison vs ExifCleaner/MAT2/ExifToolGUI, Coverage Matrix, security architecture, SHA-256 verification instructions)

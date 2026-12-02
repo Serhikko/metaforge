@@ -1,0 +1,44 @@
+MetaForge - Third-Party Notices
+===============================
+
+MetaForge itself is released under the MIT Licence (see LICENSE).
+
+Bundled programs (Windows installers)
+-------------------------------------
+The installers include the components below, unmodified, in the "exiftool" folder of the installation
+directory. MetaForge runs them as a separate program; it does not link to them. Their own licence files are
+installed alongside them in "exiftool/exiftool_files/".
+
+They are fetched at build time by scripts/fetch-exiftool.ps1, which pins the package version and its SHA-256.
+
+1. ExifTool 13.64
+   Author:  Phil Harvey
+   Website: https://exiftool.org/
+   Licence: ExifTool is free software distributed under the same terms as Perl itself, that is, at your
+            option, the Artistic License or the GNU General Public License. The Windows package includes the
+            GNU GPL version 3 text as exiftool_files/LICENSE.
+   Source:  https://exiftool.org/ (Image-ExifTool-13.64.tar.gz) and https://github.com/exiftool/exiftool
+
+2. Strawberry Perl runtime (perl.exe, perl532.dll, Perl modules and supporting DLLs)
+   Website: https://strawberryperl.com/
+   Licence: Perl is distributed under the Artistic License or the GNU General Public License. The bundled
+            third-party libraries carry their own licences, collected in
+            exiftool_files/Licenses_Strawberry_Perl.zip.
+   Source:  https://strawberryperl.com/ and https://github.com/StrawberryPerl
+
+3. Windows ExifTool package and launcher (exiftool.exe)
+   Author:  Oliver Betz
+   Website: https://oliverbetz.de/pages/Artikel/ExifTool-for-Windows
+   Licence: The launcher is released under CC0 1.0 (public domain dedication), as stated in
+            exiftool_files/readme_windows.txt.
+
+Fonts
+-----
+4. Inter (variable) and JetBrains Mono (variable), bundled from the @fontsource-variable npm packages.
+   Licence: SIL Open Font License 1.1. The full licence texts will be shipped with the first release (M7).
+
+Compiled-in libraries
+---------------------
+Rust crates (src-tauri/Cargo.lock) and npm packages (package-lock.json) compiled into MetaForge are used under
+their own permissive licences; `cargo deny check licenses` enforces an allow-list in CI. A generated
+per-dependency licence list will be added before the first release (M7).

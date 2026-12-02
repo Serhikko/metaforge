@@ -1,0 +1,113 @@
+Windows build 26300 | PowerShell 7.7.0 | Office build 16.0.20625 | run at 2026-12-02 02:37:21Z
+All files are synthetic and live in a new folder under the system temp directory.
+
+=== 1. Word: the three layers right after a first save ===
+word.docx (one comment), first save
+    internal: created=2026-12-02T02:37:00Z modified=2026-12-02T02:37:00Z revision=1
+    file system: created=2026-12-02T02:37:25Z written=2026-12-02T02:37:25Z | zip entries not stamped 1980-01-01: 0 of 16
+--- word.docx as written by Word: 16 entries
+     3 entries: madeBy=0x002D need=20 flags=0x0006 method=8 stamp=1980-01-01 00:00:00 centralExtraLen=0 extAttr=0x00000000 localFlags=0x0006 localExtra(id/len)=0xA220/264 localStampSame=True
+     2 entries: madeBy=0x002D need=20 flags=0x0006 method=8 stamp=1980-01-01 00:00:00 centralExtraLen=0 extAttr=0x00000000 localFlags=0x0006 localExtra(id/len)=0xA220/520 localStampSame=True
+    11 entries: madeBy=0x002D need=20 flags=0x0006 method=8 stamp=1980-01-01 00:00:00 centralExtraLen=0 extAttr=0x00000000 localFlags=0x0006 localExtra(id/len)=none localStampSame=True
+    order: [Content_Types].xml | _rels/.rels | word/document.xml | word/_rels/document.xml.rels | word/comments.xml | word/theme/theme1.xml | word/settings.xml | word/styles.xml | word/webSettings.xml | word/commentsExtended.xml | word/commentsIds.xml | word/commentsExtensible.xml | word/fontTable.xml | word/people.xml | docProps/core.xml | docProps/app.xml
+
+=== 2. Word: what a fresh file contains (names and yes/no only) ===
+core.xml date elements : <dcterms:created xsi:type="dcterms:W3CDTF">2026-12-02T02:37:00Z</dcterms:created>  <dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-02T02:37:00Z</dcterms:modified>
+core.xml child elements: cp:coreProperties, dc:title, dc:subject, dc:creator, cp:keywords, dc:description, cp:lastModifiedBy, cp:revision, dcterms:created, dcterms:modified
+app.xml child elements : Properties, Template, TotalTime, Pages, Words, Characters, Application, DocSecurity, Lines, Paragraphs, ScaleCrop, Company, LinksUpToDate, CharactersWithSpaces, SharedDoc, HyperlinksChanged, AppVersion
+document.xml has w:rsid* attributes: True | settings.xml has w:rsids: True, w14:docId: True, w15:docId: True
+comment anchors in document.xml: commentRangeStart, commentRangeEnd, commentReference
+w:comment attributes: w:id w:author w:date w:initials
+people.xml present | presenceInfo has a provider attribute: True, a user-id attribute: True
+
+=== 3. Word: which inconsistent packages open (Documents.Open, read-only, OpenAndRepair:=False, alerts off) ===
+W0  untouched Word-written file                                    OPENED  comments=1  text='Synthetic test content for review'
+W1  comment parts deleted; overrides, relationships, anchors left  FAILED  The file appears to be corrupted.
+W2  parts + overrides removed; relationships, anchors left         FAILED  The file appears to be corrupted.
+W3  parts + overrides + relationships removed; anchors left        FAILED  The file appears to be corrupted.
+W4  full cleanup (parts, overrides, relationships, anchors)        OPENED  comments=0  text='Synthetic test content for review'
+W5  parts + relationships + anchors removed; stale overrides left  OPENED  comments=0  text='Synthetic test content for review'
+W6  parts + overrides + anchors removed; dangling relationships left OPENED  comments=0  text='Synthetic test content for review'
+W7  only anchors removed (comment parts still in the package)      OPENED  comments=0  text='Synthetic test content for review'
+W8  core.xml: xsi:type removed from dcterms:created                FAILED  The file appears to be corrupted.
+W9  core.xml: created = date only (2020-01-01)                     OPENED  comments=1  text='Synthetic test content for review'
+W10 core.xml: created with a +02:00 offset                         OPENED  comments=1  text='Synthetic test content for review'
+W11 core.xml: created with 7 fractional digits                     OPENED  comments=1  text='Synthetic test content for review'
+W12 core.xml: created = not-a-date                                 FAILED  The file appears to be corrupted.
+W13 core.xml: duplicate dc:title element                           FAILED  The file appears to be corrupted.
+W14 core.xml: cp:revision = abc                                    FAILED  The file appears to be corrupted.
+W15 core.xml and app.xml deleted; relationships and overrides left OPENED  comments=1  text='Synthetic test content for review'
+W16 duplicate word/document.xml entry: original first, altered second FAILED  The file appears to be corrupted.
+W17 duplicate word/document.xml entry: altered first, original second FAILED  The file appears to be corrupted.
+W18 DOCTYPE declaration added to core.xml                          FAILED  The file appears to be corrupted.
+timing: 10 read-only opens of word.docx took 2.2 s
+
+=== 4. Word: a package partly rewritten by another ZIP library, before and after a normal save in Word ===
+--- rezipped.docx (word/document.xml rewritten through .NET ZipArchive): 16 entries
+     1 entries: madeBy=0x0014 need=20 flags=0x0000 method=8 stamp=2026-12-02 02:37:32 centralExtraLen=0 extAttr=0x00000000 localFlags=0x0000 localExtra(id/len)=none localStampSame=True
+     3 entries: madeBy=0x002D need=20 flags=0x0006 method=8 stamp=1980-01-01 00:00:00 centralExtraLen=0 extAttr=0x00000000 localFlags=0x0006 localExtra(id/len)=0xA220/264 localStampSame=True
+     2 entries: madeBy=0x002D need=20 flags=0x0006 method=8 stamp=1980-01-01 00:00:00 centralExtraLen=0 extAttr=0x00000000 localFlags=0x0006 localExtra(id/len)=0xA220/520 localStampSame=True
+    10 entries: madeBy=0x002D need=20 flags=0x0006 method=8 stamp=1980-01-01 00:00:00 centralExtraLen=0 extAttr=0x00000000 localFlags=0x0006 localExtra(id/len)=none localStampSame=True
+    order: [Content_Types].xml | _rels/.rels | word/_rels/document.xml.rels | word/comments.xml | word/theme/theme1.xml | word/settings.xml | word/styles.xml | word/webSettings.xml | word/commentsExtended.xml | word/commentsIds.xml | word/commentsExtensible.xml | word/fontTable.xml | word/people.xml | docProps/core.xml | docProps/app.xml | word/document.xml
+rezipped.docx after an edit + save in Word
+    internal: created=2026-12-02T02:37:00Z modified=2026-12-02T02:37:00Z revision=2
+    file system: created=2026-12-02T02:37:32Z written=2026-12-02T02:37:33Z | zip entries not stamped 1980-01-01: 0 of 16
+
+=== 5. Word: file-system times set to 2001/2002, then an edit + save in Word ===
+fstimes.docx after the save
+    internal: created=2026-12-02T02:37:00Z modified=2026-12-02T02:37:00Z revision=2
+    file system: created=2001-01-01T00:00:00Z written=2026-12-02T02:37:33Z | zip entries not stamped 1980-01-01: 0 of 16
+
+=== 6. Word: first save, then an edit + save in a LATER minute ===
+minute.docx after its first save
+    internal: created=2026-12-02T02:37:00Z modified=2026-12-02T02:37:00Z revision=1
+    file system: created=2026-12-02T02:37:24Z written=2026-12-02T02:37:24Z | zip entries not stamped 1980-01-01: 0 of 11
+waiting 31 s for the next minute...
+minute.docx after an edit + save in the next minute
+    internal: created=2026-12-02T02:37:00Z modified=2026-12-02T02:38:00Z revision=2
+    file system: created=2026-12-02T02:37:24Z written=2026-12-02T02:38:05Z | zip entries not stamped 1980-01-01: 0 of 11
+
+=== 7. Excel: layers, container and contents of a fresh workbook with one note ===
+excel.xlsx, first save
+    internal: created=2026-12-02T02:38:09Z modified=2026-12-02T02:38:10Z revision=
+    file system: created=2026-12-02T02:38:10Z written=2026-12-02T02:38:10Z | zip entries not stamped 1980-01-01: 0 of 13
+--- excel.xlsx as written by Excel: 13 entries
+     3 entries: madeBy=0x002D need=20 flags=0x0006 method=8 stamp=1980-01-01 00:00:00 centralExtraLen=0 extAttr=0x00000000 localFlags=0x0006 localExtra(id/len)=0xA220/264 localStampSame=True
+     2 entries: madeBy=0x002D need=20 flags=0x0006 method=8 stamp=1980-01-01 00:00:00 centralExtraLen=0 extAttr=0x00000000 localFlags=0x0006 localExtra(id/len)=0xA220/520 localStampSame=True
+     8 entries: madeBy=0x002D need=20 flags=0x0006 method=8 stamp=1980-01-01 00:00:00 centralExtraLen=0 extAttr=0x00000000 localFlags=0x0006 localExtra(id/len)=none localStampSame=True
+    order: [Content_Types].xml | _rels/.rels | xl/workbook.xml | xl/_rels/workbook.xml.rels | xl/worksheets/sheet1.xml | xl/theme/theme1.xml | xl/styles.xml | xl/sharedStrings.xml | xl/drawings/vmlDrawing1.vml | xl/worksheets/_rels/sheet1.xml.rels | xl/comments1.xml | docProps/core.xml | docProps/app.xml
+workbook.xml contains x15ac:absPath (absolute save folder): True
+sheet1.xml has <legacyDrawing>: True
+sheet1 relationships behind the note: comments -> ../comments1.xml ; vmlDrawing -> ../drawings/vmlDrawing1.vml
+
+=== 8. Excel: which inconsistent packages open (Workbooks.Open read-only, default load mode, alerts off) ===
+    (with alerts off Excel may repair silently, so OPENED is weaker evidence than for Word)
+X0 untouched Excel-written file                                            OPENED  notes=1  A1='Synthetic'
+X1 comments part deleted; relationship, override, VML, legacyDrawing left  OPENED  notes=0  A1='Synthetic'
+X2 comments part + its relationship + override removed; VML + legacyDrawing left OPENED  notes=0  A1='Synthetic'
+X3 VML part + relationships removed too; <legacyDrawing r:id> left in the sheet FAILED  Unable to get the Open property of the Workbooks class
+X4 full cleanup (comments, VML, both relationships, override, legacyDrawing) OPENED  notes=0  A1='Synthetic'
+X5 duplicate xl/workbook.xml entry appended                                FAILED  Unable to get the Open property of the Workbooks class
+X6 core.xml: xsi:type removed from dcterms:created                         FAILED  Unable to get the Open property of the Workbooks class
+
+=== 9. PowerPoint: layers, container and contents of a fresh deck with one comment and speaker notes ===
+ppt.pptx, first save
+    internal: created=2026-12-02T02:38:16Z modified=2026-12-02T02:38:16Z revision=1
+    file system: created=2026-12-02T02:38:15Z written=2026-12-02T02:38:16Z | zip entries not stamped 1980-01-01: 0 of 46
+--- ppt.pptx as written by PowerPoint: 46 entries
+     1 entries: madeBy=0x002D need=10 flags=0x0000 method=0 stamp=1980-01-01 00:00:00 centralExtraLen=0 extAttr=0x00000000 localFlags=0x0000 localExtra(id/len)=none localStampSame=True
+     3 entries: madeBy=0x002D need=20 flags=0x0006 method=8 stamp=1980-01-01 00:00:00 centralExtraLen=0 extAttr=0x00000000 localFlags=0x0006 localExtra(id/len)=0xA220/264 localStampSame=True
+     2 entries: madeBy=0x002D need=20 flags=0x0006 method=8 stamp=1980-01-01 00:00:00 centralExtraLen=0 extAttr=0x00000000 localFlags=0x0006 localExtra(id/len)=0xA220/520 localStampSame=True
+    40 entries: madeBy=0x002D need=20 flags=0x0006 method=8 stamp=1980-01-01 00:00:00 centralExtraLen=0 extAttr=0x00000000 localFlags=0x0006 localExtra(id/len)=none localStampSame=True
+    order: [Content_Types].xml | _rels/.rels | ppt/presentation.xml | ppt/slides/_rels/slide1.xml.rels | ppt/slides/slide1.xml | ppt/_rels/presentation.xml.rels | ppt/slideMasters/slideMaster1.xml | ppt/slideLayouts/_rels/slideLayout12.xml.rels | ppt/notesSlides/_rels/notesSlide1.xml.rels | ppt/slideLayouts/slideLayout3.xml | ppt/slideLayouts/_rels/slideLayout9.xml.rels | ppt/slideLayouts/slideLayout1.xml | ppt/slideLayouts/slideLayout2.xml | ppt/slideLayouts/slideLayout4.xml | ppt/slideLayouts/slideLayout5.xml | ppt/slideLayouts/slideLayout6.xml | ppt/slideLayouts/slideLayout7.xml | ppt/slideLayouts/slideLayout8.xml | ppt/slideLayouts/slideLayout9.xml | ppt/slideLayouts/slideLayout11.xml | ppt/slideLayouts/slideLayout12.xml | ppt/notesSlides/notesSlide1.xml | ppt/slideLayouts/slideLayout10.xml | ppt/slideMasters/_rels/slideMaster1.xml.rels | ppt/slideLayouts/_rels/slideLayout1.xml.rels | ppt/slideLayouts/_rels/slideLayout2.xml.rels | ppt/slideLayouts/_rels/slideLayout3.xml.rels | ppt/slideLayouts/_rels/slideLayout5.xml.rels | ppt/slideLayouts/_rels/slideLayout6.xml.rels | ppt/slideLayouts/_rels/slideLayout7.xml.rels | ppt/slideLayouts/_rels/slideLayout8.xml.rels | ppt/slideLayouts/_rels/slideLayout4.xml.rels | ppt/slideLayouts/_rels/slideLayout10.xml.rels | ppt/slideLayouts/_rels/slideLayout11.xml.rels | ppt/notesMasters/notesMaster1.xml | ppt/theme/theme1.xml | ppt/theme/theme2.xml | ppt/authors.xml | ppt/notesMasters/_rels/notesMaster1.xml.rels | docProps/thumbnail.jpeg | ppt/comments/modernComment_100_1EBA555D.xml | ppt/presProps.xml | ppt/viewProps.xml | ppt/tableStyles.xml | docProps/core.xml | docProps/app.xml
+comment, author and notes entries: ppt/notesSlides/_rels/notesSlide1.xml.rels, ppt/notesSlides/notesSlide1.xml, ppt/notesMasters/notesMaster1.xml, ppt/authors.xml, ppt/notesMasters/_rels/notesMaster1.xml.rels, ppt/comments/modernComment_100_1EBA555D.xml
+thumbnail entry present: True
+
+=== 10. PowerPoint: which inconsistent packages open (Presentations.Open read-only, no window) ===
+P0  untouched PowerPoint-written file                                      OPENED  comments=1
+P1  comment + author parts deleted; relationships and overrides left       FAILED  The file or directory is corrupted and unreadable. (0x80070570)
+P1a parts + overrides removed; relationships left (dangling relationship)  FAILED  The file or directory is corrupted and unreadable. (0x80070570)
+P1b parts + relationships removed; overrides left (stale override)         OPENED  comments=0
+P2  parts, relationships and overrides all removed                         OPENED  comments=0
+
+lab folder removed

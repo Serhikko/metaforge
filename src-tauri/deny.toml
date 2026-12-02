@@ -1,0 +1,41 @@
+# cargo-deny policy (CONVENTIONS §3). Run: cargo deny --locked check   (from src-tauri/)
+
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+# Every RustSec advisory (vulnerable, unmaintained, unsound) anywhere in the tree fails the build until it is
+# fixed or explicitly ignored here with a reason and a review date. cargo-deny 0.22 checks unmaintained and
+# unsound only for direct dependencies unless told otherwise, hence "all".
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Permissive licences only, limited to those the current dependency tree actually uses; MetaForge is MIT.
+# Adding a licence here is a project decision (MPL-2.0 is file-level copyleft, used unmodified by Tauri deps).
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "Zlib",
+  "Unicode-3.0",
+  "MPL-2.0",
+  "CC0-1.0",
+  "0BSD",
+  "Unlicense",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Tauri's dependency tree legitimately carries several versions of some crates.
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = false
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

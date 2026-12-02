@@ -1,0 +1,69 @@
+Windows build 26300 | PowerShell 7.7.0 | file system of the temp volume: NTFS
+Run at 2026-12-02 02:37:03Z. Every original below starts with created=2001-01-01, written=2002-02-02,
+a Zone.Identifier stream (Mark-of-the-Web), an explicit ACL entry for Guests, and the Hidden attribute.
+
+=== 1. Baseline (before any replace) ===
+original
+    content=ORIGINAL  created=2001-01-01 00:00:00Z  written=2002-02-02 00:00:00Z  attrs=Hidden
+    streams=[:$DATA,Zone.Identifier]  explicitGuestsAce=True
+temp file
+    content=REPLACEMENT  created=2026-12-02 02:37:03Z  written=2026-12-02 02:37:03Z  attrs=Archive
+    streams=[:$DATA]  explicitGuestsAce=False
+
+=== 2. Delete the original, then create a NEW file with the same name (tunnelling) ===
+after delete + create
+    content=BRANDNEW  created=2001-01-01 00:00:00Z  written=2026-12-02 02:37:04Z  attrs=Archive
+    streams=[:$DATA]  explicitGuestsAce=False
+
+=== 3. MoveFileEx(REPLACE_EXISTING): [IO.File]::Move(tmp, target, overwrite) ===
+after MoveFileEx replace
+    content=REPLACEMENT  created=2026-12-02 02:37:04Z  written=2026-12-02 02:37:04Z  attrs=Archive
+    streams=[:$DATA]  explicitGuestsAce=False
+
+=== 4. ReplaceFileW: [IO.File]::Replace(tmp, target, null) ===
+after ReplaceFileW
+    content=REPLACEMENT  created=2001-01-01 00:00:00Z  written=2026-12-02 02:37:04Z  attrs=Hidden, Archive
+    streams=[:$DATA,Zone.Identifier]  explicitGuestsAce=True
+
+=== 5. POSIX-semantics rename (FileRenameInfoEx, replace-if-exists) ===
+win32 error: 0
+after POSIX-semantics rename
+    content=REPLACEMENT  created=2026-12-02 02:37:04Z  written=2026-12-02 02:37:04Z  attrs=Archive
+    streams=[:$DATA]  explicitGuestsAce=False
+
+=== 6. Two-step swap: rename the original away, then rename the temp file into place ===
+after two-step swap
+    content=REPLACEMENT  created=2001-01-01 00:00:00Z  written=2026-12-02 02:37:04Z  attrs=Archive
+    streams=[:$DATA]  explicitGuestsAce=False
+
+=== 7. Read-only original ===
+open for write (GENERIC_WRITE)            -> win32 error 5
+open for attributes (FILE_WRITE_ATTRIBUTES) -> win32 error 0
+set a time through an attributes-only handle: succeeded -> 2003-03-03
+MoveFileEx replace: FAILED -> Access to the path is denied.
+POSIX rename, no ignore-read-only flag     -> win32 error 5
+POSIX rename with ignore-read-only (0x40)  -> win32 error 0
+ReplaceFileW: FAILED -> Access to the path is denied.
+
+=== 8. The four NTFS times after an ordinary timestamp edit ===
+created=2001-01-01 00:00:00.0000000 | written=2002-02-02 00:00:00.0000000 | accessed=2002-02-02 00:00:00.0000000 | changed=2026-12-02 02:37:04.4937383
+
+=== 9. 100 ns precision round trip ===
+set   2010-05-06 07:08:09.1234567
+read  2010-05-06 07:08:09.1234567
+
+=== 10. Plain copy (CopyFile) of the original ===
+the copy
+    content=ORIGINAL  created=2026-12-02 02:37:04Z  written=2002-02-02 00:00:00Z  attrs=Hidden, Archive
+    streams=[:$DATA,Zone.Identifier]  explicitGuestsAce=False
+
+=== 11. Hard link: replace one name, then read the other ===
+MoveFileEx   : replaced name now holds REPLACEMENT ; other name still holds ORIGINAL
+ReplaceFileW : replaced name now holds REPLACEMENT ; other name still holds ORIGINAL
+
+=== 12. Last-access time ===
+policy: DisableLastAccess = 2  (System Managed, Last Access Time Updates ENABLED)
+before reading the file : accessed=2002-02-02 00:00:00
+after reading the file  : accessed=2026-12-02 02:37:04
+
+lab folder removed

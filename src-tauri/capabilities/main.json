@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-window",
+  "description": "The only capability: the main window may call MetaForge's own commands and listen to its events. No fs, shell, opener, http or dialog permissions are granted to JavaScript (ADR-009).",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-pick-files",
+    "allow-list-files",
+    "allow-forget-file",
+    "allow-check-file",
+    "allow-exiftool-status"
+  ]
+}
