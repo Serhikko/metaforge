@@ -58,6 +58,9 @@ jobs:
       - name: Fetch ExifTool (pinned version, SHA-256 verified)
         run: ./scripts/fetch-exiftool.ps1
 
+      - name: Check test fixtures for personal data leaks
+        run: ./scripts/check-fixture-pii.ps1
+
       - name: cargo fmt
         working-directory: src-tauri
         run: cargo fmt --check
