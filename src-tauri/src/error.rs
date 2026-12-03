@@ -78,6 +78,23 @@ pub enum AppError {
     Io(String),
     #[error("This session already holds the maximum of {0} files. Remove some first.")]
     SessionFull(usize),
+    #[error("This file is not a well-formed Office file and cannot be processed safely.")]
+    MalformedPackage,
+    #[error("This archive exceeds MetaForge's safety size or entry limits and cannot be opened.")]
+    ArchiveLimitExceeded,
+    #[error("This file matches more than one file format header and cannot be processed safely.")]
+    PolyglotFile,
+    #[error("{0}")]
+    UnsupportedFormat(String),
+    #[error(
+        "This document contains {count} tracked change(s) ({deleted_text_count} deleted text segment(s)). Accept or reject them in Word first, or enable the explicit override to anonymise authors only."
+    )]
+    TrackedChangesPresent {
+        count: usize,
+        deleted_text_count: usize,
+    },
+    #[error("{0}")]
+    InvalidProperty(String),
     #[error("Something went wrong inside MetaForge. Please report this.")]
     Internal,
 }
@@ -108,6 +125,12 @@ impl AppError {
             Self::OutputKeptAside { .. } => "output_kept_aside",
             Self::Io(_) => "io",
             Self::SessionFull(_) => "session_full",
+            Self::MalformedPackage => "malformed_package",
+            Self::ArchiveLimitExceeded => "archive_limit_exceeded",
+            Self::PolyglotFile => "polyglot_file",
+            Self::UnsupportedFormat(_) => "unsupported_format",
+            Self::TrackedChangesPresent { .. } => "tracked_changes_present",
+            Self::InvalidProperty(_) => "invalid_property",
             Self::Internal => "internal",
         }
     }

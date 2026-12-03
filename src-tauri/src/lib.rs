@@ -9,6 +9,7 @@ mod ingest;
 mod navigation;
 pub mod platform;
 pub mod registry;
+pub mod router;
 pub mod safety;
 #[cfg(test)]
 mod security_audit;
