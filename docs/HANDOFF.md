@@ -3,7 +3,7 @@
 - **Last updated:** 2026-12-03
 - **Current Milestone:** M2 — complete locally, after two review passes that found and fixed defects. Next: **M3 — Native OOXML Engine (`.docx`, `.xlsx`, `.pptx`) + Real Office Gate**.
 - **Branch:** `main`. Code state: commit `0d839a3` (`fix(m2): word cloud, online-only and time-zone findings as what was observed`), on top of `2fb1eb8` (second review pass), `2d891b2` (first review pass) and `76bb772` (first M2 commit).
-- **Not pushed:** `main` is ahead of `origin/main` by the M2 commits. **CI has not run on any M2 code yet.** Pushing is the project owner's call.
+- **Pushed:** `main` is on GitHub. CI passed on `1295078` (the code of `0d839a3` plus its handoff), run `47097503655` on `windows-latest`, 2026-12-03: fmt, clippy, 102 unit + 28 NTFS integration tests, `cargo deny`.
 
 ## State
 - Toolchain: Rust `1.100.1` (`rust-toolchain.toml`), Node.js `v24.16.0`, `cargo-deny 0.22.2`, ExifTool `13.64` (SHA-256 verified in `src-tauri/resources/exiftool/`).
@@ -54,7 +54,7 @@ Error codes: the full list is `AppError::code` in `src-tauri/src/error.rs` (24 c
 - **A real Controlled Folder Access denial** (the feature was not switched on) and **a real OneDrive online-only file** (tested with `FILE_ATTRIBUTE_OFFLINE` set by hand).
 - **What a real sync client puts on the files it manages.** No sync client was used. Which attributes a synced, locally available file carries, and whether Explorer keeps them when such a file is copied out of a synced folder, is not known; the wording therefore claims nothing from them.
 - **`platform/unix.rs`** mirrors the Windows signatures by hand and was not compiled: only the Windows target is installed.
-- **CI** on the M2 commits (not pushed).
+- The NTFS integration tests ran on CI's `windows-latest` runner as well as on this machine; both are NTFS. That is still no evidence for other file systems.
 
 ## Known limits (deliberate, documented in code)
 - A failed in-place attempt on a Read-only file leaves the file system's change time moved. It is not reset: MetaForge never tampers with file-system evidence it has no reason to change.
@@ -64,9 +64,8 @@ Error codes: the full list is `AppError::code` in `src-tauri/src/error.rs` (24 c
 - ExifTool's own `_exiftool_tmp` file beside a staged file is removed by the start-up sweep, not when a staged file is dropped. Nothing writes through ExifTool yet; handle it in the milestone that adds ExifTool writes.
 
 ## Open decisions for the project owner
-1. **Push `main`** so CI runs on the M2 commits.
-2. **Other named data streams on in-place overwrite.** `ReplaceFileW` keeps every named stream of the original. MetaForge lists them (`carried_streams`) and warns that it did not examine them, but does not remove them. Should Overwrite offer to remove streams other than the download marker?
-3. **A save is refused when the crash journal cannot be written** (so no untracked temp file is ever created). Confirm this is the wanted trade-off.
+1. **Other named data streams on in-place overwrite.** `ReplaceFileW` keeps every named stream of the original. MetaForge lists them (`carried_streams`) and warns that it did not examine them, but does not remove them. Should Overwrite offer to remove streams other than the download marker?
+2. **A save is refused when the crash journal cannot be written** (so no untracked temp file is ever created). Confirm this is the wanted trade-off.
 
 ## Notes for M3
 - Use the save pipeline as is: `Arc<StagingJournal>` is in Tauri state → `StagedFile::create_in(&journal, folder, hint, estimated_bytes)` → write through `writer()` (call `close_writer()` before an external tool opens the file) → `verify_with(|path| …)` → `commit_staged_file(staged, original, snapshot, mode, final_os_times)`.
