@@ -64,21 +64,26 @@ pub struct ArchiveTimestampSummary {
     pub all_office_1980: bool,
 }
 
-/// What a cloud-sync detection rests on, strongest first. The wording shown to the user follows it.
+/// What a cloud-sync detection rests on. Each kind is an observation about the file or about where it
+/// lies; none proves that the file is being synced now. The wording shown to the user follows the kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CloudEvidence {
-    /// Windows marks the file itself as managed by a cloud provider. The only evidence about the file
-    /// as it is now; everything below is about where it lies.
-    FileAttributes,
-    /// The file is inside the folder a sync program's settings name as its sync folder. Those settings
-    /// can outlive the syncing (signed out, paused, uninstalled).
+    /// The file is inside the folder a sync program's own settings name as its sync folder. Those
+    /// settings can outlive the syncing (signed out, paused, uninstalled).
     SyncRoot,
+    /// The file carries an attribute that cloud sync programs put on the files they manage (pinned,
+    /// unpinned, recall on access). It is an ordinary attribute: it can be set by hand and it stays on a
+    /// file that is copied or moved elsewhere. A mark on the file, not proof of where it is synced.
+    FileAttributes,
     /// The drive's own label names the provider (a virtual cloud drive). A label is free text.
     VolumeLabel,
     /// Only a folder name in the location looks like a provider's default folder name.
     FolderName,
 }
+
+/// Provider name used when a file carries a cloud-sync mark and nothing about its location names one.
+pub const UNNAMED_CLOUD_PROVIDER: &str = "cloud storage";
 
 /// A cloud-sync provider that appears to manage the file, and how that was established (N10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,20 +201,6 @@ fn primary_entry(
         .or_else(|| candidates().next())
 }
 
-/// A provider name as the first word of a sentence. A generic description ("cloud storage") gets a
-/// capital; a name that carries its own capitals ("iCloud Drive", "OneDrive") is left exactly as it is.
-fn sentence_start(provider: &str) -> String {
-    let mut letters = provider.chars();
-    match (letters.next(), letters.next()) {
-        (Some(first), Some(second)) if first.is_lowercase() && !second.is_uppercase() => first
-            .to_uppercase()
-            .chain([second])
-            .chain(letters)
-            .collect(),
-        _ => provider.to_owned(),
-    }
-}
-
 fn entry_label(entry: &InternalTimestampEntry) -> String {
     format!("{}:{}", entry.group, entry.tag)
 }
@@ -272,7 +263,7 @@ pub fn analyze_timestamps(
                 severity: FindingSeverity::Notable,
                 title: "Internal Created date reads later than Internal Modified".to_owned(),
                 explanation: format!(
-                    "{} ({}) reads later than {} ({}). Neither records its time zone, so this is an inconsistency only if both were written in the same time zone. A camera and an editing program set to different time zones can produce it.",
+                    "{} ({}) reads later than {} ({}). Neither records its time zone, so the file does not say which moment came first. If both were written in the same time zone, this is an inconsistency. A camera and an editing program set to different time zones can produce the same reading for a photo that was edited after it was taken.",
                     created.tag, created.value, modified.tag, modified.value
                 ),
             });
@@ -399,23 +390,35 @@ pub fn analyze_timestamps(
         });
     }
 
-    // Rule 9: Cloud-synced folder (N10, F5). The wording claims only what the evidence supports.
+    // Rule 9: Cloud syncing (N10, F5). Every kind of evidence is something observed about the file or
+    // where it lies. None of them proves that the file is being synced now, and the wording says so.
     if let Some(cloud) = &os.cloud_sync {
         let provider = &cloud.provider;
         let consequence = format!(
-            "{} may keep earlier versions of this file in the cloud and may change its file-system dates while syncing.",
-            sentence_start(provider)
+            "{provider} may keep earlier versions of this file in the cloud and may change its file-system dates while syncing."
         );
         let (title, explanation) = match cloud.evidence {
-            CloudEvidence::FileAttributes => {
-                (format!("Stored in a {provider} synced folder"), consequence)
-            }
             CloudEvidence::SyncRoot => (
                 format!("In the folder {provider} is set up to sync"),
                 format!(
                     "This file is inside the folder that {provider}'s settings on this computer name as its sync folder. If it is still being synced, {consequence}"
                 ),
             ),
+            CloudEvidence::FileAttributes => {
+                // Here the provider's name, if there is one, is only what a drive label or a folder
+                // name suggests.
+                let suggested = if provider.as_str() == UNNAMED_CLOUD_PROVIDER {
+                    String::new()
+                } else {
+                    format!(" The file's location suggests {provider}.")
+                };
+                (
+                    "Carries a cloud-sync mark".to_owned(),
+                    format!(
+                        "Windows shows a mark on this file that cloud sync programs put on the files they manage. The mark can stay on a file that is copied or moved out of a synced folder, so it does not prove the file is synced where it is now.{suggested} If it is being synced, the sync program may keep earlier versions of this file in the cloud and may change its file-system dates while syncing."
+                    ),
+                )
+            }
             CloudEvidence::VolumeLabel => (
                 format!("On a drive labelled {provider}"),
                 format!(
@@ -423,9 +426,9 @@ pub fn analyze_timestamps(
                 ),
             ),
             CloudEvidence::FolderName => (
-                format!("May be in a {provider} synced folder"),
+                format!("May be in a folder synced by {provider}"),
                 format!(
-                    "A folder in this file's location is named like a {provider} folder. If it is synced, {consequence}"
+                    "A folder in this file's location has the name {provider} gives its sync folder. If it is synced, {consequence}"
                 ),
             ),
         };
@@ -437,13 +440,14 @@ pub fn analyze_timestamps(
         });
     }
 
-    // Rule 10: Cloud placeholder warning (T5).
+    // Rule 10: marked as online-only (T5). This is what Windows reports about the file, and what makes
+    // MetaForge ask before opening it; whether a download would really follow is not known in advance.
     if os.cloud_placeholder {
         findings.push(TimestampFinding {
             id: "cloud_placeholder",
             severity: FindingSeverity::Notable,
-            title: "Online-only cloud placeholder file".to_owned(),
-            explanation: "This file's contents are not stored locally on disk yet. Reading or editing it will cause Windows to download the full file.".to_owned(),
+            title: "Marked as online-only".to_owned(),
+            explanation: "Windows marks this file's contents as not stored on this computer. Reading or editing it may make Windows fetch the full file from cloud or remote storage first.".to_owned(),
         });
     }
 
@@ -454,7 +458,7 @@ pub fn analyze_timestamps(
             severity: FindingSeverity::Info,
             title: "Some dates inside the file have no time zone".to_owned(),
             explanation: format!(
-                "{} record a date and time but not the time zone they were written in. Such a value can be up to 14 hours earlier or 12 hours later than it reads, so a difference from another date is reported as certain only when it holds in every time zone.",
+                "No time zone is recorded for: {}. Such a value can be up to 14 hours earlier or 12 hours later than it reads, so a difference from another date is reported as certain only when it holds in every time zone.",
                 zoneless_compared.join(", ")
             ),
         });
@@ -668,7 +672,7 @@ mod tests {
         assert!(
             findings[1]
                 .explanation
-                .starts_with("EXIF:DateTimeOriginal record")
+                .starts_with("No time zone is recorded for: EXIF:DateTimeOriginal. Such a value")
         );
 
         // The other direction: a photo taken long before the file was copied here.
@@ -735,12 +739,12 @@ mod tests {
         assert_eq!(travelled[0].severity, FindingSeverity::Notable);
         assert_eq!(
             travelled[0].explanation,
-            "DateTimeOriginal (2026-06-01T20:00:00) reads later than ModifyDate (2026-06-01T15:00:00). Neither records its time zone, so this is an inconsistency only if both were written in the same time zone. A camera and an editing program set to different time zones can produce it."
+            "DateTimeOriginal (2026-06-01T20:00:00) reads later than ModifyDate (2026-06-01T15:00:00). Neither records its time zone, so the file does not say which moment came first. If both were written in the same time zone, this is an inconsistency. A camera and an editing program set to different time zones can produce the same reading for a photo that was edited after it was taken."
         );
         assert!(
-            travelled[1]
-                .explanation
-                .starts_with("EXIF:DateTimeOriginal, EXIF:ModifyDate record")
+            travelled[1].explanation.starts_with(
+                "No time zone is recorded for: EXIF:DateTimeOriginal, EXIF:ModifyDate."
+            )
         );
 
         // Exactly 26 hours apart can still be one moment (14 hours ahead of UTC against 12 behind).
@@ -918,11 +922,6 @@ mod tests {
         };
         let consequence = "Dropbox may keep earlier versions of this file in the cloud and may change its file-system dates while syncing.";
 
-        // Only Windows' own mark on the file is stated as a fact.
-        let marked = finding_for("Dropbox", CloudEvidence::FileAttributes);
-        assert_eq!(marked.title, "Stored in a Dropbox synced folder");
-        assert_eq!(marked.explanation, consequence);
-
         // A sync program's settings can outlive the syncing.
         let configured = finding_for("Dropbox", CloudEvidence::SyncRoot);
         assert_eq!(configured.title, "In the folder Dropbox is set up to sync");
@@ -933,6 +932,24 @@ mod tests {
             )
         );
 
+        // A mark on the file is not proof of where it is synced: it can be set by hand and it travels
+        // with a copy. Nothing here names a provider as fact.
+        let marked = finding_for(UNNAMED_CLOUD_PROVIDER, CloudEvidence::FileAttributes);
+        assert_eq!(marked.title, "Carries a cloud-sync mark");
+        assert_eq!(
+            marked.explanation,
+            "Windows shows a mark on this file that cloud sync programs put on the files they manage. The mark can stay on a file that is copied or moved out of a synced folder, so it does not prove the file is synced where it is now. If it is being synced, the sync program may keep earlier versions of this file in the cloud and may change its file-system dates while syncing."
+        );
+        let marked_in_named_folder = finding_for("Dropbox", CloudEvidence::FileAttributes);
+        assert_eq!(marked_in_named_folder.title, "Carries a cloud-sync mark");
+        assert!(
+            marked_in_named_folder
+                .explanation
+                .contains("where it is now. The file's location suggests Dropbox. If it is being synced, the sync program may keep"),
+            "{}",
+            marked_in_named_folder.explanation
+        );
+
         let labelled = finding_for("Google Drive", CloudEvidence::VolumeLabel);
         assert_eq!(labelled.title, "On a drive labelled Google Drive");
         assert!(labelled.explanation.starts_with(
@@ -940,20 +957,45 @@ mod tests {
         ));
 
         let guess = finding_for("Dropbox", CloudEvidence::FolderName);
-        assert_eq!(guess.title, "May be in a Dropbox synced folder");
+        assert_eq!(guess.title, "May be in a folder synced by Dropbox");
         assert_eq!(
             guess.explanation,
             format!(
-                "A folder in this file's location is named like a Dropbox folder. If it is synced, {consequence}"
+                "A folder in this file's location has the name Dropbox gives its sync folder. If it is synced, {consequence}"
             )
         );
 
-        // A generic description starts its sentence with a capital; a brand keeps its own spelling.
-        let unnamed = finding_for("cloud storage", CloudEvidence::FileAttributes);
-        assert!(unnamed.explanation.starts_with("Cloud storage may keep"));
-        let branded = finding_for("iCloud Drive", CloudEvidence::FileAttributes);
-        assert!(branded.explanation.starts_with("iCloud Drive may keep"));
-        assert_eq!(sentence_start("OneDrive"), "OneDrive");
-        assert_eq!(sentence_start(""), "");
+        // No wording puts an article in front of a provider's name or changes its spelling.
+        for evidence in [
+            CloudEvidence::SyncRoot,
+            CloudEvidence::FileAttributes,
+            CloudEvidence::VolumeLabel,
+            CloudEvidence::FolderName,
+        ] {
+            let finding = finding_for("iCloud Drive", evidence);
+            let text = format!("{} {}", finding.title, finding.explanation);
+            assert!(
+                !text.contains("a iCloud") && !text.contains("ICloud"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_online_only_finding_reports_the_mark_and_does_not_promise_a_download() {
+        let os = OsTimestampReport {
+            cloud_placeholder: true,
+            ..base_os("2026-11-20T10:00:00Z", "2026-11-20T10:00:00Z")
+        };
+        let findings = analyze_timestamps(&[], None, &os, now());
+        assert_eq!(ids(&findings), ["cloud_placeholder"]);
+        assert_eq!(findings[0].severity, FindingSeverity::Notable);
+        assert_eq!(findings[0].title, "Marked as online-only");
+        assert!(
+            findings[0]
+                .explanation
+                .starts_with("Windows marks this file's contents as")
+        );
+        assert!(findings[0].explanation.contains("may make Windows fetch"));
     }
 }

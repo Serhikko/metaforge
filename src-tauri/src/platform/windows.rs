@@ -67,13 +67,18 @@ const MAX_ZONE_IDENTIFIER_BYTES: u64 = 64 * 1024;
 /// Sharing that never blocks another program from reading, saving, renaming or deleting the file.
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
-/// Attributes that mean the file's contents are not on this disk and reading them starts a download.
+/// Attributes by which Windows marks a file's contents as not on this disk, so that reading them may
+/// start a download or a recall from remote storage. They are a mark, not a measurement:
+/// `FILE_ATTRIBUTE_OFFLINE` can be set by hand. The mark is reason enough to ask before opening.
 /// `FILE_ATTRIBUTE_UNPINNED` is deliberately absent: it marks a file that may be freed later, while its
 /// contents are still stored locally.
 const ONLINE_ONLY_ATTRIBUTES: u32 =
     FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN;
 
-/// Attributes that only a cloud sync provider sets, whether or not the contents are on this disk.
+/// Attributes that cloud sync providers put on the files they manage, whether or not the contents are
+/// on this disk. They are ordinary attribute bits: the pinned and unpinned ones can be set by hand and
+/// stay on a file that is copied or renamed (measured), so they are a mark on the file and no proof
+/// that it is being synced where it is.
 const CLOUD_MANAGED_ATTRIBUTES: u32 = FILE_ATTRIBUTE_PINNED
     | FILE_ATTRIBUTE_UNPINNED
     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
@@ -309,7 +314,8 @@ pub fn read_basic_times(file: &File) -> io::Result<RawOsTimes> {
     })
 }
 
-/// True when attributes say the file's contents are online-only and reading them starts a download.
+/// True when the attributes mark the file's contents as online-only, so that reading them may start a
+/// download.
 pub fn attributes_indicate_online_only(attrs: u32) -> bool {
     (attrs & ONLINE_ONLY_ATTRIBUTES) != 0
 }

@@ -314,7 +314,7 @@ impl StagedFile {
                     if error.kind() == io::ErrorKind::AlreadyExists {
                         continue;
                     }
-                    return Err(map_place_error(error, dir));
+                    return Err(map_place_error(error, &candidate));
                 }
             }
         }
@@ -455,9 +455,9 @@ pub fn map_place_error(error: io::Error, target: &Path) -> AppError {
     }
 }
 
-/// Whether the folder a save targets still exists; `target` is that folder or a file in it.
+/// Whether the folder a save targets still exists; `target` is a file in that folder.
 fn folder_is_there(target: &Path) -> bool {
-    target.is_dir() || target.parent().is_some_and(Path::is_dir)
+    target.parent().is_some_and(Path::is_dir)
 }
 
 /// The decision table behind an "access denied" while saving.
@@ -752,6 +752,19 @@ mod tests {
             map_place_error(not_found(), &dir.0.join("no-such-folder").join("doc.docx")),
             AppError::SaveFailed("the folder is no longer available".to_owned())
         );
+
+        // Staging in a folder that has gone while its parent is still there: it is the folder that is
+        // missing, and nothing is left in the journal for a save that never started.
+        let journal = dir.journal();
+        let gone = dir.docs().join("project");
+        let result = StagedFile::create_in(&journal, &gone, "doc", 10);
+        assert_eq!(
+            result.err(),
+            Some(AppError::SaveFailed(
+                "the folder is no longer available".to_owned()
+            ))
+        );
+        assert_eq!(entry_count(&journal), 0);
     }
 
     #[cfg(windows)]

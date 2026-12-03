@@ -45,7 +45,7 @@ pub enum AppError {
     )]
     InvalidTimestamp,
     #[error(
-        "That local date and time does not exist on this computer: Windows' time-zone data skips it, usually because the clocks were moved forward. Choose a different time."
+        "Windows' time-zone data has no such local date and time on this computer. It is usually one that was skipped when the clocks moved forward. Choose a different time."
     )]
     LocalTimeSkipped,
     #[error("The filename suffix contains characters that Windows does not allow.")]
@@ -55,7 +55,7 @@ pub enum AppError {
     )]
     VerificationFailed,
     #[error(
-        "This file is stored online-only (cloud placeholder). Confirm before opening to avoid an unexpected download."
+        "This file is marked as online-only: its contents may not be stored on this computer. Confirm before opening to avoid an unexpected download."
     )]
     CloudPlaceholder,
     #[error("Another program is using this file. Close it there and try again.")]

@@ -1781,7 +1781,7 @@ fn timestamp_explanation_rule_table_cases() {
     };
     assert_eq!(
         title_for(CloudEvidence::FileAttributes),
-        "Stored in a OneDrive synced folder"
+        "Carries a cloud-sync mark"
     );
     assert_eq!(
         title_for(CloudEvidence::SyncRoot),
@@ -1793,6 +1793,6 @@ fn timestamp_explanation_rule_table_cases() {
     );
     assert_eq!(
         title_for(CloudEvidence::FolderName),
-        "May be in a OneDrive synced folder"
+        "May be in a folder synced by OneDrive"
     );
 }

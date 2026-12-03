@@ -87,9 +87,10 @@ pub struct FileAttributesInfo {
     pub hidden: bool,
     pub system: bool,
     pub hard_link_count: u32,
-    /// The contents are online-only: reading them makes Windows download the file.
+    /// The contents are marked online-only: reading them may make Windows download the file.
     pub cloud_placeholder: bool,
-    /// A cloud sync provider manages this file (whether or not its contents are on this disk).
+    /// The file carries an attribute that cloud sync providers put on the files they manage (whether or
+    /// not its contents are on this disk). A mark on the file; it does not prove it is synced now.
     pub cloud_managed: bool,
     pub raw_attributes: u32,
 }

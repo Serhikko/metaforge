@@ -14,12 +14,9 @@ use crate::platform;
 use precision::TimestampProducer;
 use rules::{
     ArchiveTimestampSummary, CloudEvidence, CloudSyncInfo, InternalTimestampEntry,
-    OsTimestampReport, TimestampReport, analyze_timestamps,
+    OsTimestampReport, TimestampReport, UNNAMED_CLOUD_PROVIDER, analyze_timestamps,
 };
 use typed_time::TypedTime;
-
-/// Provider name used when Windows marks a file as cloud-managed but nothing says by whom.
-const UNNAMED_CLOUD_PROVIDER: &str = "cloud storage";
 
 /// Largest Dropbox `info.json` worth reading; the real file is a few hundred bytes.
 const MAX_DROPBOX_INFO_BYTES: u64 = 64 * 1024;
@@ -231,37 +228,33 @@ fn provider_named_in_folders(path: &Path) -> Option<&'static str> {
     })
 }
 
-/// Decides from `hints` whether a cloud provider manages `path`, and on what evidence, so the wording
-/// can stay honest. Windows' own mark on the file is the only thing reported as a fact; where the file
-/// lies (a configured sync folder, a labelled drive, a folder name) then only serves to name the provider.
+/// Decides from `hints` whether a cloud provider appears to manage `path`, and on what evidence, so the
+/// wording can stay honest. The sync program's own settings come first because they also name the
+/// provider. A cloud-sync mark on the file comes next; a drive label or a folder name can then only
+/// suggest a name, and the wording for that kind of evidence presents it as a suggestion.
 pub fn detect_cloud_sync_with(path: &Path, hints: &CloudHints) -> Option<CloudSyncInfo> {
-    let in_sync_root = hints
-        .sync_roots
-        .iter()
-        .find(|(_, root)| is_usable_sync_root(root) && platform::path_is_within(path, root))
-        .map(|(provider, _)| provider.as_str());
-    let on_labelled_drive = hints
-        .volume_label
-        .as_deref()
-        .is_some_and(|label| label.trim().eq_ignore_ascii_case("Google Drive"))
-        .then_some("Google Drive");
-    let in_named_folder = provider_named_in_folders(path);
-
     let found = |provider: &str, evidence| {
         Some(CloudSyncInfo {
             provider: provider.to_owned(),
             evidence,
         })
     };
+    for (provider, root) in &hints.sync_roots {
+        if is_usable_sync_root(root) && platform::path_is_within(path, root) {
+            return found(provider, CloudEvidence::SyncRoot);
+        }
+    }
+    let on_labelled_drive = hints
+        .volume_label
+        .as_deref()
+        .is_some_and(|label| label.trim().eq_ignore_ascii_case("Google Drive"))
+        .then_some("Google Drive");
+    let in_named_folder = provider_named_in_folders(path);
     if hints.cloud_managed {
-        let provider = in_sync_root
-            .or(on_labelled_drive)
+        let suggested = on_labelled_drive
             .or(in_named_folder)
             .unwrap_or(UNNAMED_CLOUD_PROVIDER);
-        return found(provider, CloudEvidence::FileAttributes);
-    }
-    if let Some(provider) = in_sync_root {
-        return found(provider, CloudEvidence::SyncRoot);
+        return found(suggested, CloudEvidence::FileAttributes);
     }
     if let Some(provider) = on_labelled_drive {
         return found(provider, CloudEvidence::VolumeLabel);
@@ -288,30 +281,48 @@ mod tests {
     }
 
     #[test]
-    fn windows_marking_the_file_outranks_where_the_file_lies() {
+    fn a_configured_sync_folder_comes_first_and_a_mark_on_the_file_never_names_a_provider_for_sure()
+    {
         let hints = CloudHints {
             cloud_managed: true,
             volume_label: Some("Google Drive".to_owned()),
             ..roots(&[("Dropbox", r"C:\Users\student\Synced")])
         };
-        // The configured sync folder names the provider; the mark on the file is what makes it certain.
+        // Inside the folder the sync program itself names: that is what is reported, by that name,
+        // whatever folder names lie below it.
         assert_eq!(
             detect(r"C:\Users\student\Synced\OneDrive\essay.docx", &hints),
-            Some(("Dropbox".to_owned(), CloudEvidence::FileAttributes))
+            Some(("Dropbox".to_owned(), CloudEvidence::SyncRoot))
         );
+        // Outside it, the mark on the file is the evidence. A drive label or a folder name then only
+        // suggests a name, and the wording for this kind of evidence presents it as a suggestion.
         assert_eq!(
             detect(r"G:\My Drive\essay.docx", &hints),
             Some(("Google Drive".to_owned(), CloudEvidence::FileAttributes))
+        );
+        let marked_only = CloudHints {
+            cloud_managed: true,
+            ..CloudHints::default()
+        };
+        assert_eq!(
+            detect(
+                r"C:\Users\student\University\Dropbox\essay.docx",
+                &marked_only
+            ),
+            Some(("Dropbox".to_owned(), CloudEvidence::FileAttributes))
+        );
+        assert_eq!(
+            detect(r"C:\Users\student\University\essay.docx", &marked_only),
+            Some((
+                UNNAMED_CLOUD_PROVIDER.to_owned(),
+                CloudEvidence::FileAttributes
+            ))
         );
         // Without the mark the same locations are reported as what they are.
         let unmarked = CloudHints {
             cloud_managed: false,
             ..hints
         };
-        assert_eq!(
-            detect(r"C:\Users\student\Synced\OneDrive\essay.docx", &unmarked),
-            Some(("Dropbox".to_owned(), CloudEvidence::SyncRoot))
-        );
         assert_eq!(
             detect(r"G:\OneDrive\essay.docx", &unmarked),
             Some(("Google Drive".to_owned(), CloudEvidence::VolumeLabel))

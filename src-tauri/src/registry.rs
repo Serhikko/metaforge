@@ -218,8 +218,9 @@ impl FileRegistry {
     /// Opens the registered file without updating last-access time and verifies identity, size, modified time
     /// and change time on the opened handle itself (closing the TOCTOU gap between check and open).
     ///
-    /// If `allow_cloud_recall` is false and the file is an online-only cloud placeholder (OneDrive Files
-    /// On-Demand), refuses before opening data so inspection cannot silently trigger a multi-GB download (T5).
+    /// If `allow_cloud_recall` is false and the file is marked online-only (as OneDrive Files On-Demand
+    /// marks a placeholder), refuses before opening data so inspection cannot silently trigger a multi-GB
+    /// download (T5).
     pub fn open_verified(
         &self,
         id: FileId,
