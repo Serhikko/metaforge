@@ -2,12 +2,19 @@
 //!
 //! Instead of flagging normal real-world files with noisy pairwise mismatch alarms, each finding has a
 //! stable id, severity (`info`, `notable`, `anomaly`) and plain-English explanation.
+//!
+//! Two kinds of value need care so that a finding is never a guess (ADR-013):
+//! - A date without a time zone (most EXIF dates, ZIP entry dates) can be up to 14 hours earlier or 12
+//!   hours later than it reads. Such a value is compared as that whole range, and a difference is reported
+//!   only if it holds wherever in the range the real moment lies.
+//! - A placeholder "zero" date (1601, 1904, 1970, 1980) is not a moment at all. It is reported once as a
+//!   placeholder and kept out of the earlier/later comparisons.
 
 use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-use super::precision::{TimestampProducer, coarser, compare_at_precision};
+use super::precision::{TimePrecision, TimestampProducer, coarser, compare_at_precision};
 use super::typed_time::TypedTime;
 use crate::platform::VolumeFs;
 
@@ -16,6 +23,10 @@ const FUTURE_GRACE_SECS: i64 = 5 * 60;
 
 /// Threshold (24 hours) for flagging an internal timestamp that is materially newer than the OS timestamp.
 const MATERIAL_SKEW_SECS: i64 = 24 * 3600;
+
+/// UTC offsets in use run from -12:00 to +14:00, which bounds how far a zone-less value can be off.
+const MAX_OFFSET_EAST_SECS: i64 = 14 * 3600;
+const MAX_OFFSET_WEST_SECS: i64 = 12 * 3600;
 
 /// Semantic category of an internal metadata timestamp entry (E10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,19 +63,34 @@ pub struct ArchiveTimestampSummary {
     pub all_office_1980: bool,
 }
 
-/// Cloud-sync provider detected from the file's path (N10).
+/// What a cloud-sync detection rests on, strongest first. The wording shown to the user follows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CloudEvidence {
+    /// The file is inside a folder the sync program itself reports as its sync folder.
+    SyncRoot,
+    /// Windows marks the file itself as managed by a cloud provider.
+    FileAttributes,
+    /// The drive's own label names the provider (a virtual cloud drive).
+    VolumeLabel,
+    /// Only a folder name in the location looks like a provider's default folder name.
+    FolderName,
+}
+
+/// A cloud-sync provider that appears to manage the file, and how that was established (N10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudSyncInfo {
     pub provider: String,
+    pub evidence: CloudEvidence,
 }
 
-/// Layer 3 OS file-system timestamp report (N5, N10).
+/// Layer 3 OS file-system timestamp report (N5, N10). A time the file system does not store is `None`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OsTimestampReport {
     pub created: Option<TypedTime>,
-    pub modified: TypedTime,
+    pub modified: Option<TypedTime>,
     /// Read-only in UI (N5).
     pub accessed: Option<TypedTime>,
     /// Read-only in UI; NTFS change time (N4, N5).
@@ -102,6 +128,70 @@ pub struct TimestampFinding {
     pub explanation: String,
 }
 
+/// The earliest and latest instant a value can denote: one point for a value with a zone, a range of
+/// about a day for a zone-less one.
+fn instant_range(value: TypedTime) -> Option<((i64, u32), (i64, u32))> {
+    if let Some(instant) = value.to_utc_instant() {
+        return Some((instant, instant));
+    }
+    let civil = value.civil_as_utc_secs()?;
+    Some((
+        (civil.saturating_sub(MAX_OFFSET_EAST_SECS), 0),
+        (civil.saturating_add(MAX_OFFSET_WEST_SECS), 0),
+    ))
+}
+
+/// True only if `a` is later than `b` at `precision` whatever time zones the two were written in.
+/// Two zone-less values from the same file are taken to share their unknown zone and compared as written.
+fn certainly_later(a: TypedTime, b: TypedTime, precision: TimePrecision) -> bool {
+    if a.is_zoneless() && b.is_zoneless() {
+        return match (a.civil_as_utc_secs(), b.civil_as_utc_secs()) {
+            (Some(a), Some(b)) => {
+                compare_at_precision((a, 0), (b, 0), precision) == Ordering::Greater
+            }
+            _ => false,
+        };
+    }
+    match (instant_range(a), instant_range(b)) {
+        (Some((a_earliest, _)), Some((_, b_latest))) => {
+            compare_at_precision(a_earliest, b_latest, precision) == Ordering::Greater
+        }
+        _ => false,
+    }
+}
+
+/// By how many seconds `a` is later than `b` in every case (zero or negative if it may not be later).
+fn certain_lead_secs(a: TypedTime, b: TypedTime) -> i64 {
+    match (instant_range(a), instant_range(b)) {
+        (Some((a_earliest, _)), Some((_, b_latest))) => a_earliest.0.saturating_sub(b_latest.0),
+        _ => 0,
+    }
+}
+
+fn is_real_moment(value: &TypedTime) -> bool {
+    value.epoch_sentinel().is_none()
+}
+
+/// The entry of `kind` to compare other layers against: one that is a real moment, preferring a value
+/// that carries its time zone over one that does not (a file often holds both, e.g. XMP beside EXIF).
+fn primary_entry(
+    internal: &[InternalTimestampEntry],
+    kind: TimestampKind,
+) -> Option<&InternalTimestampEntry> {
+    let candidates = || {
+        internal
+            .iter()
+            .filter(move |entry| entry.kind == kind && is_real_moment(&entry.value))
+    };
+    candidates()
+        .find(|entry| !entry.value.is_zoneless())
+        .or_else(|| candidates().next())
+}
+
+fn entry_label(entry: &InternalTimestampEntry) -> String {
+    format!("{}:{}", entry.group, entry.tag)
+}
+
 /// Evaluates all timestamp explanation rules deterministically against `now_utc_secs` (N1–N4, N9, N10, E9).
 pub fn analyze_timestamps(
     internal: &[InternalTimestampEntry],
@@ -110,14 +200,24 @@ pub fn analyze_timestamps(
     now_utc_secs: i64,
 ) -> Vec<TimestampFinding> {
     let mut findings = Vec::new();
-    let os_producer = TimestampProducer::from_volume_fs(&os.volume_fs);
-    let os_prec = os_producer.precision();
-    let os_created_utc = os.created.and_then(TypedTime::to_utc_instant);
-    let os_modified_utc = os.modified.to_utc_instant();
+    let os_prec = TimestampProducer::from_volume_fs(&os.volume_fs).precision();
+    // Placeholder dates are reported by rule 4 and take no part in earlier/later comparisons.
+    let os_created = os.created.filter(is_real_moment);
+    let os_modified = os.modified.filter(is_real_moment);
+    let internal_created = primary_entry(internal, TimestampKind::Created);
+    let internal_modified = primary_entry(internal, TimestampKind::Modified);
+    // Labels of zone-less values that a comparison against an exact moment had to treat as a range.
+    let mut zoneless_compared: Vec<String> = Vec::new();
+    let mut note_zoneless = |entry: &InternalTimestampEntry| {
+        let label = entry_label(entry);
+        if entry.value.is_zoneless() && !zoneless_compared.contains(&label) {
+            zoneless_compared.push(label);
+        }
+    };
 
     // Rule 1: OS Created > OS Modified is normal for copied/downloaded files (N3 -> Info, not an alarm).
-    if let (Some(c), Some(m)) = (os_created_utc, os_modified_utc)
-        && compare_at_precision(c, m, os_prec) == Ordering::Greater
+    if let (Some(created), Some(modified)) = (os_created, os_modified)
+        && certainly_later(created, modified, os_prec)
     {
         findings.push(TimestampFinding {
             id: "os_created_after_modified",
@@ -128,21 +228,20 @@ pub fn analyze_timestamps(
     }
 
     // Rule 2: Internal Created > Internal Modified (Anomaly — inconsistent inside the file itself).
-    let primary_internal_created = internal.iter().find(|e| e.kind == TimestampKind::Created);
-    let primary_internal_modified = internal.iter().find(|e| e.kind == TimestampKind::Modified);
-
-    if let (Some(ic), Some(im)) = (primary_internal_created, primary_internal_modified)
-        && let (Some(ic_utc), Some(im_utc)) = (ic.value.to_utc_instant(), im.value.to_utc_instant())
-    {
-        let p = coarser(ic.producer.precision(), im.producer.precision());
-        if compare_at_precision(ic_utc, im_utc, p) == Ordering::Greater {
+    if let (Some(created), Some(modified)) = (internal_created, internal_modified) {
+        if created.value.is_zoneless() != modified.value.is_zoneless() {
+            note_zoneless(created);
+            note_zoneless(modified);
+        }
+        let precision = coarser(created.producer.precision(), modified.producer.precision());
+        if certainly_later(created.value, modified.value, precision) {
             findings.push(TimestampFinding {
                 id: "internal_created_after_modified",
                 severity: FindingSeverity::Anomaly,
                 title: "Internal Created date is later than Internal Modified".to_owned(),
                 explanation: format!(
                     "{} ({}) is later than {} ({}). In an unedited document, Created is normally earlier than or equal to Modified.",
-                    ic.tag, ic.value, im.tag, im.value
+                    created.tag, created.value, modified.tag, modified.value
                 ),
             });
         }
@@ -150,29 +249,27 @@ pub fn analyze_timestamps(
 
     // Rule 3: Future timestamps (beyond 5-minute clock-skew grace).
     let future_limit = now_utc_secs.saturating_add(FUTURE_GRACE_SECS);
+    let is_future = |value: TypedTime, limit: i64| {
+        instant_range(value).is_some_and(|(earliest, _)| earliest.0 > limit)
+    };
     let mut future_labels: Vec<String> = Vec::new();
-    if let Some((secs, _)) = os_created_utc
-        && secs > future_limit
-    {
+    if os_created.is_some_and(|created| is_future(created, future_limit)) {
         future_labels.push("OS Created".to_owned());
     }
-    if let Some((secs, _)) = os_modified_utc
-        && secs > future_limit
-    {
+    if os_modified.is_some_and(|modified| is_future(modified, future_limit)) {
         future_labels.push("OS Modified".to_owned());
     }
-    for entry in internal {
-        // QuickTime timestamps are often written in local time with UTC tags (E9); avoid noisy false positives
-        // only for cross-layer checks, still flag clearly future values (> 14h + grace) or normal UTC tags.
+    for entry in internal.iter().filter(|entry| is_real_moment(&entry.value)) {
+        note_zoneless(entry);
+        // QuickTime timestamps are often written in local time with UTC tags (E9); allow for that so only
+        // values that are in the future in any reading are flagged.
         let limit = if entry.producer == TimestampProducer::QuickTime {
-            future_limit.saturating_add(14 * 3600)
+            future_limit.saturating_add(MAX_OFFSET_EAST_SECS)
         } else {
             future_limit
         };
-        if let Some((secs, _)) = entry.value.to_utc_instant()
-            && secs > limit
-        {
-            future_labels.push(format!("{}:{}", entry.group, entry.tag));
+        if is_future(entry.value, limit) {
+            future_labels.push(entry_label(entry));
         }
     }
     if !future_labels.is_empty() {
@@ -187,28 +284,26 @@ pub fn analyze_timestamps(
         });
     }
 
-    // Rule 4: Epoch sentinel dates (1601 FILETIME or 1980 DOS on OS/internal fields — NEVER on Office ZIP entries!).
+    // Rule 4: Placeholder "zero" dates on OS or internal fields (NEVER on Office ZIP entries, where
+    // 1980-01-01 is what Office itself writes; those are rule 5's business).
     let mut sentinel_labels: Vec<String> = Vec::new();
-    if let Some(c) = os.created
-        && (c.is_1601_sentinel() || c.is_1980_sentinel())
-    {
-        sentinel_labels.push("OS Created".to_owned());
-    }
-    if os.modified.is_1601_sentinel() || os.modified.is_1980_sentinel() {
-        sentinel_labels.push("OS Modified".to_owned());
-    }
-    for entry in internal {
-        if entry.value.is_1601_sentinel() || entry.value.is_1980_sentinel() {
-            sentinel_labels.push(format!("{}:{}", entry.group, entry.tag));
+    let mut note_sentinel = |label: String, value: Option<TypedTime>| {
+        if let Some(epoch) = value.and_then(TypedTime::epoch_sentinel) {
+            sentinel_labels.push(format!("{label} ({})", epoch.year()));
         }
+    };
+    note_sentinel("OS Created".to_owned(), os.created);
+    note_sentinel("OS Modified".to_owned(), os.modified);
+    for entry in internal {
+        note_sentinel(entry_label(entry), Some(entry.value));
     }
     if !sentinel_labels.is_empty() {
         findings.push(TimestampFinding {
             id: "sentinel_timestamp",
             severity: FindingSeverity::Notable,
-            title: "Epoch sentinel date detected (1980 or 1601)".to_owned(),
+            title: "Placeholder date detected".to_owned(),
             explanation: format!(
-                "Contains a default epoch placeholder date in {}. This usually indicates an unset or reset field.",
+                "These fields hold a default \"zero\" date rather than a real one: {}. This usually means the field was never set or was reset.",
                 sentinel_labels.join(", ")
             ),
         });
@@ -228,10 +323,9 @@ pub fn analyze_timestamps(
     }
 
     // Rule 6: Internal Modified materially later (> 24h) than OS Modified (skip QuickTime per E9).
-    if let (Some(im), Some(os_m)) = (primary_internal_modified, os_modified_utc)
-        && im.producer != TimestampProducer::QuickTime
-        && let Some(im_utc) = im.value.to_utc_instant()
-        && im_utc.0.saturating_sub(os_m.0) > MATERIAL_SKEW_SECS
+    if let (Some(modified), Some(os_m)) = (internal_modified, os_modified)
+        && modified.producer != TimestampProducer::QuickTime
+        && certain_lead_secs(modified.value, os_m) > MATERIAL_SKEW_SECS
     {
         findings.push(TimestampFinding {
             id: "internal_modified_later_than_os",
@@ -239,16 +333,15 @@ pub fn analyze_timestamps(
             title: "Internal Modified is more than a day later than file-system Modified".to_owned(),
             explanation: format!(
                 "{} ({}) is more than 24 hours later than the file-system Modified time. This can happen after a clock mismatch or manual file-system timestamp edit.",
-                im.tag, im.value
+                modified.tag, modified.value
             ),
         });
     }
 
     // Rule 7: Internal Created materially later (> 24h) than OS Created (skip QuickTime per E9).
-    if let (Some(ic), Some(os_c)) = (primary_internal_created, os_created_utc)
-        && ic.producer != TimestampProducer::QuickTime
-        && let Some(ic_utc) = ic.value.to_utc_instant()
-        && ic_utc.0.saturating_sub(os_c.0) > MATERIAL_SKEW_SECS
+    if let (Some(created), Some(os_c)) = (internal_created, os_created)
+        && created.producer != TimestampProducer::QuickTime
+        && certain_lead_secs(created.value, os_c) > MATERIAL_SKEW_SECS
     {
         findings.push(TimestampFinding {
             id: "internal_created_later_than_os",
@@ -256,16 +349,15 @@ pub fn analyze_timestamps(
             title: "Internal Created is more than a day later than file-system Created".to_owned(),
             explanation: format!(
                 "{} ({}) is more than 24 hours later than the file-system Created time.",
-                ic.tag, ic.value
+                created.tag, created.value
             ),
         });
     }
 
     // Rule 8: OS Created materially newer (> 24h) than Internal Created (Info — typical copy/migration!).
-    if let (Some(ic), Some(os_c)) = (primary_internal_created, os_created_utc)
-        && ic.producer != TimestampProducer::QuickTime
-        && let Some(ic_utc) = ic.value.to_utc_instant()
-        && os_c.0.saturating_sub(ic_utc.0) > MATERIAL_SKEW_SECS
+    if let (Some(created), Some(os_c)) = (internal_created, os_created)
+        && created.producer != TimestampProducer::QuickTime
+        && certain_lead_secs(os_c, created.value) > MATERIAL_SKEW_SECS
     {
         findings.push(TimestampFinding {
             id: "os_created_newer_than_internal",
@@ -275,16 +367,35 @@ pub fn analyze_timestamps(
         });
     }
 
-    // Rule 9: Cloud-synced folder warning (N10, F5).
+    // Rule 9: Cloud-synced folder (N10, F5). The wording claims only what the evidence supports.
     if let Some(cloud) = &os.cloud_sync {
+        let mut subject = cloud.provider.clone();
+        if let Some(first) = subject.get_mut(0..1) {
+            first.make_ascii_uppercase();
+        }
+        let consequence = format!(
+            "{subject} may keep earlier versions of this file in the cloud and may change its file-system dates while syncing."
+        );
+        let (title, explanation) = match cloud.evidence {
+            CloudEvidence::FolderName => (
+                format!("May be in a {} synced folder", cloud.provider),
+                format!(
+                    "A folder in this file's location is named like a {} folder. If it is synced, {consequence}",
+                    cloud.provider
+                ),
+            ),
+            CloudEvidence::SyncRoot
+            | CloudEvidence::FileAttributes
+            | CloudEvidence::VolumeLabel => (
+                format!("Stored in a {} synced folder", cloud.provider),
+                consequence,
+            ),
+        };
         findings.push(TimestampFinding {
             id: "cloud_synced_folder",
             severity: FindingSeverity::Info,
-            title: format!("Stored in a {} synced folder", cloud.provider),
-            explanation: format!(
-                "{} may keep earlier version history of this file in the cloud and update local file-system timestamps during sync.",
-                cloud.provider
-            ),
+            title,
+            explanation,
         });
     }
 
@@ -298,6 +409,19 @@ pub fn analyze_timestamps(
         });
     }
 
+    // Rule 11: say so when dates without a time zone limited what the rules above could conclude.
+    if !zoneless_compared.is_empty() {
+        findings.push(TimestampFinding {
+            id: "internal_time_zone_unknown",
+            severity: FindingSeverity::Info,
+            title: "Some dates inside the file have no time zone".to_owned(),
+            explanation: format!(
+                "{} record a date and time but not the time zone they were written in. Such a value can be up to 14 hours earlier or 12 hours later than it reads, so a difference from another date is reported only when it holds in every time zone.",
+                zoneless_compared.join(", ")
+            ),
+        });
+    }
+
     findings
 }
 
@@ -305,10 +429,18 @@ pub fn analyze_timestamps(
 mod tests {
     use super::*;
 
+    fn time(iso: &str) -> TypedTime {
+        TypedTime::parse_iso(iso).unwrap()
+    }
+
+    fn now() -> i64 {
+        time("2026-12-02T12:00:00Z").to_utc_instant().unwrap().0
+    }
+
     fn base_os(created: &str, modified: &str) -> OsTimestampReport {
         OsTimestampReport {
-            created: Some(TypedTime::parse_iso(created).unwrap()),
-            modified: TypedTime::parse_iso(modified).unwrap(),
+            created: Some(time(created)),
+            modified: Some(time(modified)),
             accessed: None,
             changed: None,
             volume_fs: VolumeFs::Ntfs,
@@ -333,9 +465,24 @@ mod tests {
             .to_owned(),
             kind,
             producer,
-            value: TypedTime::parse_iso(iso).unwrap(),
+            value: time(iso),
             writable: true,
         }
+    }
+
+    fn exif(kind: TimestampKind, tag: &str, iso: &str) -> InternalTimestampEntry {
+        InternalTimestampEntry {
+            group: "EXIF".to_owned(),
+            tag: tag.to_owned(),
+            kind,
+            producer: TimestampProducer::Exif,
+            value: time(iso),
+            writable: true,
+        }
+    }
+
+    fn ids(findings: &[TimestampFinding]) -> Vec<&'static str> {
+        findings.iter().map(|finding| finding.id).collect()
     }
 
     #[test]
@@ -355,21 +502,15 @@ mod tests {
         ];
         let archive = ArchiveTimestampSummary {
             entry_count: 16,
-            min: Some(TypedTime::parse_iso("1980-01-01T00:00:00").unwrap()),
-            max: Some(TypedTime::parse_iso("1980-01-01T00:00:00").unwrap()),
+            min: Some(time("1980-01-01T00:00:00")),
+            max: Some(time("1980-01-01T00:00:00")),
             all_office_1980: true,
         };
         let os = base_os(
             "2026-12-01T20:14:15.1234567Z",
             "2026-12-01T20:14:15.1234567Z",
         );
-        let now = TypedTime::parse_iso("2026-12-02T12:00:00Z")
-            .unwrap()
-            .to_utc_instant()
-            .unwrap()
-            .0;
-
-        let findings = analyze_timestamps(&internal, Some(&archive), &os, now);
+        let findings = analyze_timestamps(&internal, Some(&archive), &os, now());
         assert!(
             findings.is_empty(),
             "genuine Word file should produce no findings, got {findings:?}"
@@ -391,16 +532,14 @@ mod tests {
             ),
         ];
         let os = base_os("2026-12-01T10:00:00Z", "2025-03-12T15:30:22Z");
-        let now = TypedTime::parse_iso("2026-12-02T12:00:00Z")
-            .unwrap()
-            .to_utc_instant()
-            .unwrap()
-            .0;
-
-        let findings = analyze_timestamps(&internal, None, &os, now);
-        let ids: Vec<&str> = findings.iter().map(|f| f.id).collect();
-        assert!(ids.contains(&"os_created_after_modified"));
-        assert!(ids.contains(&"os_created_newer_than_internal"));
+        let findings = analyze_timestamps(&internal, None, &os, now());
+        assert_eq!(
+            ids(&findings),
+            [
+                "os_created_after_modified",
+                "os_created_newer_than_internal"
+            ]
+        );
         assert!(findings.iter().all(|f| f.severity == FindingSeverity::Info));
     }
 
@@ -420,24 +559,22 @@ mod tests {
         ];
         let archive = ArchiveTimestampSummary {
             entry_count: 13,
-            min: Some(TypedTime::parse_iso("1980-01-01T00:00:00").unwrap()),
-            max: Some(TypedTime::parse_iso("2026-12-01T10:00:00").unwrap()),
+            min: Some(time("1980-01-01T00:00:00")),
+            max: Some(time("2026-12-01T10:00:00")),
             all_office_1980: false,
         };
         let os = base_os("1980-01-01T00:00:00Z", "2026-11-20T10:00:00Z");
-        let now = TypedTime::parse_iso("2026-12-02T12:00:00Z")
-            .unwrap()
-            .to_utc_instant()
-            .unwrap()
-            .0;
-
-        let findings = analyze_timestamps(&internal, Some(&archive), &os, now);
-        let ids: Vec<&str> = findings.iter().map(|f| f.id).collect();
-        assert!(ids.contains(&"internal_created_after_modified"));
-        assert!(ids.contains(&"future_timestamp"));
-        assert!(ids.contains(&"sentinel_timestamp"));
-        assert!(ids.contains(&"archive_non_1980_timestamps"));
-        assert!(ids.contains(&"internal_modified_later_than_os"));
+        let findings = analyze_timestamps(&internal, Some(&archive), &os, now());
+        assert_eq!(
+            ids(&findings),
+            [
+                "internal_created_after_modified",
+                "future_timestamp",
+                "sentinel_timestamp",
+                "archive_non_1980_timestamps",
+                "internal_modified_later_than_os",
+            ]
+        );
 
         // QuickTime timestamps must stay out of naive cross-layer mismatch rules (E9).
         let qt = vec![internal_entry(
@@ -446,11 +583,212 @@ mod tests {
             "2026-12-01T10:00:00Z",
         )];
         let qt_os = base_os("2026-11-01T10:00:00Z", "2026-11-01T10:00:00Z");
-        let qt_findings = analyze_timestamps(&qt, None, &qt_os, now);
-        assert!(
-            !qt_findings
-                .iter()
-                .any(|f| f.id == "internal_modified_later_than_os")
+        assert!(analyze_timestamps(&qt, None, &qt_os, now()).is_empty());
+    }
+
+    #[test]
+    fn a_zone_less_date_is_compared_as_a_range_never_as_if_it_were_utc() {
+        let os = base_os("2026-11-30T10:00:00Z", "2026-11-30T10:00:00Z");
+
+        // Reads 20 hours after the file-system date. In a zone 14 hours ahead of UTC that is 6 hours, so
+        // "more than a day later" cannot be claimed; the old code skipped the comparison entirely.
+        let near = vec![exif(
+            TimestampKind::Created,
+            "DateTimeOriginal",
+            "2026-12-01T06:00:00",
+        )];
+        assert_eq!(
+            ids(&analyze_timestamps(&near, None, &os, now())),
+            ["internal_time_zone_unknown"]
         );
+
+        // Reads 27 hours later: in a zone 14 hours ahead that is still only 13 hours. Not certain either.
+        let closer = vec![exif(
+            TimestampKind::Created,
+            "DateTimeOriginal",
+            "2026-12-01T13:00:00",
+        )];
+        assert_eq!(
+            ids(&analyze_timestamps(&closer, None, &os, now())),
+            ["internal_time_zone_unknown"]
+        );
+
+        // Reads 39 hours later: more than a day later in every time zone.
+        let far = vec![exif(
+            TimestampKind::Created,
+            "DateTimeOriginal",
+            "2026-12-02T01:00:00",
+        )];
+        let findings = analyze_timestamps(&far, None, &os, now());
+        assert_eq!(
+            ids(&findings),
+            [
+                "internal_created_later_than_os",
+                "internal_time_zone_unknown"
+            ]
+        );
+        assert!(
+            findings[1]
+                .explanation
+                .starts_with("EXIF:DateTimeOriginal record")
+        );
+
+        // The other direction: a photo taken long before the file was copied here.
+        let old = vec![exif(
+            TimestampKind::Created,
+            "DateTimeOriginal",
+            "2020-05-01T09:00:00",
+        )];
+        assert_eq!(
+            ids(&analyze_timestamps(&old, None, &os, now())),
+            [
+                "os_created_newer_than_internal",
+                "internal_time_zone_unknown"
+            ]
+        );
+    }
+
+    #[test]
+    fn zone_less_dates_are_future_only_if_future_in_every_zone() {
+        let os = base_os("2026-12-01T10:00:00Z", "2026-12-01T10:00:00Z");
+        // "Now" is 2026-12-02 12:00 UTC. A camera clock reading 22:00 that day is 10 hours ahead as
+        // written, but it is the present or the past for anyone 10 or more hours ahead of UTC.
+        let plausible = vec![exif(
+            TimestampKind::Digitized,
+            "CreateDate",
+            "2026-12-02T22:00:00",
+        )];
+        assert_eq!(
+            ids(&analyze_timestamps(&plausible, None, &os, now())),
+            ["internal_time_zone_unknown"]
+        );
+        let impossible = vec![exif(
+            TimestampKind::Digitized,
+            "CreateDate",
+            "2026-12-03T03:00:00",
+        )];
+        assert_eq!(
+            ids(&analyze_timestamps(&impossible, None, &os, now())),
+            ["future_timestamp", "internal_time_zone_unknown"]
+        );
+    }
+
+    #[test]
+    fn two_zone_less_dates_from_one_file_are_compared_as_written() {
+        let os = base_os("2026-12-01T10:00:00Z", "2026-12-01T10:00:00Z");
+        let internal = vec![
+            exif(
+                TimestampKind::Created,
+                "DateTimeOriginal",
+                "2026-11-20T10:00:05",
+            ),
+            exif(TimestampKind::Modified, "ModifyDate", "2026-11-20T10:00:00"),
+        ];
+        let findings = analyze_timestamps(&internal, None, &os, now());
+        assert!(ids(&findings).contains(&"internal_created_after_modified"));
+    }
+
+    #[test]
+    fn a_value_with_a_known_zone_is_preferred_over_a_zone_less_one() {
+        let os = base_os("2026-11-30T10:00:00Z", "2026-11-30T10:00:00Z");
+        let internal = vec![
+            exif(
+                TimestampKind::Created,
+                "DateTimeOriginal",
+                "2026-12-02T08:00:00",
+            ),
+            InternalTimestampEntry {
+                group: "XMP".to_owned(),
+                tag: "CreateDate".to_owned(),
+                kind: TimestampKind::Created,
+                producer: TimestampProducer::Exif,
+                value: time("2026-12-02T08:00:00+02:00"),
+                writable: true,
+            },
+        ];
+        let findings = analyze_timestamps(&internal, None, &os, now());
+        let later = findings
+            .iter()
+            .find(|f| f.id == "internal_created_later_than_os")
+            .expect("44 hours later with a known zone is certain");
+        assert!(
+            later
+                .explanation
+                .starts_with("CreateDate (2026-12-02T08:00:00+02:00)")
+        );
+    }
+
+    #[test]
+    fn placeholder_dates_are_reported_once_and_kept_out_of_comparisons() {
+        // A FAT "zero" date read in a zone 5 hours behind UTC, and Unix / QuickTime zero dates inside.
+        let os = OsTimestampReport {
+            created: Some(time("1980-01-01T05:00:00Z")),
+            modified: Some(time("2026-11-20T10:00:00Z")),
+            ..base_os("2026-11-20T10:00:00Z", "2026-11-20T10:00:00Z")
+        };
+        let internal = vec![
+            internal_entry(
+                TimestampKind::Created,
+                TimestampProducer::Pdf,
+                "2026-11-19T10:00:00Z",
+            ),
+            internal_entry(
+                TimestampKind::Modified,
+                TimestampProducer::Pdf,
+                "1970-01-01T00:00:00Z",
+            ),
+            InternalTimestampEntry {
+                group: "QuickTime".to_owned(),
+                tag: "CreateDate".to_owned(),
+                kind: TimestampKind::Other,
+                producer: TimestampProducer::QuickTime,
+                value: time("1904-01-01T00:00:00Z"),
+                writable: true,
+            },
+        ];
+        let findings = analyze_timestamps(&internal, None, &os, now());
+        // Without the exclusion this would also claim "created after modified" (2026 vs 1970) and
+        // "file-system Created is newer/older than internal" against a date that is not a date.
+        assert_eq!(ids(&findings), ["sentinel_timestamp"]);
+        assert_eq!(
+            findings[0].explanation,
+            "These fields hold a default \"zero\" date rather than a real one: OS Created (1980), OOXML:dcterms:modified (1970), QuickTime:CreateDate (1904). This usually means the field was never set or was reset."
+        );
+    }
+
+    #[test]
+    fn a_missing_file_system_time_is_skipped_not_invented() {
+        let os = OsTimestampReport {
+            created: None,
+            modified: None,
+            ..base_os("2026-11-20T10:00:00Z", "2026-11-20T10:00:00Z")
+        };
+        let internal = vec![internal_entry(
+            TimestampKind::Modified,
+            TimestampProducer::Excel,
+            "2026-11-25T10:00:00Z",
+        )];
+        assert!(analyze_timestamps(&internal, None, &os, now()).is_empty());
+    }
+
+    #[test]
+    fn cloud_wording_follows_the_evidence() {
+        let finding_for = |evidence| {
+            let os = OsTimestampReport {
+                cloud_sync: Some(CloudSyncInfo {
+                    provider: "Dropbox".to_owned(),
+                    evidence,
+                }),
+                ..base_os("2026-11-20T10:00:00Z", "2026-11-20T10:00:00Z")
+            };
+            analyze_timestamps(&[], None, &os, now()).remove(0)
+        };
+        let certain = finding_for(CloudEvidence::SyncRoot);
+        assert_eq!(certain.title, "Stored in a Dropbox synced folder");
+        let guess = finding_for(CloudEvidence::FolderName);
+        assert_eq!(guess.title, "May be in a Dropbox synced folder");
+        assert!(guess.explanation.starts_with(
+            "A folder in this file's location is named like a Dropbox folder. If it is synced,"
+        ));
     }
 }

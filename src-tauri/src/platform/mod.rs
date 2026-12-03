@@ -15,11 +15,15 @@ use crate::error::AppError;
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    CREATE_NO_WINDOW, KillOnCloseJob, ascii_path, available_disk_space, is_protected_user_folder,
-    local_to_utc_historical, move_file_ex_replace, open_attributes_only, open_read_no_atime,
-    read_attributes_info, read_basic_times, read_change_time, read_dacl_descriptor,
-    read_file_attributes, read_identity, read_zone_identifier, replace_file_w, set_os_timestamps,
-    utc_to_local_historical, volume_filesystem, write_dacl_descriptor, write_file_attributes,
+    CREATE_NO_WINDOW, KillOnCloseJob, ascii_path, attributes_indicate_online_only,
+    available_disk_space, classify_replace_error, controlled_folder_access, decode_path,
+    encode_path, is_in_use, is_protected_user_folder, list_alternate_streams,
+    local_to_utc_historical, move_file_ex_replace, move_file_no_replace, open_attributes_only,
+    open_for_attribute_update, open_read_no_atime, read_attributes_info, read_basic_times,
+    read_change_time, read_dacl_descriptor, read_file_attributes, read_identity,
+    read_zone_identifier, replace_file_w, set_os_timestamps, utc_to_local_historical,
+    validate_os_timestamps, volume_filesystem, volume_label, without_read_only,
+    write_dacl_descriptor, write_file_attributes, write_file_attributes_by_handle,
     write_zone_identifier,
 };
 
@@ -27,12 +31,15 @@ pub use windows::{
 mod unix;
 #[cfg(unix)]
 pub use unix::{
-    KillOnCloseJob, ascii_path, available_disk_space, is_protected_user_folder,
-    local_to_utc_historical, move_file_ex_replace, open_attributes_only, open_read_no_atime,
-    read_attributes_info, read_basic_times, read_change_time, read_dacl_descriptor,
-    read_file_attributes, read_identity, read_zone_identifier, replace_file_w, set_os_timestamps,
-    utc_to_local_historical, volume_filesystem, write_dacl_descriptor, write_file_attributes,
-    write_zone_identifier,
+    KillOnCloseJob, ascii_path, attributes_indicate_online_only, available_disk_space,
+    classify_replace_error, controlled_folder_access, decode_path, encode_path, is_in_use,
+    is_protected_user_folder, list_alternate_streams, local_to_utc_historical,
+    move_file_ex_replace, move_file_no_replace, open_attributes_only, open_for_attribute_update,
+    open_read_no_atime, read_attributes_info, read_basic_times, read_change_time,
+    read_dacl_descriptor, read_file_attributes, read_identity, read_zone_identifier,
+    replace_file_w, set_os_timestamps, utc_to_local_historical, validate_os_timestamps,
+    volume_filesystem, volume_label, without_read_only, write_dacl_descriptor,
+    write_file_attributes, write_file_attributes_by_handle, write_zone_identifier,
 };
 
 /// Identifies a file independently of its path: the volume plus the file system's own file id.
@@ -64,10 +71,11 @@ pub struct Snapshot {
 }
 
 /// All four OS timestamps read from a single handle without updating last-access time (N5).
+/// A time the file system does not store, or stores as zero, is `None`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RawOsTimes {
     pub created: Option<SystemTime>,
-    pub modified: SystemTime,
+    pub modified: Option<SystemTime>,
     pub accessed: Option<SystemTime>,
     pub changed: Option<SystemTime>,
 }
@@ -79,8 +87,80 @@ pub struct FileAttributesInfo {
     pub hidden: bool,
     pub system: bool,
     pub hard_link_count: u32,
+    /// The contents are online-only: reading them makes Windows download the file.
     pub cloud_placeholder: bool,
+    /// A cloud sync provider manages this file (whether or not its contents are on this disk).
+    pub cloud_managed: bool,
     pub raw_attributes: u32,
+}
+
+/// A named data stream a file carries besides its main content (NTFS alternate data stream).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlternateStream {
+    pub name: String,
+    pub size: u64,
+}
+
+/// Whether Windows Controlled Folder Access is blocking writes to protected folders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderProtection {
+    On,
+    Off,
+    Unknown,
+}
+
+/// How a failed safe-replace call left the two files, as far as its error code says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplaceFailure {
+    /// The volume cannot do a safe replace at all; nothing was changed.
+    Unsupported,
+    /// Windows stopped part-way: the original may have been renamed aside or removed.
+    PartiallyDone,
+    /// One of the two files is open in another program; nothing was changed.
+    Busy,
+    /// Any other failure; nothing was changed.
+    Other,
+}
+
+/// The result of resolving a zone-less local date and time with the time-zone rules for that date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalTimeResolution {
+    /// The local time happened exactly once.
+    Unique {
+        utc: CivilDateTime,
+        offset_minutes: i16,
+    },
+    /// The clocks were set back over this local time, so it happened twice; this is the instant Windows picks.
+    Ambiguous {
+        utc: CivilDateTime,
+        offset_minutes: i16,
+    },
+    /// The clocks were set forward over this local time, so it never happened.
+    Nonexistent,
+    /// The time-zone rules could not be read.
+    Unavailable,
+}
+
+/// True when `path` is `folder` itself or lies inside it, comparing whole path components without
+/// regard to letter case (so `C:\Users\student\Documents2` is not inside `...\Documents`).
+pub fn path_is_within(path: &Path, folder: &Path) -> bool {
+    let path = dunce::simplified(path);
+    let folder = dunce::simplified(folder);
+    let mut parts = path.components();
+    let mut matched_any = false;
+    for want in folder.components() {
+        let Some(have) = parts.next() else {
+            return false;
+        };
+        let same = have.as_os_str().to_string_lossy().to_lowercase()
+            == want.as_os_str().to_string_lossy().to_lowercase();
+        if !same {
+            return false;
+        }
+        matched_any = true;
+    }
+    matched_any
 }
 
 /// File system type of the volume holding a file, used to select timestamp precision (N10).

@@ -118,6 +118,9 @@ pub struct VerifiedFile {
     pub path: PathBuf,
     pub snapshot: Snapshot,
     pub file: File,
+    /// Whether Windows agreed not to update the last-access time for reads through `file`. When `false`
+    /// (a restricted share, write-protected media), reading may update it and the UI must not claim otherwise.
+    pub access_time_protected: bool,
 }
 
 /// Compares a live snapshot against the recorded snapshot from when the file was added.
@@ -224,37 +227,45 @@ impl FileRegistry {
     ) -> Result<VerifiedFile, AppError> {
         let (path, recorded) = self.lookup(id)?;
         if !allow_cloud_recall {
-            let attr_handle = platform::open_attributes_only(&path)?;
-            let attrs = platform::read_attributes_info(&attr_handle)?;
-            if attrs.cloud_placeholder {
+            // Asked by name, before any handle to the file exists: opening an online-only file can
+            // itself make the sync provider start fetching it.
+            let attributes = platform::read_file_attributes(&path)?;
+            if platform::attributes_indicate_online_only(attributes) {
                 return Err(AppError::CloudPlaceholder);
             }
         }
-        let file = platform::open_read_no_atime(&path)?;
+        let (file, access_time_protected) = platform::open_read_no_atime(&path)?;
         let current = platform::snapshot_handle(&file)?;
         compare_snapshots(recorded, current)?;
+        // The same question again on the handle itself, in case the file was freed up in between. Nothing
+        // has been read through the handle yet, so refusing here still avoids the download.
+        if !allow_cloud_recall && platform::read_attributes_info(&file)?.cloud_placeholder {
+            return Err(AppError::CloudPlaceholder);
+        }
         Ok(VerifiedFile {
             path,
             snapshot: current,
             file,
+            access_time_protected,
         })
     }
 
-    /// Updates a registered entry's snapshot after MetaForge itself intentionally saved in-place.
-    pub fn refresh_after_save(&self, id: FileId) -> Result<FileSummary, AppError> {
-        let path = {
-            let inner = self.lock();
-            inner
-                .entries
-                .get(&id)
-                .ok_or(AppError::UnknownFile)?
-                .path
-                .clone()
-        };
-        let snapshot = platform::snapshot(&path)?;
+    /// Accepts the result of a save MetaForge itself just made in place: `placed` is the file as the save
+    /// left it (`ReplaceOutcome::placed`).
+    ///
+    /// The entry is updated only if the file on disk is still exactly that. If another program changed or
+    /// replaced it in the meantime, the entry is left alone and the change is reported, so an outside edit
+    /// is never silently accepted as the registered file.
+    pub fn refresh_after_save(
+        &self,
+        id: FileId,
+        placed: Snapshot,
+    ) -> Result<FileSummary, AppError> {
         let mut inner = self.lock();
         let entry = inner.entries.get_mut(&id).ok_or(AppError::UnknownFile)?;
-        entry.snapshot = snapshot;
+        let current = platform::snapshot(&entry.path)?;
+        compare_snapshots(placed, current)?;
+        entry.snapshot = current;
         Ok(summarize(id, entry))
     }
 

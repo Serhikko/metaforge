@@ -5,20 +5,30 @@ pub mod precision;
 pub mod rules;
 pub mod typed_time;
 
-use std::path::Path;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::error::AppError;
 use crate::platform;
 use precision::TimestampProducer;
 use rules::{
-    ArchiveTimestampSummary, CloudSyncInfo, InternalTimestampEntry, OsTimestampReport,
-    TimestampReport, analyze_timestamps,
+    ArchiveTimestampSummary, CloudEvidence, CloudSyncInfo, InternalTimestampEntry,
+    OsTimestampReport, TimestampReport, analyze_timestamps,
 };
 use typed_time::TypedTime;
 
+/// Provider name used when Windows marks a file as cloud-managed but nothing says by whom.
+const UNNAMED_CLOUD_PROVIDER: &str = "cloud storage";
+
+/// Largest Dropbox `info.json` worth reading; the real file is a few hundred bytes.
+const MAX_DROPBOX_INFO_BYTES: u64 = 64 * 1024;
+
 /// Reads all four OS file-system timestamps (Created, Modified, Accessed, Changed), volume file system,
-/// cloud-sync folder status and cloud-placeholder flags without modifying the file's last-access time (N5).
+/// cloud-sync status and the online-only flag through an attributes-only handle.
+///
+/// Call this before the file's content is read. Reading content can update the last-access time, so a
+/// report taken afterwards would show a time MetaForge itself caused (N5).
 pub fn read_os_timestamps(path: &Path) -> Result<OsTimestampReport, AppError> {
     let file = platform::open_attributes_only(path)?;
     let raw = platform::read_basic_times(&file)?;
@@ -28,161 +38,342 @@ pub fn read_os_timestamps(path: &Path) -> Result<OsTimestampReport, AppError> {
 
     Ok(OsTimestampReport {
         created: raw.created.map(TypedTime::from_system_time),
-        modified: TypedTime::from_system_time(raw.modified),
+        modified: raw.modified.map(TypedTime::from_system_time),
         accessed: raw.accessed.map(TypedTime::from_system_time),
         changed: raw.changed.map(TypedTime::from_system_time),
         volume_fs,
         precision_label: producer.precision_label(),
-        cloud_sync: detect_cloud_sync(path),
+        cloud_sync: detect_cloud_sync(path, attrs.cloud_managed),
         cloud_placeholder: attrs.cloud_placeholder,
     })
 }
 
-/// Builds a complete 3-layer [`TimestampReport`] with explained findings for `path`.
+/// Builds a complete 3-layer [`TimestampReport`] with explained findings.
+///
+/// `os` must come from [`read_os_timestamps`] taken before the engine read the file's content to produce
+/// `internal` and `archive`; taking it as a value (instead of re-reading here) is what guarantees that.
 pub fn build_timestamp_report(
-    path: &Path,
+    os: OsTimestampReport,
     internal: Vec<InternalTimestampEntry>,
     archive: Option<ArchiveTimestampSummary>,
-) -> Result<TimestampReport, AppError> {
-    let os = read_os_timestamps(path)?;
+) -> TimestampReport {
     let now_secs = TypedTime::from_system_time(SystemTime::now())
         .to_utc_instant()
-        .map_or(0, |(s, _)| s);
+        .map_or(0, |(secs, _)| secs);
     let findings = analyze_timestamps(&internal, archive.as_ref(), &os, now_secs);
-    Ok(TimestampReport {
+    TimestampReport {
         internal,
         archive,
         os,
         findings,
-    })
+    }
+}
+
+/// What [`apply_os_timestamps`] left on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppliedOsTimestamps {
+    /// The Created and Modified times as stored afterwards, read back from the file. On a drive with
+    /// coarse timestamps (FAT: 2 seconds) these differ from the request; show these, not the request.
+    pub created: Option<TypedTime>,
+    pub modified: Option<TypedTime>,
+    /// Things the user should know about how the request was interpreted or stored.
+    pub notes: Vec<String>,
 }
 
 /// Applies OS Created and/or Modified timestamps to `path` (N7).
 ///
-/// Converts `WithOffset` to UTC and resolves `Local` using historical OS DST rules (N11).
-/// Must be called strictly AFTER final file placement so the OS does not overwrite `LastWriteTime`.
+/// Converts `WithOffset` to UTC and resolves `Local` using historical OS DST rules (N11). A local time
+/// that never happened on this computer (skipped by a clock change) is rejected; one that happened twice
+/// is applied and noted. Must be called strictly AFTER final file placement so the OS does not overwrite
+/// `LastWriteTime`.
 pub fn apply_os_timestamps(
     path: &Path,
     created: Option<TypedTime>,
     modified: Option<TypedTime>,
-) -> Result<(), AppError> {
-    let created_sys = match created {
-        Some(t) => Some(resolve_to_system_time(t)?),
-        None => None,
+) -> Result<AppliedOsTimestamps, AppError> {
+    let mut notes = Vec::new();
+    let mut resolve = |label: &str, value: Option<TypedTime>| {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let resolved = value.resolve_to_instant()?;
+        if resolved.ambiguous_local {
+            notes.push(format!(
+                "The {label} time {value} happened twice on this computer because the clocks were set back. It was stored as {}.",
+                resolved.instant
+            ));
+        }
+        resolved
+            .instant
+            .to_system_time()
+            .map(Some)
+            .ok_or(AppError::InvalidTimestamp)
     };
-    let modified_sys = match modified {
-        Some(t) => Some(resolve_to_system_time(t)?),
-        None => None,
-    };
-    platform::set_os_timestamps(path, created_sys, modified_sys)
-}
-
-fn resolve_to_system_time(time: TypedTime) -> Result<SystemTime, AppError> {
-    let instant = match time {
-        TypedTime::Local { .. } => time
-            .resolve_local_to_instant()
-            .ok_or(AppError::InvalidTimestamp)?,
-        other => other,
-    };
-    instant.to_system_time().ok_or(AppError::InvalidTimestamp)
-}
-
-/// Detects common cloud-synced folders (OneDrive, Dropbox, Google Drive, iCloud Drive) so MetaForge can warn
-/// that the sync provider retains version history and may restamp OS times (N10, F5).
-pub fn detect_cloud_sync(path: &Path) -> Option<CloudSyncInfo> {
-    let env_roots: Vec<(&str, String)> = [
-        ("OneDrive", "OneDrive"),
-        ("OneDriveConsumer", "OneDrive"),
-        ("OneDriveCommercial", "OneDrive"),
-    ]
-    .into_iter()
-    .filter_map(|(var, label)| {
-        std::env::var_os(var).map(|v| (label, v.to_string_lossy().into_owned()))
+    let created_wanted = resolve("Created", created)?;
+    let modified_wanted = resolve("Modified", modified)?;
+    let stored = platform::set_os_timestamps(path, created_wanted, modified_wanted)?;
+    let differs =
+        |wanted: Option<SystemTime>, got: Option<SystemTime>| wanted.is_some() && wanted != got;
+    if differs(created_wanted, stored.created) || differs(modified_wanted, stored.modified) {
+        notes.push(
+            "This drive stores file dates less precisely than requested, so the stored dates differ slightly from the ones asked for."
+                .to_owned(),
+        );
+    }
+    Ok(AppliedOsTimestamps {
+        created: stored.created.map(TypedTime::from_system_time),
+        modified: stored.modified.map(TypedTime::from_system_time),
+        notes,
     })
-    .collect();
-    detect_cloud_sync_with_roots(path, &env_roots)
 }
 
-/// Pure helper for deterministic unit tests without mutating process environment variables.
-pub fn detect_cloud_sync_with_roots(
-    path: &Path,
-    env_roots: &[(&str, String)],
-) -> Option<CloudSyncInfo> {
-    let path_lower = path.to_string_lossy().to_ascii_lowercase();
-    for (provider, root) in env_roots {
-        if root.is_empty() {
+/// What is known about cloud syncing around a file, gathered from the system so that
+/// [`detect_cloud_sync_with`] itself stays a pure function.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CloudHints {
+    /// Folders that sync programs themselves report as their sync folders: `(provider, folder)`.
+    pub sync_roots: Vec<(String, PathBuf)>,
+    /// The label of the volume the file is on.
+    pub volume_label: Option<String>,
+    /// Windows marks the file as managed by a cloud provider.
+    pub cloud_managed: bool,
+}
+
+/// Detects whether a cloud-sync provider manages `path`, so MetaForge can say that the provider may keep
+/// version history and may restamp OS times (N10, F5). `cloud_managed` comes from the file's attributes.
+pub fn detect_cloud_sync(path: &Path, cloud_managed: bool) -> Option<CloudSyncInfo> {
+    let mut sync_roots: Vec<(String, PathBuf)> =
+        ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(|root| ("OneDrive".to_owned(), PathBuf::from(root)))
+            .collect();
+    sync_roots.extend(
+        dropbox_roots()
+            .into_iter()
+            .map(|root| ("Dropbox".to_owned(), root)),
+    );
+    detect_cloud_sync_with(
+        path,
+        &CloudHints {
+            sync_roots,
+            volume_label: platform::volume_label(path),
+            cloud_managed,
+        },
+    )
+}
+
+/// Dropbox records where it syncs to in `info.json` under the user's application data folders.
+fn dropbox_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for variable in ["APPDATA", "LOCALAPPDATA"] {
+        let Some(base) = std::env::var_os(variable) else {
             continue;
-        }
-        let root_lower = root.to_ascii_lowercase();
-        let trimmed = root_lower.trim_end_matches(['\\', '/']);
-        if path_lower == trimmed
-            || path_lower.starts_with(&format!("{trimmed}\\"))
-            || path_lower.starts_with(&format!("{trimmed}/"))
+        };
+        let info = PathBuf::from(base).join("Dropbox").join("info.json");
+        let Ok(file) = std::fs::File::open(info) else {
+            continue;
+        };
+        let mut text = String::new();
+        if file
+            .take(MAX_DROPBOX_INFO_BYTES)
+            .read_to_string(&mut text)
+            .is_ok()
         {
-            return Some(CloudSyncInfo {
-                provider: (*provider).to_owned(),
-            });
+            roots.extend(parse_dropbox_info(&text));
         }
     }
-    for component in path.components() {
-        let seg = component.as_os_str().to_string_lossy();
-        let lower = seg.to_ascii_lowercase();
-        if lower == "onedrive" || lower.starts_with("onedrive - ") {
-            return Some(CloudSyncInfo {
-                provider: "OneDrive".to_owned(),
-            });
-        }
-        if lower == "dropbox" {
-            return Some(CloudSyncInfo {
-                provider: "Dropbox".to_owned(),
-            });
-        }
-        if lower == "google drive" || lower == "googledrive" {
-            return Some(CloudSyncInfo {
-                provider: "Google Drive".to_owned(),
-            });
-        }
-        if lower == "iclouddrive" || lower == "icloud drive" {
-            return Some(CloudSyncInfo {
-                provider: "iCloud Drive".to_owned(),
-            });
-        }
-    }
-    None
+    roots
 }
 
-#[cfg(test)]
+/// Extracts the sync folders from Dropbox's `info.json`: `{"personal": {"path": "..."}, "business": {...}}`.
+fn parse_dropbox_info(json: &str) -> Vec<PathBuf> {
+    let Ok(serde_json::Value::Object(accounts)) = serde_json::from_str::<serde_json::Value>(json)
+    else {
+        return Vec::new();
+    };
+    accounts
+        .values()
+        .filter_map(|account| account.get("path")?.as_str())
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// A reported sync folder is believed only if it is an absolute path that names at least one folder.
+/// An empty value or a bare drive root would otherwise "contain" every file.
+fn is_usable_sync_root(root: &Path) -> bool {
+    root.is_absolute()
+        && root
+            .components()
+            .any(|part| matches!(part, Component::Normal(_)))
+}
+
+/// A provider whose default folder name appears among the folders leading to the file. The file's own
+/// name is never looked at: a document called "Dropbox" is not in Dropbox.
+fn provider_named_in_folders(path: &Path) -> Option<&'static str> {
+    path.parent()?.components().find_map(|part| {
+        let Component::Normal(name) = part else {
+            return None;
+        };
+        let name = name.to_string_lossy().to_lowercase();
+        if name == "onedrive" || name.starts_with("onedrive - ") {
+            Some("OneDrive")
+        } else if name == "dropbox" {
+            Some("Dropbox")
+        } else if name == "google drive" || name == "googledrive" {
+            Some("Google Drive")
+        } else if name == "iclouddrive" || name == "icloud drive" {
+            Some("iCloud Drive")
+        } else {
+            None
+        }
+    })
+}
+
+/// Decides from `hints` whether a cloud provider manages `path`, trying the strongest evidence first.
+/// A folder name alone is the weakest and is reported as such, so the wording can stay honest.
+pub fn detect_cloud_sync_with(path: &Path, hints: &CloudHints) -> Option<CloudSyncInfo> {
+    for (provider, root) in &hints.sync_roots {
+        if is_usable_sync_root(root) && platform::path_is_within(path, root) {
+            return Some(CloudSyncInfo {
+                provider: provider.clone(),
+                evidence: CloudEvidence::SyncRoot,
+            });
+        }
+    }
+    if hints
+        .volume_label
+        .as_deref()
+        .is_some_and(|label| label.trim().eq_ignore_ascii_case("Google Drive"))
+    {
+        return Some(CloudSyncInfo {
+            provider: "Google Drive".to_owned(),
+            evidence: CloudEvidence::VolumeLabel,
+        });
+    }
+    let named = provider_named_in_folders(path);
+    if hints.cloud_managed {
+        return Some(CloudSyncInfo {
+            provider: named.unwrap_or(UNNAMED_CLOUD_PROVIDER).to_owned(),
+            evidence: CloudEvidence::FileAttributes,
+        });
+    }
+    named.map(|provider| CloudSyncInfo {
+        provider: provider.to_owned(),
+        evidence: CloudEvidence::FolderName,
+    })
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+
+    fn detect(path: &str, hints: &CloudHints) -> Option<(String, CloudEvidence)> {
+        detect_cloud_sync_with(Path::new(path), hints).map(|info| (info.provider, info.evidence))
+    }
+
+    fn roots(pairs: &[(&str, &str)]) -> CloudHints {
+        CloudHints {
+            sync_roots: pairs
+                .iter()
+                .map(|(provider, root)| ((*provider).to_owned(), PathBuf::from(root)))
+                .collect(),
+            ..CloudHints::default()
+        }
+    }
 
     #[test]
-    fn detects_cloud_folders_by_env_root_and_path_segment() {
-        let roots = vec![("OneDrive", r"C:\Users\student\SyncedDocs".to_owned())];
+    fn a_reported_sync_folder_is_the_strongest_evidence() {
+        let hints = roots(&[("OneDrive", r"C:\Users\student\SyncedDocs")]);
         assert_eq!(
-            detect_cloud_sync_with_roots(
-                &PathBuf::from(r"C:\Users\student\SyncedDocs\essay.docx"),
-                &roots
-            )
-            .map(|c| c.provider),
-            Some("OneDrive".to_owned())
+            detect(r"C:\Users\student\SyncedDocs\essay.docx", &hints),
+            Some(("OneDrive".to_owned(), CloudEvidence::SyncRoot))
         );
         assert_eq!(
-            detect_cloud_sync_with_roots(
-                &PathBuf::from(r"C:\Users\student\OneDrive - University\lab.docx"),
-                &[]
-            )
-            .map(|c| c.provider),
-            Some("OneDrive".to_owned())
+            detect(r"c:\users\STUDENT\synceddocs\sub\essay.docx", &hints),
+            Some(("OneDrive".to_owned(), CloudEvidence::SyncRoot)),
+            "Windows paths are compared without regard to case"
         );
         assert_eq!(
-            detect_cloud_sync_with_roots(&PathBuf::from(r"D:\Dropbox\contract.pdf"), &[])
-                .map(|c| c.provider),
-            Some("Dropbox".to_owned())
+            detect(r"C:\Users\student\SyncedDocsOld\essay.docx", &hints),
+            None,
+            "a folder whose name merely starts the same way is a different folder"
+        );
+    }
+
+    #[test]
+    fn empty_relative_and_root_only_sync_folders_are_ignored() {
+        for bad_root in ["", r"\", "/", r"C:\", "relative\\folder", "   "] {
+            let hints = roots(&[("OneDrive", bad_root)]);
+            assert_eq!(
+                detect(r"C:\Projects\local.docx", &hints),
+                None,
+                "{bad_root:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_name_is_weak_evidence_and_the_file_name_is_none() {
+        let none = CloudHints::default();
+        assert_eq!(
+            detect(r"C:\Users\student\OneDrive - University\lab.docx", &none),
+            Some(("OneDrive".to_owned(), CloudEvidence::FolderName))
         );
         assert_eq!(
-            detect_cloud_sync_with_roots(&PathBuf::from(r"C:\Projects\local.docx"), &[]),
-            None
+            detect(r"D:\Dropbox\contract.pdf", &none),
+            Some(("Dropbox".to_owned(), CloudEvidence::FolderName))
         );
+        assert_eq!(detect(r"C:\Projects\local.docx", &none), None);
+        // Documents that are merely named after a provider.
+        assert_eq!(detect(r"C:\Projects\Dropbox", &none), None);
+        assert_eq!(detect(r"C:\Projects\OneDrive - notes", &none), None);
+        assert_eq!(detect(r"C:\Projects\Google Drive", &none), None);
+    }
+
+    #[test]
+    fn volume_labels_and_file_attributes_count_as_evidence() {
+        let labelled = CloudHints {
+            volume_label: Some("Google Drive".to_owned()),
+            ..CloudHints::default()
+        };
+        assert_eq!(
+            detect(r"G:\My Drive\thesis.docx", &labelled),
+            Some(("Google Drive".to_owned(), CloudEvidence::VolumeLabel))
+        );
+        let managed = CloudHints {
+            cloud_managed: true,
+            ..CloudHints::default()
+        };
+        assert_eq!(
+            detect(r"C:\Users\student\Box\plan.xlsx", &managed),
+            Some((
+                UNNAMED_CLOUD_PROVIDER.to_owned(),
+                CloudEvidence::FileAttributes
+            ))
+        );
+        assert_eq!(
+            detect(r"C:\Users\student\OneDrive\plan.xlsx", &managed),
+            Some(("OneDrive".to_owned(), CloudEvidence::FileAttributes))
+        );
+    }
+
+    #[test]
+    fn dropbox_info_json_is_parsed_defensively() {
+        let info = r#"{"personal": {"path": "C:\\Users\\student\\Dropbox", "host": 1},
+                       "business": {"path": "D:\\Work Dropbox"}, "odd": 7, "empty": {"path": ""}}"#;
+        let mut found = parse_dropbox_info(info);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                PathBuf::from(r"C:\Users\student\Dropbox"),
+                PathBuf::from(r"D:\Work Dropbox")
+            ]
+        );
+        for junk in ["", "[]", "not json", r#"{"personal": "text"}"#, "null"] {
+            assert!(parse_dropbox_info(junk).is_empty(), "{junk:?}");
+        }
     }
 }

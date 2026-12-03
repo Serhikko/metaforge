@@ -1,25 +1,52 @@
 //! Windows-safe file saving and in-place replacement (ADR-004, ADR-010, F1–F7, W9).
 //!
-//! - Default mode (`SaveMode::Copy`) never touches the original, derives a non-clobbering filename (configurable
-//!   suffix, default `_clean`), and carries the NTFS `Zone.Identifier` stream (Mark-of-the-Web) as a security marker.
-//! - Opt-in `SaveMode::OverwriteInPlace` requires explicit irreversible confirmation, uses Windows `ReplaceFileW`
-//!   so Created time, explicit ACLs, `Zone.Identifier` and attributes survive, falls back to `MoveFileExW` plus
-//!   explicit DACL/attribute/stream copy with a warning when `ReplaceFileW` is unsupported, prompts before touching
-//!   read-only originals, and warns when hard-link count > 1.
+//! Rules this module keeps:
+//! - Everything that can be refused (an unstorable timestamp, a bad suffix, a missing confirmation, a file
+//!   that changed since it was added) is refused before anything on disk changes.
+//! - Once the output is in place the save has happened: later problems (a timestamp or marker that could
+//!   not be applied) are reported as warnings on a successful outcome, never as an error.
+//! - Save-as-Copy (`SaveMode::Copy`) never overwrites anything: the new name is claimed atomically and the
+//!   next free name is tried if another program got there first.
+//! - Save As (`SaveMode::CopyToPath`) replaces only the destination the user picked in the system dialog,
+//!   and never the original itself: overwriting the original needs `SaveMode::OverwriteInPlace` with its
+//!   explicit confirmation.
+//! - In-place overwrite uses `ReplaceFileW`, so Created time, permissions, attributes and named streams
+//!   stay with the name. If Windows stops part-way, the original is found again by its file identity and
+//!   put back; the one remaining copy of a document is never deleted.
 
-use std::io;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::error::AppError;
-use crate::platform::{self, Snapshot};
+use crate::platform::{self, FileIdentity, ReplaceFailure, Snapshot, VolumeFs};
 use crate::registry::compare_snapshots;
-use crate::safety::staging::{StagedFile, map_dir_write_error};
+use crate::safety::staging::{StagedFile, VerifiedStagedFile, map_place_error};
 
 /// Default suffix for Save-as-Copy (F7: configurable; avoids advertising the tool name in shared filenames).
 pub const DEFAULT_COPY_SUFFIX: &str = "_clean";
+
+/// Name of the NTFS stream that holds the Windows download marker (Mark-of-the-Web).
+pub const ZONE_IDENTIFIER_STREAM: &str = "Zone.Identifier";
+
+/// How many `_clean`, `_clean_2`, ... names Save-as-Copy tries before giving up.
+const MAX_COPY_NAME_ATTEMPTS: u32 = 1_000;
+
+/// A scanner or indexer may hold the freshly written temporary file for a moment. The placement is
+/// retried this many times, this far apart (about 300 ms in total), and only while the target itself is
+/// not open in another program.
+const BUSY_RETRIES: u32 = 6;
+const BUSY_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// Upper bound on directory entries examined when looking for an original that Windows renamed aside.
+const MAX_RECOVERY_SCAN: usize = 20_000;
+
+const FALLBACK_INTRO: &str = "This drive does not support Windows' safe file replacement, so the original was replaced directly.";
+const RECOVERY_INTRO: &str = "Windows could not finish replacing the file in one step, so the cleaned file was moved into place separately.";
 
 /// Parsed NTFS `Zone.Identifier` stream (Mark-of-the-Web): security marker AND privacy finding (F1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -28,28 +55,31 @@ pub struct MarkOfTheWeb {
     pub zone_id: Option<u32>,
     pub host_url: Option<String>,
     pub referrer_url: Option<String>,
+    /// The stream decoded as text, for display. The stream itself is carried over byte for byte.
     pub raw: String,
 }
 
 impl MarkOfTheWeb {
-    /// Parses `[ZoneTransfer]` key/value pairs from the `Zone.Identifier` INI text.
-    pub fn parse(raw: String) -> Self {
+    /// Parses `[ZoneTransfer]` key/value pairs from the raw bytes of a `Zone.Identifier` stream.
+    pub fn parse(bytes: &[u8]) -> Self {
+        let raw = decode_marker_text(bytes);
         let mut zone_id = None;
         let mut host_url = None;
         let mut referrer_url = None;
+        let padding = |c: char| c.is_whitespace() || c == '\0';
         for line in raw.lines() {
-            let trimmed = line.trim();
+            let trimmed = line.trim_matches(padding);
             if trimmed.is_empty() || trimmed.starts_with('[') || trimmed.starts_with(';') {
                 continue;
             }
             let Some((key, value)) = trimmed.split_once('=') else {
                 continue;
             };
-            let value = value.trim();
+            let value = value.trim_matches(padding);
             if value.is_empty() {
                 continue;
             }
-            match key.trim().to_ascii_lowercase().as_str() {
+            match key.trim_matches(padding).to_ascii_lowercase().as_str() {
                 "zoneid" => zone_id = value.parse::<u32>().ok(),
                 "hosturl" => host_url = Some(value.to_owned()),
                 "referrerurl" => referrer_url = Some(value.to_owned()),
@@ -66,8 +96,27 @@ impl MarkOfTheWeb {
 
     /// Reads and parses `Zone.Identifier` from `path`, returning `Ok(None)` if absent or unsupported.
     pub fn read(path: &Path) -> io::Result<Option<Self>> {
-        Ok(platform::read_zone_identifier(path)?.map(Self::parse))
+        Ok(platform::read_zone_identifier(path)?
+            .as_deref()
+            .map(Self::parse))
     }
+}
+
+/// Windows writes the marker as ANSI/UTF-8 text; some tools write UTF-16 with a byte-order mark.
+fn decode_marker_text(bytes: &[u8]) -> String {
+    let text = if let Some(utf16) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = utf16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        let without_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        String::from_utf8_lossy(without_bom).into_owned()
+    };
+    text.trim_matches('\0').to_owned()
 }
 
 /// How a staged file should be committed to disk (ADR-004).
@@ -75,7 +124,8 @@ impl MarkOfTheWeb {
 pub enum SaveMode {
     /// Default: write a new copy beside the original using `suffix` (auto-incrementing if taken).
     Copy { suffix: String },
-    /// Save to an explicit destination chosen via Rust's native Save As dialog.
+    /// Save to an explicit destination chosen via Rust's native Save As dialog. An existing file there is
+    /// replaced (the dialog asked); the original itself is refused.
     CopyToPath(PathBuf),
     /// Opt-in: replace the original in-place via `ReplaceFileW`. Session Undo is cut in v1 (ADR-004).
     OverwriteInPlace {
@@ -97,11 +147,26 @@ pub struct TargetOsTimestamps {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplaceOutcome {
+    /// Where the saved file is, for display. Paths are never accepted back from the frontend (ADR-009).
+    #[serde(serialize_with = "serialize_display_path")]
     pub output_path: PathBuf,
+    /// The original was replaced without `ReplaceFileW`; the warnings say what was carried over.
     pub used_fallback: bool,
     pub hard_link_count: u32,
+    /// The saved file carries the Windows download marker (`Zone.Identifier`).
     pub carried_mark_of_the_web: bool,
+    /// Every named data stream the saved file carries. Streams other than the download marker come from
+    /// the original unchanged and are not examined or cleaned.
+    pub carried_streams: Vec<String>,
+    /// The saved file as MetaForge left it, for `FileRegistry::refresh_after_save`. `None` if it could not
+    /// be read back, in which case the registry entry must not be refreshed.
+    #[serde(skip)]
+    pub placed: Option<Snapshot>,
     pub warnings: Vec<String>,
+}
+
+fn serialize_display_path<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&dunce::simplified(path).to_string_lossy())
 }
 
 /// Validates a user-configured Save-as-Copy filename suffix against Windows naming rules.
@@ -125,309 +190,734 @@ pub fn validate_suffix(suffix: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Derives a non-clobbering copy path beside `original`, e.g. `report.docx` -> `report_clean.docx`,
-/// incrementing to `report_clean_2.docx` if taken.
-pub fn derive_copy_path(original: &Path, suffix: &str) -> Result<PathBuf, AppError> {
-    validate_suffix(suffix)?;
+/// The `attempt`-th copy name beside `original`: `report_clean.docx`, then `report_clean_2.docx`, ...
+/// Built from the original's own name without any lossy text conversion.
+fn copy_candidate(original: &Path, suffix: &str, attempt: u32) -> Result<PathBuf, AppError> {
     let parent = original.parent().ok_or(AppError::Internal)?;
     let stem = original
         .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "file".to_owned());
-    let ext = original
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
-
-    let first = parent.join(format!("{stem}{suffix}{ext}"));
-    if !first.exists() {
-        return Ok(first);
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or(OsStr::new("file"));
+    let mut name = OsString::from(stem);
+    name.push(suffix);
+    if attempt > 1 {
+        name.push(format!("_{attempt}"));
     }
-    for n in 2..=10_000u32 {
-        let candidate = parent.join(format!("{stem}{suffix}_{n}{ext}"));
-        if !candidate.exists() {
+    if let Some(extension) = original.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    Ok(parent.join(name))
+}
+
+/// The copy name Save-as-Copy would use right now, for showing to the user before saving.
+///
+/// This is a preview, not a reservation: the save itself claims its name atomically and moves on to the
+/// next one if this name has been taken in the meantime.
+pub fn derive_copy_path(original: &Path, suffix: &str) -> Result<PathBuf, AppError> {
+    validate_suffix(suffix)?;
+    for attempt in 1..=MAX_COPY_NAME_ATTEMPTS {
+        let candidate = copy_candidate(original, suffix, attempt)?;
+        if std::fs::symlink_metadata(&candidate).is_err() {
             return Ok(candidate);
         }
     }
-    Err(AppError::Internal)
+    Err(no_free_name())
 }
 
-/// Commits a verified [`StagedFile`] according to `mode`, re-verifying `original` against `expected_snapshot`
-/// immediately before modifying anything, and applying `final_os_times` strictly AFTER placement.
+fn no_free_name() -> AppError {
+    AppError::SaveFailed("no free file name was found for the copy".to_owned())
+}
+
+/// Commits a verified staged file according to `mode`.
+///
+/// `original` is re-checked against `expected_snapshot` immediately before anything is modified, and
+/// `final_os_times` are applied strictly after placement.
 pub fn commit_staged_file(
-    staged: StagedFile,
+    staged: VerifiedStagedFile,
     original: &Path,
     expected_snapshot: Snapshot,
     mode: SaveMode,
     final_os_times: TargetOsTimestamps,
 ) -> Result<ReplaceOutcome, AppError> {
+    // Refuse what can be refused while nothing has changed yet.
+    platform::validate_os_timestamps(final_os_times.created, final_os_times.modified)?;
+    match &mode {
+        SaveMode::Copy { suffix } => validate_suffix(suffix)?,
+        SaveMode::OverwriteInPlace {
+            confirmed_irreversible: false,
+            ..
+        } => return Err(AppError::OverwriteNotConfirmed),
+        SaveMode::CopyToPath(_) | SaveMode::OverwriteInPlace { .. } => {}
+    }
     // Re-verify the original immediately before commit (ADR-009).
-    let live_snapshot = platform::snapshot(original)?;
-    compare_snapshots(expected_snapshot, live_snapshot)?;
+    compare_snapshots(expected_snapshot, platform::snapshot(original)?)?;
+    // The bytes must be on disk before the file takes over a name (an external tool may have written them).
+    staged
+        .flush_to_disk()
+        .map_err(|error| staged_file_error(error, staged.path()))?;
 
     match mode {
-        SaveMode::Copy { suffix } => {
-            let dest = derive_copy_path(original, &suffix)?;
-            commit_as_copy(staged, original, dest, false, final_os_times)
-        }
-        SaveMode::CopyToPath(dest) => commit_as_copy(staged, original, dest, true, final_os_times),
-        SaveMode::OverwriteInPlace {
-            confirmed_irreversible,
+        SaveMode::Copy { suffix } => commit_as_copy(staged, original, &suffix, final_os_times),
+        SaveMode::CopyToPath(destination) => commit_to_path(
+            staged,
+            original,
+            expected_snapshot.identity,
+            &destination,
+            final_os_times,
+        ),
+        SaveMode::OverwriteInPlace { allow_readonly, .. } => commit_in_place_with(
+            &platform::replace_file_w,
+            staged,
+            original,
+            expected_snapshot,
             allow_readonly,
-        } => {
-            if !confirmed_irreversible {
-                return Err(AppError::OverwriteNotConfirmed);
+            final_os_times,
+        ),
+    }
+}
+
+/// Maps a failure to open or flush MetaForge's own temporary file. If something else holds it, that is a
+/// scanner or indexer, never the user's document.
+fn staged_file_error(error: io::Error, staged: &Path) -> AppError {
+    if platform::classify_replace_error(&error) == ReplaceFailure::Busy {
+        return AppError::StagedFileBusy;
+    }
+    map_place_error(error, staged)
+}
+
+/// Maps a failed placement onto `target`. A sharing violation while `target` is not held by anyone can
+/// only be about MetaForge's own temporary file.
+fn place_error(error: io::Error, target: &Path) -> AppError {
+    // Windows reports a target that another program holds open under several different codes; the open
+    // handle itself is the reliable evidence, and nothing can be placed there until it is closed.
+    if platform::is_in_use(target) {
+        return AppError::FileInUse;
+    }
+    if platform::classify_replace_error(&error) == ReplaceFailure::Busy {
+        return AppError::StagedFileBusy;
+    }
+    map_place_error(error, target)
+}
+
+/// Runs `attempt`, retrying briefly while it fails only because something holds the temporary file.
+fn with_busy_retry(target: &Path, attempt: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match attempt() {
+            Err(error)
+                if tries < BUSY_RETRIES
+                    && platform::classify_replace_error(&error) == ReplaceFailure::Busy
+                    && !platform::is_in_use(target) =>
+            {
+                tries += 1;
+                std::thread::sleep(BUSY_RETRY_DELAY);
             }
-            commit_in_place(staged, original, allow_readonly, final_os_times)
+            other => return other,
         }
+    }
+}
+
+fn identity_at(path: &Path) -> Option<FileIdentity> {
+    platform::open_attributes_only(path)
+        .and_then(|file| platform::read_identity(&file))
+        .ok()
+}
+
+fn created_time(path: &Path) -> Option<SystemTime> {
+    platform::open_attributes_only(path)
+        .and_then(|file| platform::read_basic_times(&file))
+        .ok()
+        .and_then(|times| times.created)
+}
+
+fn display_file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The original's download marker as captured before saving.
+enum CapturedMarker {
+    Absent,
+    Bytes(Vec<u8>),
+    Unreadable,
+}
+
+fn capture_marker(original: &Path) -> CapturedMarker {
+    match platform::read_zone_identifier(original) {
+        Ok(Some(bytes)) => CapturedMarker::Bytes(bytes),
+        Ok(None) => CapturedMarker::Absent,
+        Err(_) => CapturedMarker::Unreadable,
+    }
+}
+
+/// Copies the original's download marker onto a newly saved copy (ADR-010): a cleaned copy of a downloaded
+/// file must not look more trustworthy to Windows than the download was.
+fn carry_marker_onto_copy(marker: &CapturedMarker, destination: &Path, warnings: &mut Vec<String>) {
+    match marker {
+        CapturedMarker::Absent => {}
+        CapturedMarker::Bytes(bytes) => {
+            if platform::write_zone_identifier(destination, bytes).is_err() {
+                warnings.push(
+                    "The Windows download marker (Zone.Identifier) of the original could not be added to \
+                     the saved file. The destination drive may not support it."
+                        .to_owned(),
+                );
+            }
+        }
+        CapturedMarker::Unreadable => warnings.push(
+            "The Windows download marker (Zone.Identifier) of the original could not be read, so it was \
+             not added to the saved file."
+                .to_owned(),
+        ),
+    }
+}
+
+/// Windows can hand a newly named file the creation date of a file that had the same name seconds
+/// earlier ("tunnelling", N8). The saved copy must keep its own creation date, so it is put back.
+fn undo_tunnelled_created(
+    destination: &Path,
+    own_created: Option<SystemTime>,
+    warnings: &mut Vec<String>,
+) {
+    let Some(own_created) = own_created else {
+        return;
+    };
+    if created_time(destination) == Some(own_created) {
+        return;
+    }
+    if platform::set_os_timestamps(destination, Some(own_created), None).is_err() {
+        warnings.push(
+            "Windows gave the saved file the creation date of an earlier file with the same name, and \
+             that could not be corrected."
+                .to_owned(),
+        );
+    }
+}
+
+/// Applies the requested dates, reads back what is on disk and builds the outcome. Runs only after the
+/// output is in place, so nothing here can fail the save.
+fn finish_outcome(
+    output_path: PathBuf,
+    used_fallback: bool,
+    hard_link_count: u32,
+    final_os_times: TargetOsTimestamps,
+    mut warnings: Vec<String>,
+) -> ReplaceOutcome {
+    if final_os_times.created.is_some() || final_os_times.modified.is_some() {
+        match platform::set_os_timestamps(
+            &output_path,
+            final_os_times.created,
+            final_os_times.modified,
+        ) {
+            Ok(stored) => {
+                let differs = |wanted: Option<SystemTime>, got: Option<SystemTime>| {
+                    wanted.is_some() && wanted != got
+                };
+                if differs(final_os_times.created, stored.created)
+                    || differs(final_os_times.modified, stored.modified)
+                {
+                    warnings.push(
+                        "This drive stores file dates less precisely than requested, so the stored \
+                         dates differ slightly from the ones asked for."
+                            .to_owned(),
+                    );
+                }
+            }
+            Err(_) => warnings
+                .push("The file was saved, but its file-system dates could not be set.".to_owned()),
+        }
+    }
+
+    let (carried_streams, placed) = match platform::open_attributes_only(&output_path) {
+        Ok(handle) => (
+            platform::list_alternate_streams(&handle)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|stream| stream.name)
+                .collect::<Vec<_>>(),
+            platform::snapshot_handle(&handle).ok(),
+        ),
+        Err(_) => (Vec::new(), None),
+    };
+    if placed.is_none() {
+        warnings.push(
+            "The file was saved, but it could not be read back afterwards. Add it again before making \
+             further changes."
+                .to_owned(),
+        );
+    }
+    let is_marker = |name: &String| name.eq_ignore_ascii_case(ZONE_IDENTIFIER_STREAM);
+    let others: Vec<&str> = carried_streams
+        .iter()
+        .filter(|name| !is_marker(name))
+        .map(String::as_str)
+        .collect();
+    if !others.is_empty() {
+        warnings.push(format!(
+            "The saved file still carries {} other named data stream(s) from the original ({}). \
+             MetaForge does not examine or clean these.",
+            others.len(),
+            others.join(", ")
+        ));
+    }
+    ReplaceOutcome {
+        carried_mark_of_the_web: carried_streams.iter().any(is_marker),
+        output_path,
+        used_fallback,
+        hard_link_count,
+        carried_streams,
+        placed,
+        warnings,
     }
 }
 
 fn commit_as_copy(
-    staged: StagedFile,
+    staged: VerifiedStagedFile,
     original: &Path,
-    destination: PathBuf,
-    allow_replace_existing_dest: bool,
+    suffix: &str,
     final_os_times: TargetOsTimestamps,
 ) -> Result<ReplaceOutcome, AppError> {
     let mut warnings = Vec::new();
-    let motw = MarkOfTheWeb::read(original).ok().flatten();
+    let marker = capture_marker(original);
+    let own_created = created_time(staged.path());
 
-    // Place staged file into destination without clobbering existing files in default Save-as-Copy mode.
-    if !allow_replace_existing_dest {
-        // Hard-link into destination atomically fails with AlreadyExists if another process raced in.
-        match std::fs::hard_link(staged.path(), &destination) {
+    // Claim a name atomically: the move fails if the name exists, so a file that another program created
+    // a moment ago is never overwritten; the next name is tried instead.
+    let mut destination = None;
+    for attempt in 1..=MAX_COPY_NAME_ATTEMPTS {
+        let candidate = copy_candidate(original, suffix, attempt)?;
+        match with_busy_retry(&candidate, || {
+            platform::move_file_no_replace(staged.path(), &candidate)
+        }) {
             Ok(()) => {
-                // Drop staged so the temporary link is removed while `destination` remains.
-                drop(staged);
+                destination = Some(candidate);
+                break;
             }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(AppError::FileChanged);
-            }
-            Err(_) => {
-                // Volumes without hard-link support (e.g. FAT32/exFAT) fall back to checking & renaming.
-                if destination.exists() {
-                    return Err(AppError::FileChanged);
-                }
-                std::fs::rename(staged.path(), &destination)
-                    .map_err(|rename_err| map_dir_write_error(rename_err, &destination))?;
-                let _ = staged.disarm();
-            }
-        }
-    } else {
-        let place_result = if destination.exists() {
-            platform::move_file_ex_replace(staged.path(), &destination)
-        } else {
-            std::fs::rename(staged.path(), &destination)
-        };
-        if let Err(err) = place_result {
-            // Cross-volume fallback for explicit Save As destinations on another drive.
-            if is_cross_device(&err) {
-                std::fs::copy(staged.path(), &destination)
-                    .map_err(|copy_err| map_dir_write_error(copy_err, &destination))?;
-                // Let `staged` drop and delete the source temp file cleanly.
-                drop(staged);
-            } else {
-                return Err(map_dir_write_error(err, &destination));
-            }
-        } else {
-            let _ = staged.disarm();
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(place_error(error, &candidate)),
         }
     }
+    let destination = destination.ok_or_else(no_free_name)?;
+    staged.mark_placed();
 
-    let mut carried_motw = false;
-    if let Some(motw) = motw {
-        match platform::write_zone_identifier(&destination, &motw.raw) {
-            Ok(()) => carried_motw = true,
-            Err(_) => warnings.push(
-                "Could not carry the Windows Mark-of-the-Web (Zone.Identifier) stream onto the copy \
-                 (the destination drive may not support alternate data streams)."
-                    .to_owned(),
-            ),
-        }
+    if final_os_times.created.is_none() {
+        undo_tunnelled_created(&destination, own_created, &mut warnings);
     }
-
-    // Strictly AFTER placement (N7, N9): Save-as-Copy keeps current OS times unless explicitly requested.
-    platform::set_os_timestamps(
-        &destination,
-        final_os_times.created,
-        final_os_times.modified,
-    )?;
-
-    Ok(ReplaceOutcome {
-        output_path: destination,
-        used_fallback: false,
-        hard_link_count: 1,
-        carried_mark_of_the_web: carried_motw,
+    carry_marker_onto_copy(&marker, &destination, &mut warnings);
+    Ok(finish_outcome(
+        destination,
+        false,
+        1,
+        final_os_times,
         warnings,
-    })
+    ))
 }
 
-/// RAII guard that restores the Read-Only attribute on `path` when dropped, even if replacement fails.
-struct ReadOnlyRestoreGuard<'a> {
-    path: &'a Path,
-    original_attrs: u32,
-}
-
-impl Drop for ReadOnlyRestoreGuard<'_> {
-    fn drop(&mut self) {
-        let _ = platform::write_file_attributes(self.path, self.original_attrs);
+/// True when `destination` is the original itself: the same file under any name (another hard link, a
+/// different spelling of the path), or the same path when the file system reports no file identity.
+fn is_the_original(destination: &Path, original: &Path, original_identity: FileIdentity) -> bool {
+    if original_identity.is_known() && identity_at(destination) == Some(original_identity) {
+        return true;
+    }
+    let normalized = |path: &Path| {
+        std::path::absolute(path)
+            .ok()
+            .map(|full| dunce::simplified(&full).to_string_lossy().to_lowercase())
+    };
+    match (normalized(destination), normalized(original)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
     }
 }
 
-fn commit_in_place(
-    staged: StagedFile,
+fn commit_to_path(
+    staged: VerifiedStagedFile,
     original: &Path,
+    original_identity: FileIdentity,
+    destination: &Path,
+    final_os_times: TargetOsTimestamps,
+) -> Result<ReplaceOutcome, AppError> {
+    // Saving "as" the original would overwrite it without the confirmation in-place overwrite requires.
+    if is_the_original(destination, original, original_identity) {
+        return Err(AppError::OverwriteNotConfirmed);
+    }
+    let mut warnings = Vec::new();
+    let marker = capture_marker(original);
+    let mut own_created = created_time(staged.path());
+
+    let moved = with_busy_retry(destination, || {
+        platform::move_file_ex_replace(staged.path(), destination)
+    });
+    match moved {
+        Ok(()) => staged.mark_placed(),
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+            // Another drive: copy into a staged file on that drive first, so the name is still taken over
+            // in one atomic step and a crash cannot leave a half-written file under the chosen name.
+            let restaged = restage_beside(&staged, destination)?;
+            own_created = created_time(restaged.path());
+            with_busy_retry(destination, || {
+                platform::move_file_ex_replace(restaged.path(), destination)
+            })
+            .map_err(|error| place_error(error, destination))?;
+            restaged.mark_placed();
+            drop(staged);
+        }
+        Err(error) => return Err(place_error(error, destination)),
+    }
+
+    if final_os_times.created.is_none() {
+        undo_tunnelled_created(destination, own_created, &mut warnings);
+    }
+    carry_marker_onto_copy(&marker, destination, &mut warnings);
+    Ok(finish_outcome(
+        destination.to_path_buf(),
+        false,
+        1,
+        final_os_times,
+        warnings,
+    ))
+}
+
+/// Copies a verified staged file into a new journalled staged file in `destination`'s folder and checks
+/// the copy byte for byte.
+fn restage_beside(
+    staged: &VerifiedStagedFile,
+    destination: &Path,
+) -> Result<VerifiedStagedFile, AppError> {
+    let dir = destination.parent().ok_or(AppError::Internal)?;
+    let size = std::fs::metadata(staged.path()).map_or(0, |metadata| metadata.len());
+    let hint = destination
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut copy = StagedFile::create_in(staged.journal(), dir, &hint, size)?;
+    let mut source =
+        File::open(staged.path()).map_err(|error| staged_file_error(error, staged.path()))?;
+    io::copy(&mut source, copy.writer()?).map_err(|error| map_place_error(error, destination))?;
+    drop(source);
+    let source_path = staged.path().to_path_buf();
+    copy.verify_with(|copied| files_are_identical(&source_path, copied))
+}
+
+fn files_are_identical(a: &Path, b: &Path) -> io::Result<()> {
+    let mismatch = || io::Error::new(io::ErrorKind::InvalidData, "copy differs from its source");
+    let mut left = File::open(a)?;
+    let mut right = File::open(b)?;
+    if left.metadata()?.len() != right.metadata()?.len() {
+        return Err(mismatch());
+    }
+    let mut left_buf = vec![0u8; 64 * 1024];
+    let mut right_buf = vec![0u8; 64 * 1024];
+    loop {
+        let read = left.read(&mut left_buf)?;
+        if read == 0 {
+            return Ok(());
+        }
+        right.read_exact(&mut right_buf[..read])?;
+        if left_buf[..read] != right_buf[..read] {
+            return Err(mismatch());
+        }
+    }
+}
+
+/// What is recorded about the original before an in-place overwrite, so it can be re-applied if the
+/// replacement has to be done without `ReplaceFileW`.
+struct CapturedOriginal {
+    created: Option<SystemTime>,
+    dacl: Option<Vec<u8>>,
+    attributes: u32,
+    marker: CapturedMarker,
+    other_streams: usize,
+}
+
+/// Puts the Read-only attribute back on the original when the overwrite does not go through.
+///
+/// It works through a handle, which keeps pointing at the original file even if Windows renamed it aside
+/// or another hard link is the only name it has left.
+struct ReadOnlyGuard {
+    old_file: File,
+    attributes: u32,
+    restore_old: bool,
+}
+
+impl Drop for ReadOnlyGuard {
+    fn drop(&mut self) {
+        if self.restore_old {
+            let _ = platform::write_file_attributes_by_handle(&self.old_file, self.attributes);
+        }
+    }
+}
+
+/// The replace primitive, injectable so the failure branches can be exercised deterministically:
+/// `(target, replacement)`.
+type ReplaceFn<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<()>;
+
+fn commit_in_place_with(
+    replace: ReplaceFn<'_>,
+    staged: VerifiedStagedFile,
+    original: &Path,
+    expected: Snapshot,
     allow_readonly: bool,
     final_os_times: TargetOsTimestamps,
 ) -> Result<ReplaceOutcome, AppError> {
     let mut warnings = Vec::new();
-    let attr_handle = platform::open_attributes_only(original)?;
-    let attrs_info = platform::read_attributes_info(&attr_handle)?;
-    drop(attr_handle);
 
-    if attrs_info.hard_link_count > 1 {
+    // Record everything a fallback or a recovery may need, from the very file that was verified, before
+    // anything changes. Capturing afterwards would read from the wrong file or from nothing.
+    let handle = platform::open_attributes_only(original)?;
+    compare_snapshots(expected, platform::snapshot_handle(&handle)?)?;
+    let attrs = platform::read_attributes_info(&handle)?;
+    if attrs.read_only && !allow_readonly {
+        return Err(AppError::ReadOnlyFile);
+    }
+    let captured = CapturedOriginal {
+        created: platform::read_basic_times(&handle)
+            .ok()
+            .and_then(|times| times.created),
+        dacl: platform::read_dacl_descriptor(original)
+            .ok()
+            .filter(|descriptor| !descriptor.is_empty()),
+        attributes: attrs.raw_attributes,
+        marker: capture_marker(original),
+        other_streams: platform::list_alternate_streams(&handle)
+            .unwrap_or_default()
+            .iter()
+            .filter(|stream| !stream.name.eq_ignore_ascii_case(ZONE_IDENTIFIER_STREAM))
+            .count(),
+    };
+    drop(handle);
+
+    if attrs.hard_link_count > 1 {
         warnings.push(format!(
             "This file has {} hard links. Replacing this name leaves the other link(s) pointing to the old content.",
-            attrs_info.hard_link_count
+            attrs.hard_link_count
         ));
     }
 
-    let _readonly_guard = if attrs_info.read_only {
-        if !allow_readonly {
-            return Err(AppError::ReadOnlyFile);
-        }
-        #[cfg(windows)]
-        let cleared = attrs_info.raw_attributes & !0x0000_0001; // FILE_ATTRIBUTE_READONLY
-        #[cfg(not(windows))]
-        let cleared = attrs_info.raw_attributes;
-        platform::write_file_attributes(original, cleared)
-            .map_err(|err| map_dir_write_error(err, original))?;
-        Some(ReadOnlyRestoreGuard {
-            path: original,
-            original_attrs: attrs_info.raw_attributes,
-        })
-    } else {
-        None
-    };
+    let mut read_only_guard = None;
+    if attrs.read_only {
+        let old_file = platform::open_for_attribute_update(original)
+            .map_err(|error| map_place_error(error, original))?;
+        platform::write_file_attributes_by_handle(
+            &old_file,
+            platform::without_read_only(attrs.raw_attributes),
+        )
+        .map_err(|error| map_place_error(error, original))?;
+        read_only_guard = Some(ReadOnlyGuard {
+            old_file,
+            attributes: attrs.raw_attributes,
+            restore_old: true,
+        });
+    }
 
     let mut used_fallback = false;
-    match platform::replace_file_w(original, staged.path()) {
-        Ok(()) => {
-            let _ = staged.disarm();
-        }
-        Err(err) if should_try_movefileex_fallback(&err) => {
-            let fallback_warning = replace_via_movefileex_fallback(
-                staged.path(),
-                original,
-                final_os_times.created.is_none(),
-            )?;
-            let _ = staged.disarm();
-            used_fallback = true;
-            warnings.push(fallback_warning);
-        }
-        Err(err) => {
-            return Err(map_dir_write_error(err, original));
+    match with_busy_retry(original, || replace(original, staged.path())) {
+        Ok(()) => staged.mark_placed(),
+        Err(error) => match platform::classify_replace_error(&error) {
+            ReplaceFailure::Unsupported => {
+                with_busy_retry(original, || {
+                    platform::move_file_ex_replace(staged.path(), original)
+                })
+                .map_err(|error| place_error(error, original))?;
+                staged.mark_placed();
+                used_fallback = true;
+                warnings.push(reapply_captured(
+                    original,
+                    &captured,
+                    final_os_times.created.is_none(),
+                    FALLBACK_INTRO,
+                ));
+            }
+            ReplaceFailure::PartiallyDone => {
+                recover_partial_replace(staged, original, expected.identity)?;
+                used_fallback = true;
+                warnings.push(reapply_captured(
+                    original,
+                    &captured,
+                    final_os_times.created.is_none(),
+                    RECOVERY_INTRO,
+                ));
+            }
+            // Nothing was changed: the original is intact and the staged file is deleted on return.
+            ReplaceFailure::Busy | ReplaceFailure::Other => {
+                return Err(place_error(error, original));
+            }
+        },
+    }
+
+    // The new file now has the name; the guard's handle still points at the old file. That one lives on
+    // only if other hard links point at it, and then it gets its Read-only attribute back.
+    if let Some(mut guard) = read_only_guard.take() {
+        guard.restore_old = attrs.hard_link_count > 1;
+        drop(guard);
+        if platform::write_file_attributes(original, attrs.raw_attributes).is_err() {
+            warnings.push(
+                "The file was saved, but its Read-only attribute could not be set again."
+                    .to_owned(),
+            );
         }
     }
 
-    // Drop the read-only restore guard BEFORE setting final OS times — `set_os_timestamps` uses
-    // FILE_WRITE_ATTRIBUTES, which succeeds even on read-only files (N7, tested in ntfs-lab.ps1).
-    drop(_readonly_guard);
-
-    // Strictly AFTER placement (N7).
-    platform::set_os_timestamps(original, final_os_times.created, final_os_times.modified)?;
-
-    Ok(ReplaceOutcome {
-        output_path: original.to_path_buf(),
+    Ok(finish_outcome(
+        original.to_path_buf(),
         used_fallback,
-        hard_link_count: attrs_info.hard_link_count,
-        carried_mark_of_the_web: false,
+        attrs.hard_link_count,
+        final_os_times,
         warnings,
-    })
+    ))
 }
 
-/// Fallback replacement used when `ReplaceFileW` is unsupported by the target volume/redirector (F1).
-/// Captures DACL, attributes, `Zone.Identifier` and Created time before `MoveFileExW`, then re-applies them.
-fn replace_via_movefileex_fallback(
-    staged_path: &Path,
+/// Re-applies what was captured from the original onto the file now under its name, and says truthfully
+/// what was and was not carried over. Attributes go last: a Read-only file refuses the other changes.
+fn reapply_captured(
+    target: &Path,
+    captured: &CapturedOriginal,
+    keep_created: bool,
+    intro: &str,
+) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut lost: Vec<&str> = Vec::new();
+    let mut note = |ok: bool, what: &'static str| {
+        if ok {
+            kept.push(what);
+        } else {
+            lost.push(what);
+        }
+    };
+    // FAT and exFAT have neither permissions nor named streams, so there is nothing to report for them.
+    let plain_volume = matches!(
+        platform::volume_filesystem(target),
+        VolumeFs::Fat32 | VolumeFs::ExFat
+    );
+
+    if keep_created {
+        note(
+            captured.created.is_some_and(|created| {
+                platform::set_os_timestamps(target, Some(created), None).is_ok()
+            }),
+            "creation date",
+        );
+    }
+    if !plain_volume {
+        note(
+            captured
+                .dacl
+                .as_ref()
+                .is_some_and(|dacl| platform::write_dacl_descriptor(target, dacl).is_ok()),
+            "permissions",
+        );
+    }
+    match &captured.marker {
+        CapturedMarker::Absent => {}
+        CapturedMarker::Bytes(bytes) => note(
+            platform::write_zone_identifier(target, bytes).is_ok(),
+            "download marker",
+        ),
+        CapturedMarker::Unreadable => note(false, "download marker"),
+    }
+    if captured.other_streams > 0 {
+        note(false, "other named data streams");
+    }
+    note(
+        platform::write_file_attributes(target, captured.attributes).is_ok(),
+        "attributes",
+    );
+
+    let mut message = intro.to_owned();
+    if !kept.is_empty() {
+        message.push_str(&format!(
+            " Carried over from the original: {}.",
+            kept.join(", ")
+        ));
+    }
+    if !lost.is_empty() {
+        message.push_str(&format!(" Not carried over: {}.", lost.join(", ")));
+    }
+    if !plain_volume {
+        message.push_str(" Ownership and audit settings are never carried over this way.");
+    }
+    message
+}
+
+/// Finds the original after Windows renamed it aside during a replacement that then failed. `ReplaceFileW`
+/// uses a name beginning with the original's own name followed by `~RF`; those are looked at first, then
+/// the rest of the folder, always matching on file identity and never on the name alone.
+fn find_original_aside(original: &Path, identity: FileIdentity) -> Option<PathBuf> {
+    let parent = original.parent()?;
+    let prefix = format!(
+        "{}~rf",
+        original.file_name()?.to_string_lossy().to_lowercase()
+    );
+    let mut others = Vec::new();
+    for entry in std::fs::read_dir(parent)
+        .ok()?
+        .flatten()
+        .take(MAX_RECOVERY_SCAN)
+    {
+        let path = entry.path();
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .to_lowercase()
+            .starts_with(&prefix)
+        {
+            if identity_at(&path) == Some(identity) {
+                return Some(path);
+            }
+        } else if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            others.push(path);
+        }
+    }
+    others
+        .into_iter()
+        .find(|path| identity_at(path) == Some(identity))
+}
+
+/// Sorts out the state after `ReplaceFileW` reported that it stopped part-way.
+///
+/// Returns `Ok(())` only when the cleaned file ended up under the original's name. Otherwise the error says
+/// exactly where the user's data is. The staged file is deleted only while the original is known to exist.
+fn recover_partial_replace(
+    staged: VerifiedStagedFile,
     original: &Path,
-    preserve_original_created: bool,
-) -> Result<String, AppError> {
-    let orig_times = platform::open_attributes_only(original)
-        .and_then(|f| platform::read_basic_times(&f))
-        .ok();
-    let orig_dacl = platform::read_dacl_descriptor(original).ok();
-    let orig_attrs = platform::read_file_attributes(original).ok();
-    let orig_motw = platform::read_zone_identifier(original).ok().flatten();
+    identity: FileIdentity,
+) -> Result<(), AppError> {
+    let not_completed =
+        || AppError::SaveFailed("Windows could not complete the replacement".to_owned());
 
-    platform::move_file_ex_replace(staged_path, original)
-        .map_err(|move_err| map_dir_write_error(move_err, original))?;
+    if identity.is_known() {
+        // The original is under its own name: nothing moved, or Windows rolled the replacement back by
+        // itself (error 1176; its roll-back was observed to put the original back even over a file that
+        // another program created under the name in between). The staged file is intact and is deleted.
+        if identity_at(original) == Some(identity) {
+            return Err(not_completed());
+        }
+        // Windows renamed the original aside. Put it back unless the name has been taken meanwhile.
+        if let Some(aside) = find_original_aside(original, identity) {
+            return match platform::move_file_no_replace(&aside, original) {
+                Ok(()) => Err(not_completed()),
+                Err(_) => Err(AppError::OriginalRenamedAside {
+                    name: display_file_name(&aside),
+                }),
+            };
+        }
+    }
 
-    let mut lost = Vec::new();
-    if let Some(dacl) = &orig_dacl
-        && platform::write_dacl_descriptor(original, dacl).is_err()
-    {
-        lost.push("permissions (ACL)");
-    }
-    if let Some(attrs) = orig_attrs
-        && platform::write_file_attributes(original, attrs).is_err()
-    {
-        lost.push("file attributes");
-    }
-    if let Some(motw) = &orig_motw
-        && platform::write_zone_identifier(original, motw).is_err()
-    {
-        lost.push("Mark-of-the-Web");
-    }
-    if preserve_original_created && let Some(created) = orig_times.and_then(|t| t.created) {
-        let _ = platform::set_os_timestamps(original, Some(created), None);
-    }
-    if lost.is_empty() {
-        Ok(
-            "ReplaceFileW was not supported on this drive; used fallback replacement and re-applied metadata."
-                .to_owned(),
-        )
-    } else {
-        Ok(format!(
-            "ReplaceFileW was not supported on this drive; fallback replacement could not restore: {}.",
-            lost.join(", ")
-        ))
-    }
-}
-
-fn should_try_movefileex_fallback(error: &io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        // Only fall back when ReplaceFileW itself is unsupported by the target volume/redirector —
-        // never on sharing violations (file open in Word) or access denied.
-        matches!(
-            error.raw_os_error(),
-            Some(
-                1     // ERROR_INVALID_FUNCTION
-                | 50  // ERROR_NOT_SUPPORTED
-                | 1175 // ERROR_UNABLE_TO_REMOVE_REPLACED
-                | 1176 // ERROR_UNABLE_TO_MOVE_REPLACEMENT
-                | 1177 // ERROR_UNABLE_TO_MOVE_REPLACEMENT_2
-            )
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = error;
-        false
-    }
-}
-
-fn is_cross_device(error: &io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        error.raw_os_error() == Some(17) // ERROR_NOT_SAME_DEVICE
-    }
-    #[cfg(not(windows))]
-    {
-        error.kind() == io::ErrorKind::CrossesDevices
+    // The original cannot be found (or cannot be identified on this file system), so the staged file may
+    // be the only copy of the document left. It is moved into place if the name is free and kept otherwise.
+    match platform::move_file_no_replace(staged.path(), original) {
+        Ok(()) => {
+            staged.mark_placed();
+            Ok(())
+        }
+        Err(_) => {
+            let kept = staged.keep_in_place();
+            Err(AppError::OutputKeptAside {
+                name: display_file_name(&kept),
+            })
+        }
     }
 }
 
@@ -437,8 +927,8 @@ mod tests {
 
     #[test]
     fn parses_mark_of_the_web_fields() {
-        let raw = "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://mail.example.invalid/\r\nHostUrl=https://cdn.example.invalid/doc.docx\r\n";
-        let motw = MarkOfTheWeb::parse(raw.to_owned());
+        let raw = b"[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://mail.example.invalid/\r\nHostUrl=https://cdn.example.invalid/doc.docx\r\n";
+        let motw = MarkOfTheWeb::parse(raw);
         assert_eq!(motw.zone_id, Some(3));
         assert_eq!(
             motw.host_url.as_deref(),
@@ -448,6 +938,31 @@ mod tests {
             motw.referrer_url.as_deref(),
             Some("https://mail.example.invalid/")
         );
+    }
+
+    #[test]
+    fn parses_markers_with_padding_and_other_encodings() {
+        // Trailing NUL padding, as some download tools leave it.
+        let padded =
+            b"[ZoneTransfer]\r\nZoneId=3\0\r\nHostUrl=https://example.invalid/a.docx\0\0\r\n\0\0";
+        let motw = MarkOfTheWeb::parse(padded);
+        assert_eq!(motw.zone_id, Some(3));
+        assert_eq!(
+            motw.host_url.as_deref(),
+            Some("https://example.invalid/a.docx")
+        );
+
+        // UTF-16 little-endian with a byte-order mark.
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "[ZoneTransfer]\r\nZoneId=4\r\n".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(MarkOfTheWeb::parse(&utf16).zone_id, Some(4));
+
+        // Bytes that are not text at all do not panic and yield no fields.
+        let garbage = MarkOfTheWeb::parse(&[0xFF, 0xFE, 0x00, 0xD8, 0x41]);
+        assert_eq!(garbage.zone_id, None);
+        assert_eq!(MarkOfTheWeb::parse(b"").zone_id, None);
     }
 
     #[test]
@@ -472,48 +987,429 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
-    fn movefileex_fallback_restores_created_dacl_attrs_and_motw() {
-        let mut bytes = [0u8; 8];
-        getrandom::fill(&mut bytes).unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "metaforge-fallback-{:02x}{:02x}{:02x}{:02x}",
-            bytes[0], bytes[1], bytes[2], bytes[3]
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("doc.docx");
-        let staged = dir.join("doc.tmp");
-        std::fs::write(&target, b"OLD").unwrap();
-        std::fs::write(&staged, b"NEW").unwrap();
-
-        let motw = "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.invalid/f.docx\r\n";
-        platform::write_zone_identifier(&target, motw).unwrap();
-        let attrs = platform::read_file_attributes(&target).unwrap();
-        platform::write_file_attributes(&target, attrs | 0x2).unwrap(); // Hidden
-        let created = std::time::UNIX_EPOCH + std::time::Duration::from_secs(978_307_200); // 2001-01-01
-        platform::set_os_timestamps(&target, Some(created), None).unwrap();
-        let dacl_before = platform::read_dacl_descriptor(&target).unwrap();
-
-        let warning = replace_via_movefileex_fallback(&staged, &target, true).unwrap();
-        assert!(warning.contains("fallback replacement"));
-        assert_eq!(std::fs::read(&target).unwrap(), b"NEW");
-        assert_eq!(
-            platform::read_dacl_descriptor(&target).unwrap(),
-            dacl_before
-        );
-        assert_ne!(platform::read_file_attributes(&target).unwrap() & 0x2, 0);
-        assert_eq!(
-            MarkOfTheWeb::read(&target)
+    fn copy_names_are_built_from_the_original_name() {
+        let original = Path::new("folder").join("report.final.docx");
+        let name = |attempt| {
+            copy_candidate(&original, "_clean", attempt)
                 .unwrap()
-                .and_then(|m| m.host_url)
-                .as_deref(),
-            Some("https://example.invalid/f.docx")
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(name(1), "report.final_clean.docx");
+        assert_eq!(name(2), "report.final_clean_2.docx");
+        let no_extension = Path::new("folder").join("README");
+        assert_eq!(
+            copy_candidate(&no_extension, "_clean", 3)
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "README_clean_3"
         );
-        let times =
-            platform::read_basic_times(&platform::open_attributes_only(&target).unwrap()).unwrap();
-        assert_eq!(times.created, Some(created));
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn the_outcome_serializes_a_display_path_and_hides_the_snapshot() {
+        let outcome = ReplaceOutcome {
+            output_path: PathBuf::from("folder").join("essay_clean.docx"),
+            used_fallback: false,
+            hard_link_count: 1,
+            carried_mark_of_the_web: true,
+            carried_streams: vec![ZONE_IDENTIFIER_STREAM.to_owned()],
+            placed: None,
+            warnings: Vec::new(),
+        };
+        let json = serde_json::to_value(&outcome).unwrap();
+        assert!(
+            json["outputPath"]
+                .as_str()
+                .unwrap()
+                .ends_with("essay_clean.docx")
+        );
+        assert_eq!(json["carriedStreams"][0], "Zone.Identifier");
+        assert!(json.get("placed").is_none());
+    }
+
+    #[cfg(windows)]
+    mod in_place {
+        //! The branches of an in-place overwrite that a healthy NTFS volume never takes on its own, driven
+        //! through the injected replace primitive: the unsupported-volume fallback and every state
+        //! `ReplaceFileW` can leave behind when it stops part-way.
+
+        use super::super::*;
+        use crate::safety::staging::StagingJournal;
+        use std::cell::Cell;
+        use std::fs;
+        use std::io::Write;
+        use std::sync::Arc;
+        use std::time::UNIX_EPOCH;
+
+        const HIDDEN: u32 = 0x2;
+        const READ_ONLY: u32 = 0x1;
+        const MARKER: &[u8] =
+            b"[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.invalid/f.docx\r\n";
+        /// S-1-5-32-546 (BUILTIN\Guests).
+        const GUESTS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 34, 2, 0, 0];
+
+        struct Scene {
+            root: PathBuf,
+            journal: Arc<StagingJournal>,
+            original: PathBuf,
+            snapshot: Snapshot,
+            created: SystemTime,
+        }
+
+        impl Scene {
+            /// A document with an old creation date, the Hidden attribute, a download marker and an
+            /// explicit permission entry: everything an overwrite is supposed to keep.
+            fn new(label: &str) -> Self {
+                let mut bytes = [0u8; 8];
+                getrandom::fill(&mut bytes).unwrap();
+                let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                let root = std::env::temp_dir().join(format!("metaforge-inplace-{label}-{hex}"));
+                let docs = root.join("docs");
+                fs::create_dir_all(&docs).unwrap();
+                let original = docs.join("doc.docx");
+                fs::write(&original, b"ORIGINAL").unwrap();
+                platform::write_zone_identifier(&original, MARKER).unwrap();
+                let dacl = platform::read_dacl_descriptor(&original).unwrap();
+                platform::write_dacl_descriptor(&original, &with_guests_entry(&dacl)).unwrap();
+                let attrs = platform::read_file_attributes(&original).unwrap();
+                platform::write_file_attributes(&original, attrs | HIDDEN).unwrap();
+                let created = UNIX_EPOCH + Duration::from_secs(978_307_200); // 2001-01-01
+                platform::set_os_timestamps(&original, Some(created), None).unwrap();
+                Self {
+                    journal: Arc::new(StagingJournal::open(root.join("journal"))),
+                    snapshot: platform::snapshot(&original).unwrap(),
+                    root,
+                    original,
+                    created,
+                }
+            }
+
+            fn docs(&self) -> &Path {
+                self.original.parent().unwrap()
+            }
+
+            fn stage(&self) -> VerifiedStagedFile {
+                let mut staged =
+                    StagedFile::create_in(&self.journal, self.docs(), "doc", 7).unwrap();
+                staged.writer().unwrap().write_all(b"CLEANED").unwrap();
+                staged.verify_with(|_| Ok::<(), ()>(())).unwrap()
+            }
+
+            fn overwrite(&self, replace: ReplaceFn<'_>) -> Result<ReplaceOutcome, AppError> {
+                commit_in_place_with(
+                    replace,
+                    self.stage(),
+                    &self.original,
+                    self.snapshot,
+                    true,
+                    TargetOsTimestamps::default(),
+                )
+            }
+
+            fn names(&self) -> Vec<String> {
+                let mut names: Vec<String> = fs::read_dir(self.docs())
+                    .unwrap()
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names
+            }
+
+            fn journal_entries(&self) -> usize {
+                fs::read_dir(self.journal.dir()).map_or(0, |entries| entries.count())
+            }
+
+            fn has_guests_entry(&self, path: &Path) -> bool {
+                platform::read_dacl_descriptor(path)
+                    .unwrap()
+                    .windows(GUESTS_SID.len())
+                    .any(|window| window == GUESTS_SID)
+            }
+        }
+
+        impl Drop for Scene {
+            fn drop(&mut self) {
+                if let Ok(entries) = fs::read_dir(self.docs()) {
+                    for entry in entries.flatten() {
+                        if let Ok(attrs) = platform::read_file_attributes(&entry.path()) {
+                            let _ =
+                                platform::write_file_attributes(&entry.path(), attrs & !READ_ONLY);
+                        }
+                    }
+                }
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        /// Appends an explicit `BUILTIN\Guests` read entry to a self-relative security descriptor.
+        fn with_guests_entry(descriptor: &[u8]) -> Vec<u8> {
+            let dacl_at = u32::from_le_bytes(descriptor[16..20].try_into().unwrap()) as usize;
+            let acl_size =
+                u16::from_le_bytes(descriptor[dacl_at + 2..dacl_at + 4].try_into().unwrap());
+            let ace_count =
+                u16::from_le_bytes(descriptor[dacl_at + 4..dacl_at + 6].try_into().unwrap());
+            let mut ace = [0u8; 24]; // ACCESS_ALLOWED_ACE: header (4) + mask (4) + SID (16)
+            ace[2..4].copy_from_slice(&24u16.to_le_bytes());
+            ace[4..8].copy_from_slice(&0x0012_0089u32.to_le_bytes()); // FILE_GENERIC_READ
+            ace[8..24].copy_from_slice(&GUESTS_SID);
+            let mut out = descriptor[..dacl_at + acl_size as usize].to_vec();
+            out[dacl_at + 2..dacl_at + 4].copy_from_slice(&(acl_size + 24).to_le_bytes());
+            out[dacl_at + 4..dacl_at + 6].copy_from_slice(&(ace_count + 1).to_le_bytes());
+            out.extend_from_slice(&ace);
+            out
+        }
+
+        fn os_error(code: i32) -> io::Error {
+            io::Error::from_raw_os_error(code)
+        }
+
+        fn aside_name(target: &Path) -> PathBuf {
+            let mut name = target.as_os_str().to_os_string();
+            name.push("~RF1a2b3c.TMP");
+            PathBuf::from(name)
+        }
+
+        #[test]
+        fn an_unsupported_volume_falls_back_and_carries_over_what_it_says_it_does() {
+            let scene = Scene::new("fallback");
+            assert!(scene.has_guests_entry(&scene.original));
+            let outcome = scene.overwrite(&|_, _| Err(os_error(1))).unwrap();
+
+            assert!(outcome.used_fallback);
+            assert_eq!(fs::read(&scene.original).unwrap(), b"CLEANED");
+            assert_eq!(
+                outcome.warnings,
+                vec![format!(
+                    "{FALLBACK_INTRO} Carried over from the original: creation date, permissions, \
+                     download marker, attributes. Ownership and audit settings are never carried over \
+                     this way."
+                )]
+            );
+            assert_eq!(created_time(&scene.original), Some(scene.created));
+            assert!(
+                scene.has_guests_entry(&scene.original),
+                "the explicit permission entry must be on the new file"
+            );
+            assert_ne!(
+                platform::read_file_attributes(&scene.original).unwrap() & HIDDEN,
+                0
+            );
+            assert_eq!(
+                platform::read_zone_identifier(&scene.original)
+                    .unwrap()
+                    .as_deref(),
+                Some(MARKER)
+            );
+            assert!(outcome.carried_mark_of_the_web);
+            assert_eq!(scene.names(), ["doc.docx"]);
+            assert_eq!(scene.journal_entries(), 0);
+        }
+
+        #[test]
+        fn the_fallback_never_claims_what_it_could_not_capture_or_carry() {
+            let scene = Scene::new("fallback-streams");
+            fs::write(format!("{}:notes", scene.original.display()), b"extra").unwrap();
+            let snapshot = platform::snapshot(&scene.original).unwrap();
+            let outcome = commit_in_place_with(
+                &|_, _| Err(os_error(50)),
+                scene.stage(),
+                &scene.original,
+                snapshot,
+                true,
+                TargetOsTimestamps::default(),
+            )
+            .unwrap();
+            assert_eq!(outcome.warnings.len(), 1);
+            assert!(
+                outcome.warnings[0].contains("Not carried over: other named data streams."),
+                "{}",
+                outcome.warnings[0]
+            );
+            assert_eq!(outcome.carried_streams, [ZONE_IDENTIFIER_STREAM]);
+        }
+
+        #[test]
+        fn a_partial_replace_that_renamed_the_original_aside_is_undone() {
+            let scene = Scene::new("aside-free");
+            let result = scene.overwrite(&|target, _| {
+                fs::rename(target, aside_name(target)).unwrap();
+                Err(os_error(1177))
+            });
+            assert_eq!(
+                result,
+                Err(AppError::SaveFailed(
+                    "Windows could not complete the replacement".to_owned()
+                ))
+            );
+            assert_eq!(fs::read(&scene.original).unwrap(), b"ORIGINAL");
+            assert_eq!(identity_at(&scene.original), Some(scene.snapshot.identity));
+            assert_eq!(
+                scene.names(),
+                ["doc.docx"],
+                "no temp or renamed file is left"
+            );
+            assert_eq!(scene.journal_entries(), 0);
+        }
+
+        #[test]
+        fn if_another_program_took_the_name_the_user_is_told_where_the_original_is() {
+            let scene = Scene::new("aside-taken");
+            let result = scene.overwrite(&|target, _| {
+                fs::rename(target, aside_name(target)).unwrap();
+                fs::write(target, b"SOMEONE ELSE").unwrap();
+                Err(os_error(1177))
+            });
+            assert_eq!(
+                result,
+                Err(AppError::OriginalRenamedAside {
+                    name: "doc.docx~RF1a2b3c.TMP".to_owned()
+                })
+            );
+            assert_eq!(fs::read(aside_name(&scene.original)).unwrap(), b"ORIGINAL");
+            assert_eq!(fs::read(&scene.original).unwrap(), b"SOMEONE ELSE");
+            assert_eq!(
+                scene.names(),
+                ["doc.docx", "doc.docx~RF1a2b3c.TMP"],
+                "the cleaned temp is removed because the original still exists"
+            );
+            assert_eq!(scene.journal_entries(), 0);
+        }
+
+        #[test]
+        fn an_original_renamed_to_an_unexpected_name_is_still_found_by_identity() {
+            let scene = Scene::new("aside-odd");
+            let result = scene.overwrite(&|target, _| {
+                fs::rename(target, target.with_file_name("something-else.bak")).unwrap();
+                Err(os_error(1177))
+            });
+            assert!(matches!(result, Err(AppError::SaveFailed(_))));
+            assert_eq!(fs::read(&scene.original).unwrap(), b"ORIGINAL");
+            assert_eq!(scene.names(), ["doc.docx"]);
+        }
+
+        #[test]
+        fn if_the_original_is_gone_the_cleaned_file_takes_its_name() {
+            let scene = Scene::new("gone-free");
+            let outcome = scene
+                .overwrite(&|target, _| {
+                    fs::remove_file(target).unwrap();
+                    Err(os_error(1176))
+                })
+                .unwrap();
+            assert!(outcome.used_fallback);
+            assert_eq!(fs::read(&scene.original).unwrap(), b"CLEANED");
+            assert!(outcome.warnings[0].starts_with(RECOVERY_INTRO));
+            assert!(outcome.warnings[0].contains("Carried over from the original:"));
+            assert!(scene.has_guests_entry(&scene.original));
+            assert_eq!(
+                platform::read_zone_identifier(&scene.original)
+                    .unwrap()
+                    .as_deref(),
+                Some(MARKER)
+            );
+            assert_eq!(scene.names(), ["doc.docx"]);
+            assert_eq!(scene.journal_entries(), 0);
+        }
+
+        #[test]
+        fn the_last_copy_of_a_document_is_never_deleted() {
+            let scene = Scene::new("gone-taken");
+            let result = scene.overwrite(&|target, _| {
+                fs::remove_file(target).unwrap();
+                fs::write(target, b"SOMEONE ELSE").unwrap();
+                Err(os_error(1176))
+            });
+            let Err(AppError::OutputKeptAside { name }) = result else {
+                panic!("expected the cleaned file to be kept, got {result:?}");
+            };
+            assert_eq!(fs::read(scene.docs().join(&name)).unwrap(), b"CLEANED");
+            assert_eq!(fs::read(&scene.original).unwrap(), b"SOMEONE ELSE");
+            // The kept file is no longer journalled, so the next start-up sweep leaves it alone.
+            assert_eq!(scene.journal_entries(), 0);
+            assert_eq!(scene.journal.sweep().deleted, 0);
+            assert!(scene.docs().join(&name).exists());
+        }
+
+        #[test]
+        fn a_partial_failure_code_with_nothing_moved_is_a_plain_failure() {
+            let scene = Scene::new("nothing-moved");
+            let result = scene.overwrite(&|_, _| Err(os_error(1176)));
+            assert!(matches!(result, Err(AppError::SaveFailed(_))));
+            assert_eq!(fs::read(&scene.original).unwrap(), b"ORIGINAL");
+            assert_eq!(scene.names(), ["doc.docx"]);
+            assert_eq!(scene.journal_entries(), 0);
+        }
+
+        #[test]
+        fn a_briefly_busy_temporary_file_is_retried() {
+            let scene = Scene::new("retry");
+            let calls = Cell::new(0);
+            let outcome = scene
+                .overwrite(&|target, replacement| {
+                    calls.set(calls.get() + 1);
+                    if calls.get() < 3 {
+                        return Err(os_error(32));
+                    }
+                    platform::replace_file_w(target, replacement)
+                })
+                .unwrap();
+            assert_eq!(calls.get(), 3);
+            assert!(!outcome.used_fallback);
+            assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+            assert_eq!(fs::read(&scene.original).unwrap(), b"CLEANED");
+        }
+
+        #[test]
+        fn a_temporary_file_that_stays_busy_is_reported_as_such() {
+            let scene = Scene::new("busy");
+            let calls = Cell::new(0);
+            let result = scene.overwrite(&|_, _| {
+                calls.set(calls.get() + 1);
+                Err(os_error(32))
+            });
+            assert_eq!(result, Err(AppError::StagedFileBusy));
+            assert_eq!(calls.get(), BUSY_RETRIES + 1);
+            assert_eq!(fs::read(&scene.original).unwrap(), b"ORIGINAL");
+            assert_eq!(scene.names(), ["doc.docx"]);
+        }
+
+        #[test]
+        fn other_failures_leave_a_read_only_original_exactly_as_it_was() {
+            let scene = Scene::new("denied");
+            let attrs = platform::read_file_attributes(&scene.original).unwrap();
+            platform::write_file_attributes(&scene.original, attrs | READ_ONLY).unwrap();
+            let snapshot = platform::snapshot(&scene.original).unwrap();
+            let seen_read_only = Cell::new(true);
+            let result = commit_in_place_with(
+                &|target, _| {
+                    let now = platform::read_file_attributes(target).unwrap();
+                    seen_read_only.set(now & READ_ONLY != 0);
+                    Err(os_error(5))
+                },
+                scene.stage(),
+                &scene.original,
+                snapshot,
+                true,
+                TargetOsTimestamps::default(),
+            );
+            assert_eq!(result, Err(AppError::AccessDenied));
+            assert!(
+                !seen_read_only.get(),
+                "Read-only is cleared for the replacement"
+            );
+            assert_eq!(
+                platform::read_file_attributes(&scene.original).unwrap(),
+                attrs | READ_ONLY,
+                "and restored when the replacement fails"
+            );
+            assert_eq!(fs::read(&scene.original).unwrap(), b"ORIGINAL");
+            assert_eq!(scene.names(), ["doc.docx"]);
+        }
     }
 }

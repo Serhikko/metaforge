@@ -42,12 +42,14 @@ export function visibleText(value: string, maxLength = 4096): string {
   return shown;
 }
 
+// True if the value contains a hidden character, or if it is too long to have been examined completely:
+// a value that was not fully checked must not be presented as free of hidden characters.
 export function hasHiddenCharacters(value: string, maxScan = 65_536): boolean {
   let scanned = 0;
   for (const character of value) {
     if (isHidden(character)) return true;
     scanned += character.length;
-    if (scanned >= maxScan) return false;
+    if (scanned >= maxScan) return scanned < value.length;
   }
   return false;
 }

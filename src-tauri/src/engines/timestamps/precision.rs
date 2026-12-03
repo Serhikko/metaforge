@@ -94,10 +94,15 @@ pub fn floor_to_precision(secs: i64, nanos: u32, precision: TimePrecision) -> (i
         TimePrecision::Nanoseconds100 => (secs, (nanos / 100) * 100),
         TimePrecision::Milliseconds10 => (secs, (nanos / 10_000_000) * 10_000_000),
         TimePrecision::Second => (secs, 0),
-        TimePrecision::TwoSeconds => (secs.div_euclid(2) * 2, 0),
-        TimePrecision::Minute => (secs.div_euclid(60) * 60, 0),
-        TimePrecision::Day => (secs.div_euclid(86_400) * 86_400, 0),
+        TimePrecision::TwoSeconds => (floor_secs(secs, 2), 0),
+        TimePrecision::Minute => (floor_secs(secs, 60), 0),
+        TimePrecision::Day => (floor_secs(secs, 86_400), 0),
     }
+}
+
+/// Rounds `secs` down to a multiple of `step` without overflowing at the ends of the `i64` range.
+pub(crate) fn floor_secs(secs: i64, step: i64) -> i64 {
+    secs.saturating_sub(secs.rem_euclid(step))
 }
 
 /// Compares two UTC instants `(secs, nanos)` at `precision`.
@@ -140,6 +145,23 @@ mod tests {
             ntfs,
             TimestampProducer::Ntfs
         ));
+    }
+
+    #[test]
+    fn flooring_never_overflows_at_the_ends_of_the_range() {
+        for precision in [
+            TimePrecision::TwoSeconds,
+            TimePrecision::Minute,
+            TimePrecision::Day,
+        ] {
+            for secs in [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX] {
+                let (floored, nanos) = floor_to_precision(secs, 999_999_999, precision);
+                assert!(floored <= secs);
+                assert_eq!(nanos, 0);
+            }
+        }
+        assert_eq!(floor_to_precision(-1, 0, TimePrecision::Minute), (-60, 0));
+        assert_eq!(floor_to_precision(119, 5, TimePrecision::Minute), (60, 0));
     }
 
     #[test]

@@ -10,10 +10,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::precision::floor_secs;
 use crate::error::AppError;
-use crate::platform::{self, CivilDateTime};
+use crate::platform::{self, CivilDateTime, LocalTimeResolution};
 
 const SECONDS_PER_DAY: i64 = 86_400;
+
+/// Longest text accepted: date, time, nine fraction digits and an offset fit in 35 bytes.
+const MAX_ISO_LEN: usize = 64;
 
 /// Lossless, timezone-explicit timestamp model (N6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +72,15 @@ pub enum TimestampSource {
 }
 
 impl TypedTime {
+    /// The `kind` label this value carries across IPC.
+    pub fn kind_name(self) -> &'static str {
+        match self {
+            Self::Instant { .. } => "instant",
+            Self::Local { .. } => "local",
+            Self::WithOffset { .. } => "withOffset",
+        }
+    }
+
     pub fn from_system_time(time: SystemTime) -> Self {
         let (secs, nanos) = match time.duration_since(UNIX_EPOCH) {
             Ok(after) => (
@@ -101,7 +114,7 @@ impl TypedTime {
     }
 
     /// Returns `(unix_secs, nanos)` for variants that denote an unambiguous instant (`Instant` or `WithOffset`).
-    /// Returns `None` for zone-less `Local` values (use [`Self::resolve_local_to_instant`] with historical DST).
+    /// Returns `None` for zone-less `Local` values (use [`Self::resolve_to_instant`] with historical DST).
     pub fn to_utc_instant(self) -> Option<(i64, u32)> {
         match self {
             Self::Instant { secs, nanos } => Some((secs, nanos)),
@@ -123,14 +136,63 @@ impl TypedTime {
         }
     }
 
-    /// Resolves a `Local` timestamp into a UTC `Instant` using the OS's historical DST rules for that date (N11).
-    pub fn resolve_local_to_instant(self) -> Option<Self> {
-        match self {
-            Self::Instant { .. } => Some(self),
-            Self::WithOffset { .. } => {
-                let (secs, nanos) = self.to_utc_instant()?;
-                Some(Self::Instant { secs, nanos })
+    /// Turns any form into a UTC `Instant`. A zone-less `Local` value is read as local time on this
+    /// computer and resolved with the OS's historical DST rules for that date (N11).
+    ///
+    /// A local time that a clock change skipped never happened and is rejected. One that a clock change
+    /// repeated happened twice: the instant Windows picks is returned with `ambiguous_local` set, so the
+    /// caller can tell the user instead of silently choosing.
+    pub fn resolve_to_instant(self) -> Result<ResolvedInstant, AppError> {
+        let Self::Local {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            nanos,
+        } = self
+        else {
+            let (secs, nanos) = self.to_utc_instant().ok_or(AppError::InvalidTimestamp)?;
+            return Ok(ResolvedInstant {
+                instant: Self::Instant { secs, nanos },
+                ambiguous_local: false,
+            });
+        };
+        let local = CivilDateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            nanos,
+        };
+        let (utc, ambiguous_local) = match platform::local_to_utc_historical(local) {
+            LocalTimeResolution::Unique { utc, .. } => (utc, false),
+            LocalTimeResolution::Ambiguous { utc, .. } => (utc, true),
+            LocalTimeResolution::Nonexistent | LocalTimeResolution::Unavailable => {
+                return Err(AppError::InvalidTimestamp);
             }
+        };
+        let secs = civil_to_unix_secs(
+            utc.year, utc.month, utc.day, utc.hour, utc.minute, utc.second,
+        )
+        .ok_or(AppError::InvalidTimestamp)?;
+        Ok(ResolvedInstant {
+            instant: Self::Instant {
+                secs,
+                nanos: utc.nanos,
+            },
+            ambiguous_local,
+        })
+    }
+
+    /// The civil date and time fields read as if they were UTC, in Unix seconds, ignoring any offset.
+    /// For a zone-less `Local` value the real instant lies within 14 hours before to 12 hours after this.
+    pub fn civil_as_utc_secs(self) -> Option<i64> {
+        match self {
+            Self::Instant { secs, .. } => Some(secs),
             Self::Local {
                 year,
                 month,
@@ -138,26 +200,23 @@ impl TypedTime {
                 hour,
                 minute,
                 second,
-                nanos,
-            } => {
-                let (utc, _offset) = platform::local_to_utc_historical(CivilDateTime {
-                    year,
-                    month,
-                    day,
-                    hour,
-                    minute,
-                    second,
-                    nanos,
-                })?;
-                let secs = civil_to_unix_secs(
-                    utc.year, utc.month, utc.day, utc.hour, utc.minute, utc.second,
-                )?;
-                Some(Self::Instant {
-                    secs,
-                    nanos: utc.nanos,
-                })
+                ..
             }
+            | Self::WithOffset {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                ..
+            } => civil_to_unix_secs(year, month, day, hour, minute, second),
         }
+    }
+
+    /// True for a zone-less value, whose instant is only known to within about a day.
+    pub fn is_zoneless(self) -> bool {
+        matches!(self, Self::Local { .. })
     }
 
     /// Converts an unambiguous instant into a local `WithOffset` using historical OS DST rules (N11).
@@ -189,7 +248,7 @@ impl TypedTime {
     pub fn truncate_to_minute(self) -> Self {
         match self {
             Self::Instant { secs, .. } => Self::Instant {
-                secs: secs.div_euclid(60) * 60,
+                secs: floor_secs(secs, 60),
                 nanos: 0,
             },
             Self::Local {
@@ -320,8 +379,10 @@ impl TypedTime {
     pub fn parse_iso(text: &str) -> Result<Self, AppError> {
         let s = text.trim();
         let bytes = s.as_bytes();
-        // Minimum length: "YYYY-MM-DDTHH:MM:SS" = 19 bytes.
-        if bytes.len() < 19 {
+        // Minimum length: "YYYY-MM-DDTHH:MM:SS" = 19 bytes. Every valid form is plain ASCII, and checking
+        // that first is what makes the fixed-position slicing below safe: in non-ASCII text a byte offset
+        // can fall inside a character, and slicing there would panic on input that came from JavaScript.
+        if !s.is_ascii() || !(19..=MAX_ISO_LEN).contains(&bytes.len()) {
             return Err(AppError::InvalidTimestamp);
         }
         if bytes[4] != b'-'
@@ -407,10 +468,35 @@ impl TypedTime {
         })
     }
 
-    /// True if this timestamp represents the Microsoft Office / DOS `1980-01-01 00:00:00` sentinel.
-    pub fn is_1980_sentinel(self) -> bool {
+    /// Recognises the "zero" dates that software writes when a field was never set or was reset:
+    /// midnight on 1 January of 1601 (Windows), 1904 (QuickTime / classic Mac), 1970 (Unix) or 1980 (DOS, ZIP).
+    ///
+    /// A value with civil fields matches on those fields. A UTC instant matches the first three exactly.
+    /// The 1980 date is different: DOS and FAT store local time, so "midnight, 1 January 1980" on a FAT
+    /// volume reaches us as a UTC instant shifted by the time zone the file was read in. An instant
+    /// therefore counts as the 1980 placeholder if it is that midnight in any time zone.
+    pub fn epoch_sentinel(self) -> Option<EpochSentinel> {
+        const ALL: [EpochSentinel; 4] = [
+            EpochSentinel::Windows1601,
+            EpochSentinel::Mac1904,
+            EpochSentinel::Unix1970,
+            EpochSentinel::Dos1980,
+        ];
         match self {
-            Self::Instant { secs, nanos } => secs == 315_532_800 && nanos == 0,
+            Self::Instant { secs, nanos } => {
+                if nanos != 0 {
+                    return None;
+                }
+                ALL.into_iter().find(|epoch| {
+                    let distance = secs.saturating_sub(epoch.utc_secs());
+                    if *epoch == EpochSentinel::Dos1980 {
+                        // UTC offsets run from -12:00 to +14:00 in steps of 15 minutes.
+                        (-14 * 3600..=12 * 3600).contains(&distance) && distance % 900 == 0
+                    } else {
+                        distance == 0
+                    }
+                })
+            }
             Self::Local {
                 year,
                 month,
@@ -430,50 +516,56 @@ impl TypedTime {
                 nanos,
                 ..
             } => {
-                year == 1980
-                    && month == 1
-                    && day == 1
-                    && hour == 0
-                    && minute == 0
-                    && second == 0
-                    && nanos == 0
+                let is_midnight_new_year =
+                    (month, day, hour, minute, second, nanos) == (1, 1, 0, 0, 0, 0);
+                let by_fields = ALL
+                    .into_iter()
+                    .find(|epoch| is_midnight_new_year && epoch.year() == year);
+                // "1970-01-01T01:00:00+01:00" is the Unix epoch too.
+                by_fields.or_else(|| {
+                    let (secs, nanos) = self.to_utc_instant()?;
+                    Self::Instant { secs, nanos }.epoch_sentinel()
+                })
             }
+        }
+    }
+}
+
+/// A "zero" date that stands for "not set" rather than for a real moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpochSentinel {
+    Windows1601,
+    Mac1904,
+    Unix1970,
+    Dos1980,
+}
+
+impl EpochSentinel {
+    pub fn year(self) -> i32 {
+        match self {
+            Self::Windows1601 => 1601,
+            Self::Mac1904 => 1904,
+            Self::Unix1970 => 1970,
+            Self::Dos1980 => 1980,
         }
     }
 
-    /// True if this timestamp represents the Windows FILETIME `1601-01-01 00:00:00` epoch sentinel.
-    pub fn is_1601_sentinel(self) -> bool {
+    fn utc_secs(self) -> i64 {
         match self {
-            Self::Instant { secs, nanos } => secs == -11_644_473_600 && nanos == 0,
-            Self::Local {
-                year,
-                month,
-                day,
-                hour,
-                minute,
-                second,
-                nanos,
-            }
-            | Self::WithOffset {
-                year,
-                month,
-                day,
-                hour,
-                minute,
-                second,
-                nanos,
-                ..
-            } => {
-                year == 1601
-                    && month == 1
-                    && day == 1
-                    && hour == 0
-                    && minute == 0
-                    && second == 0
-                    && nanos == 0
-            }
+            Self::Windows1601 => -11_644_473_600,
+            Self::Mac1904 => -2_082_844_800,
+            Self::Unix1970 => 0,
+            Self::Dos1980 => 315_532_800,
         }
     }
+}
+
+/// The outcome of [`TypedTime::resolve_to_instant`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedInstant {
+    pub instant: TypedTime,
+    /// The value was a local time that happened twice (clocks set back); `instant` is one of the two.
+    pub ambiguous_local: bool,
 }
 
 impl fmt::Display for TypedTime {
@@ -484,13 +576,8 @@ impl fmt::Display for TypedTime {
 
 impl Serialize for TypedTime {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let kind = match self {
-            Self::Instant { .. } => "instant",
-            Self::Local { .. } => "local",
-            Self::WithOffset { .. } => "withOffset",
-        };
         let mut state = serializer.serialize_struct("TypedTime", 2)?;
-        state.serialize_field("kind", kind)?;
+        state.serialize_field("kind", self.kind_name())?;
         state.serialize_field("iso", &self.to_iso_string())?;
         state.end()
     }
@@ -500,10 +587,18 @@ impl<'de> Deserialize<'de> for TypedTime {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Wire {
+            kind: String,
             iso: String,
         }
         let wire = Wire::deserialize(deserializer)?;
-        Self::parse_iso(&wire.iso).map_err(serde::de::Error::custom)
+        let parsed = Self::parse_iso(&wire.iso).map_err(serde::de::Error::custom)?;
+        // The two fields must tell the same story. A value labelled "local" whose text ends in "Z" (or the
+        // reverse) means the sender and this code disagree about which moment is meant; guessing would
+        // write a time up to a day off.
+        if wire.kind != parsed.kind_name() {
+            return Err(serde::de::Error::custom(AppError::InvalidTimestamp));
+        }
+        Ok(parsed)
     }
 }
 
@@ -658,6 +753,186 @@ mod tests {
         assert_eq!(
             t.truncate_to_minute().to_iso_string(),
             "2026-12-01T20:14:00Z"
+        );
+        // The ends of the range must not overflow.
+        for secs in [i64::MIN, i64::MAX] {
+            let _ = TypedTime::Instant { secs, nanos: 5 }.truncate_to_minute();
+        }
+    }
+
+    /// Text from the frontend is untrusted: nothing in it may panic the parser (CONVENTIONS §3).
+    #[test]
+    fn non_ascii_and_oversized_text_is_rejected_without_panicking() {
+        let e_acute = char::from_u32(0xE9).unwrap(); // 2 bytes in UTF-8
+        let fullwidth_two = char::from_u32(0xFF12).unwrap(); // 3 bytes
+        let emoji = char::from_u32(0x1F600).unwrap(); // 4 bytes
+        let valid = "2024-07-15T14:30:05";
+        let mut cases: Vec<String> = Vec::new();
+        // Put each multi-byte character at every position of an otherwise valid value, both replacing
+        // the character there and inserted before it, so a character straddles every fixed slice offset.
+        for wide in [e_acute, fullwidth_two, emoji] {
+            for at in 0..=valid.len() {
+                let mut inserted = valid.to_owned();
+                inserted.insert(at, wide);
+                cases.push(inserted);
+                if at < valid.len() {
+                    let mut replaced = valid.to_owned();
+                    replaced.replace_range(at..=at, &wide.to_string());
+                    cases.push(replaced);
+                }
+            }
+        }
+        cases.push(format!("2024-07-15T14:30:05+0{e_acute}:00"));
+        cases.push(format!("2024-07-15T14:30:05.{fullwidth_two}Z"));
+        cases.push(format!("{valid}.{}Z", "1".repeat(100)));
+        cases.push(" ".repeat(10_000));
+        for case in &cases {
+            assert_eq!(
+                TypedTime::parse_iso(case),
+                Err(AppError::InvalidTimestamp),
+                "{case:?}"
+            );
+        }
+    }
+
+    /// A deterministic pseudo-random walk over byte strings near the valid forms: parsing must never
+    /// panic, and whatever it accepts must print back to something it accepts as the same value.
+    #[test]
+    fn parsing_arbitrary_text_never_panics_and_accepted_values_round_trip() {
+        let seeds = [
+            "2024-07-15T14:30:05",
+            "2024-07-15T14:30:05Z",
+            "2024-02-29T23:59:59.1234567+05:30",
+            "1601-01-01T00:00:00.000000001-12:00",
+        ];
+        let alphabet: Vec<char> = "0123456789-:.TtZz+ "
+            .chars()
+            .chain([
+                char::from_u32(0xE9).unwrap(),
+                char::from_u32(0x1F600).unwrap(),
+            ])
+            .collect();
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut accepted = 0u32;
+        for round in 0..20_000 {
+            let mut chars: Vec<char> = seeds[round % seeds.len()].chars().collect();
+            for _ in 0..=(next() % 3) {
+                let at = (next() as usize) % (chars.len() + 1);
+                let pick = alphabet[(next() as usize) % alphabet.len()];
+                match next() % 3 {
+                    0 if at < chars.len() => chars[at] = pick,
+                    1 if at < chars.len() => {
+                        chars.remove(at);
+                    }
+                    _ => chars.insert(at, pick),
+                }
+            }
+            let text: String = chars.into_iter().collect();
+            if let Ok(value) = TypedTime::parse_iso(&text) {
+                accepted += 1;
+                assert_eq!(
+                    TypedTime::parse_iso(&value.to_iso_string()),
+                    Ok(value),
+                    "{text:?}"
+                );
+            }
+        }
+        assert!(accepted > 100, "the walk should also produce valid values");
+    }
+
+    #[test]
+    fn a_kind_that_contradicts_the_text_is_rejected() {
+        let ok: TypedTime =
+            serde_json::from_str(r#"{"kind":"local","iso":"2024-07-15T14:30:05"}"#).unwrap();
+        assert!(ok.is_zoneless());
+        for bad in [
+            r#"{"kind":"local","iso":"2024-07-15T14:30:05Z"}"#,
+            r#"{"kind":"instant","iso":"2024-07-15T14:30:05"}"#,
+            r#"{"kind":"instant","iso":"2024-07-15T14:30:05+02:00"}"#,
+            r#"{"kind":"withOffset","iso":"2024-07-15T14:30:05Z"}"#,
+            r#"{"kind":"Instant","iso":"2024-07-15T14:30:05Z"}"#,
+            r#"{"iso":"2024-07-15T14:30:05Z"}"#,
+        ] {
+            assert!(serde_json::from_str::<TypedTime>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn recognises_placeholder_dates_in_every_form() {
+        let sentinel = |text: &str| TypedTime::parse_iso(text).unwrap().epoch_sentinel();
+        assert_eq!(
+            sentinel("1601-01-01T00:00:00Z"),
+            Some(EpochSentinel::Windows1601)
+        );
+        assert_eq!(
+            sentinel("1904-01-01T00:00:00Z"),
+            Some(EpochSentinel::Mac1904)
+        );
+        assert_eq!(
+            sentinel("1970-01-01T00:00:00Z"),
+            Some(EpochSentinel::Unix1970)
+        );
+        assert_eq!(
+            sentinel("1980-01-01T00:00:00Z"),
+            Some(EpochSentinel::Dos1980)
+        );
+        assert_eq!(
+            sentinel("1980-01-01T00:00:00"),
+            Some(EpochSentinel::Dos1980)
+        );
+        assert_eq!(
+            sentinel("1970-01-01T00:00:00"),
+            Some(EpochSentinel::Unix1970)
+        );
+        assert_eq!(
+            sentinel("1970-01-01T01:00:00+01:00"),
+            Some(EpochSentinel::Unix1970)
+        );
+        // Midnight on 1 January 1980 as stored by FAT, read in zones behind and ahead of UTC.
+        assert_eq!(
+            sentinel("1980-01-01T05:00:00Z"),
+            Some(EpochSentinel::Dos1980)
+        );
+        assert_eq!(
+            sentinel("1979-12-31T22:00:00Z"),
+            Some(EpochSentinel::Dos1980)
+        );
+        assert_eq!(
+            sentinel("1979-12-31T18:30:00Z"),
+            Some(EpochSentinel::Dos1980)
+        );
+        // Real moments near the placeholders are not placeholders.
+        assert_eq!(sentinel("1980-01-01T05:00:01Z"), None);
+        assert_eq!(sentinel("1980-01-01T05:07:00Z"), None);
+        assert_eq!(sentinel("1980-01-02T00:00:00Z"), None);
+        assert_eq!(sentinel("1970-01-01T05:00:00Z"), None);
+        assert_eq!(sentinel("1980-01-01T00:00:00.5Z"), None);
+        assert_eq!(sentinel("2024-01-01T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn instants_and_offsets_resolve_without_consulting_the_time_zone() {
+        let instant = TypedTime::parse_iso("2024-07-15T14:30:05Z").unwrap();
+        assert_eq!(
+            instant.resolve_to_instant(),
+            Ok(ResolvedInstant {
+                instant,
+                ambiguous_local: false
+            })
+        );
+        let offset = TypedTime::parse_iso("2024-07-15T16:30:05+02:00").unwrap();
+        assert_eq!(offset.resolve_to_instant().unwrap().instant, instant);
+        assert_eq!(
+            TypedTime::parse_iso("2024-07-15T14:30:05")
+                .unwrap()
+                .civil_as_utc_secs(),
+            instant.to_utc_instant().map(|(secs, _)| secs)
         );
     }
 }

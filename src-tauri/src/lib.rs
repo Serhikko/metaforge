@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use engines::exiftool::ExifToolService;
 use registry::FileRegistry;
+use safety::staging::StagingJournal;
 use tauri::Manager;
 
 pub fn run() -> tauri::Result<()> {
@@ -36,12 +37,21 @@ pub fn run() -> tauri::Result<()> {
         ])
         .setup(|app| {
             window::create_main_window(app)?;
-            if let Ok(data_dir) = app.path().app_local_data_dir() {
-                let sidecar_tmp = data_dir.join("sidecar").join("tmp");
-                tauri::async_runtime::spawn_blocking(move || {
-                    let _ = safety::staging::sweep_orphan_temps(&[sidecar_tmp.as_path()]);
-                });
-            }
+            // Every staged temporary file is journalled here first, so the files a crash or power cut
+            // left beside users' documents can be found and removed on the next start. If the data
+            // folder cannot be resolved the journal sits in the system temp folder; a save then still
+            // fails cleanly if even that cannot be written.
+            let data_dir = app
+                .path()
+                .app_local_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("metaforge"));
+            let journal = Arc::new(StagingJournal::open(data_dir.join("staging-journal")));
+            app.manage(Arc::clone(&journal));
+            let sidecar_tmp = data_dir.join("sidecar").join("tmp");
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = journal.sweep();
+                let _ = safety::staging::sweep_private_dirs(&[sidecar_tmp.as_path()]);
+            });
             engines::exiftool::start_probe(app.handle());
             Ok(())
         })

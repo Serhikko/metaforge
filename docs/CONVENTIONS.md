@@ -24,7 +24,7 @@ Everyone working on MetaForge follows these rules in every work session.
 - **No Personal Data in Repo & Fixture Policy (`O13`):**
   - Never commit personal emails, phone numbers, real legal names, Windows usernames, machine names, API keys, or real university documents.
   - Commit **synthetic Office-authored fixtures** (Word, Excel, PowerPoint, plus LibreOffice) under `src-tauri/tests/fixtures/`, scrubbed with a documented sanitization checklist and verified by an automated CI grep test that checks unzipped fixture parts for any PII/username/machine-name strings.
-- **Safe File Replacement:** Never mutate a user's original file directly. Stage edits to a same-volume temp file, verify payload/structural invariants, then commit via Save-as-Copy (default) or Windows `ReplaceFileW` (opt-in Overwrite). Sweep stray `*.metaforge.tmp.*` / `*_exiftool_tmp` files on startup. Session Undo is out of v1 (no local backup store).
+- **Safe File Replacement:** Never mutate a user's original file directly. Stage edits to a same-volume temp file, verify payload/structural invariants, then commit via Save-as-Copy (default) or Windows `ReplaceFileW` (opt-in Overwrite). Record every staged temp file in the crash journal before creating it and, on startup, delete only what the journal lists (plus ExifTool's `*_exiftool_tmp` beside it); never delete anything in a user's folder by name pattern. Session Undo is out of v1 (no local backup store).
 
 ---
 

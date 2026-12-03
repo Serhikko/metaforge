@@ -127,7 +127,7 @@ metaforge/
         │   └── timestamps/     # Layer 1/2/3 reader, Windows no-atime open, set_times, precision & explanation rules
         └── safety/
             ├── replace.rs      # ReplaceFileW + fallback, read-only & hard-link checks, Zone.Identifier handling
-            └── staging.rs      # Same-volume temp staging, pre-replace verification (F2), startup orphan sweep
+            └── staging.rs      # Same-volume temp staging, crash journal + start-up sweep, pre-replace verification (F2)
 ```
 
 ### Routing & File-Type Support Table (O12, P6, E1, E15)
@@ -214,7 +214,7 @@ metaforge/
   - **Capability Table:** Built from `-listwf` at startup intersected with v1 policy.
   - **Server-Side Tag Catalogue:** Writable tags = `(tags read from file ∪ curated editable list) ∩ writable list − denylist` (`System` group, `FileName`, `Directory`, `HardLink`, `SymLink`, `FilePermissions`, `FileModifyDate`, `FileCreateDate`, `Geotag`, `json`, `j`, `csv`, etc.). Require `Group:Tag`; always emit `-Group:Tag=`. Presets use Rust constants.
   - **Escaping:** Every write line emitted as `#[CSTR]-Group:Tag=<escaped>` (escaping `\`, CR, LF, control bytes; rejecting NUL; never enabling `-ec`). Property-tested with injection strings (`\n-FileName=x`, `#`, `<`, `=`, leading spaces, non-BMP/Cyrillic).
-  - **Temp-Copy Writes (`E5`):** Never run ExifTool on the user's original. Copy to target-volume temp file → run `exiftool -overwrite_original -XMPToolkit= ...` → verify `ImageDataHash` (`E13`) + re-read diff → finalize via Save-as-Copy or `ReplaceFileW`. Sweep `*_exiftool_tmp` on error/startup.
+  - **Temp-Copy Writes (`E5`):** Never run ExifTool on the user's original. Copy to target-volume temp file → run `exiftool -overwrite_original -XMPToolkit= ...` → verify `ImageDataHash` (`E13`) + re-read diff → finalize via Save-as-Copy or `ReplaceFileW`. ExifTool's own `*_exiftool_tmp` beside a staged file is removed on error and by the start-up sweep.
   - **Safe Image Strip (`E6`):** Strip all then copy back `ColorSpaceTags` and `Orientation` (exact args verified in M5), with opt-in "Also remove ICC colour profile". Verify identical decoded pixels & orientation in tests.
   - **Video Strip (`E9`):** Labelled `"Container tags only"`; run post-strip `-ee` pass and report any residual timed GPS/telemetry metadata honestly.
 
@@ -240,7 +240,8 @@ metaforge/
 - **Windows File Placement (`F1`, `F6`, `F7`, `W9`):**
   - **Save as Copy (Default):** Configurable suffix (default `_clean`, auto-incrementing if exists) or Save As dialog; carries `Zone.Identifier` and surfaces it as a finding; uses current OS times by default.
   - **Overwrite In-Place (Opt-in, explicit "Cannot be undone" confirm):** Uses Windows **`ReplaceFileW`** (preserving Created time, explicit ACLs, `Zone.Identifier`, Hidden attribute), with documented `MoveFileEx` + security-descriptor/attribute copy fallback + warning. Checks read-only targets (prompt before clear/restore) and hard-link count > 1 (warn). Maps sharing violations (*"Close file in Microsoft Word"*) and Controlled Folder Access (`W9`) to actionable errors.
-  - Startup sweeps any stray `*.metaforge.tmp.*` / `*_exiftool_tmp` from prior crashes.
+  - **If the replacement stops part-way:** another program can take the document's name in the instant `ReplaceFileW` has moved the original aside. The original is then found again by its file identity and put back; if the name is taken, the error names the file that holds the original. The last remaining copy of a document is never deleted.
+  - **Crash clean-up (`F4`):** every staged temp file is first recorded in a crash journal in the app's own data folder. Start-up deletes exactly the journalled files (plus ExifTool's `*_exiftool_tmp` beside them). Nothing in a user's folder is ever deleted by name pattern.
 
 ---
 
@@ -267,7 +268,7 @@ metaforge/
 | Office file corruption after clean (`O1`, `O8`–`O11`) | Relationship-type discovery, 4-layer graph cleanup, tracked-change block, `raw_copy_file` + 1980 stamps, pre-replace CRC invariant check | Microsoft 365 automation open-check + Open XML SDK validator in M3 |
 | PDF metadata surviving scrub (`T1`, `P1`, `P2`) | Full rewrite (`prune_objects()`, drop `Prev`/`XRefStm`, regen `/ID`), structural re-parse verification, ExifTool cross-check | M4 corpus spike + `qpdf --check` + ExifTool cross-check in CI |
 | Unexpected outbound network / WebView profile leaks (`W8`) | `incognito: true`, wry default flags kept plus `--disable-background-networking --disable-component-update --disable-domain-reliability --no-pings` (M1), CSP `connect-src` limited to IPC, bundled local fonts. Accepted, disclosed exception: WebView2's required diagnostic data (ADR-015) | `scripts/check-network.ps1` (NetLog + TCP/UDP, fails on anything but the ADR-015 connection), `scripts/check-webview.ps1`; config pinned by `security_audit` tests |
-| Un-scrubbed backup files left on disk (`S3`, `F4`) | Session Undo cut from v1; ExifTool writes only to temp (`-overwrite_original`); startup orphan temp sweep | Integration tests checking zero leftover `*_original` / `*.tmp` |
+| Un-scrubbed backup files left on disk (`S3`, `F4`) | Session Undo cut from v1; ExifTool writes only to temp (`-overwrite_original`); journal-based start-up temp sweep | Integration tests checking zero leftover `*_original` / `*.tmp` |
 
 ---
 
@@ -287,11 +288,14 @@ metaforge/
     - [x] All local checks pass; `scripts/check-webview.ps1` passes 18/18 on the release build (CSP, IPC capability gating, navigation guard)
     - [x] Outbound check: `scripts/check-network.ps1` (NetLog + process-tree TCP/UDP) passes on the release build, with the ADR-015 connection as the only accepted endpoint; it fails as intended on a forced `example.com` request
     - [x] CI green on GitHub (private repository; first green run 2026-12-02 after the lockfile moved off a yanked crate)
-- [x] **M2 — Safety Layer & Timestamp Rule Engine (Rust + Tests)** (completed 2026-12-02)
+- [x] **M2 — Safety Layer & Timestamp Rule Engine (Rust + Tests)** (completed 2026-12-02; reviewed and corrected 2026-12-03)
   - [x] Implement `safety/replace.rs` (`ReplaceFileW`, fallback, read-only & hard-link checks, `Zone.Identifier` carry/inspect, Controlled Folder Access mapping)
-  - [x] Implement `safety/staging.rs` (same-volume temp staging, free-space check, startup orphan sweep)
+  - [x] Implement `safety/staging.rs` (same-volume temp staging, free-space check, crash journal + start-up sweep)
   - [x] Implement `engines/timestamps/` (`TypedTime`, no-atime read, `set_os_timestamps`, volume FS & cloud-folder detection, per-producer precision + explanation rule engine)
-  - [x] **M2 Exit Gate:** Automated NTFS tests covering the entire `F1` replace matrix, tunneling isolation, 100 ns round-trip, and table-tested timestamp explanation rules.
+  - [x] Review fixes (2026-12-03): journal-based sweep instead of deleting by name pattern, atomic no-clobber Save-as-Copy, Save As refuses the original, every refusal happens before any change, recovery when `ReplaceFileW` stops part-way, paths longer than 260 characters, dates without a time zone compared as ranges, placeholder dates kept out of comparisons, evidence-based cloud detection
+  - [x] **M2 Exit Gate:** Automated NTFS tests covering the `F1` replace matrix, tunnelling, 100 ns round-trip, and table-tested timestamp explanation rules (88 unit + 26 integration tests, run locally).
+    - [ ] CI run on the M2 commits (they have not been pushed yet)
+    - [ ] Not yet verified on real volumes or services: FAT32/exFAT and network shares (the fallback path is tested on NTFS through an injected `ReplaceFileW` failure), a real Controlled Folder Access denial, a real OneDrive online-only file
 - [ ] **M3 — Native OOXML Engine (`.docx`, `.xlsx`, `.pptx`) + Real Office Gate**
   - [ ] Implement strict ZIP pre-validator, counting-reader caps, `raw_copy_file` + 1980 stamps, relationship-type discovery
   - [ ] Implement typed `core.xml`/`app.xml`/`custom.xml`/`*.rels`/`[Content_Types].xml` + streaming `quick-xml` story filter

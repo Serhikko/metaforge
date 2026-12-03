@@ -1,14 +1,16 @@
 //! Typed errors that cross the IPC boundary as `{ code, message }`.
 //!
-//! Messages are written for end users and never include file paths or raw OS text, so they are safe to show
-//! as they are. The code is stable and meant for the frontend to branch on.
+//! Messages are written for end users and never include folder paths or raw OS text, so they are safe to
+//! show as they are. Two recovery messages name a single file in the document's own folder, because the
+//! user needs that name to find it. The code is stable and meant for the frontend to branch on.
 
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 use std::io;
 
-/// Windows `ERROR_SHARING_VIOLATION` and `ERROR_LOCK_VIOLATION` (on Unix, 32 and 33 mean EPIPE and EDOM).
+/// Windows `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION` and `ERROR_USER_MAPPED_FILE`
+/// (on Unix, 32 and 33 mean EPIPE and EDOM).
 #[cfg(windows)]
-const SHARING_VIOLATION_CODES: [i32; 2] = [32, 33];
+const SHARING_VIOLATION_CODES: [i32; 3] = [32, 33, 1224];
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AppError {
@@ -27,7 +29,7 @@ pub enum AppError {
     #[error("Windows denied access to this file.")]
     AccessDenied,
     #[error(
-        "Windows blocked saving to this protected folder. Allow MetaForge in Controlled Folder Access or choose another folder."
+        "Windows denied saving to this folder. If Controlled Folder Access (ransomware protection) is turned on, allow MetaForge in Windows Security, or choose another folder."
     )]
     ProtectedFolderDenied,
     #[error(
@@ -54,6 +56,20 @@ pub enum AppError {
     CloudPlaceholder,
     #[error("Another program is using this file. Close it there and try again.")]
     FileInUse,
+    #[error(
+        "Another program (often a virus scanner) was using MetaForge's temporary file, so the save did not finish. Your original file was not modified. Try again in a moment."
+    )]
+    StagedFileBusy,
+    #[error("The file could not be saved ({0}). Your original file was not modified.")]
+    SaveFailed(String),
+    #[error(
+        "The save was interrupted because another program created a file with the same name. Your original file is unchanged, but Windows renamed it to \"{name}\" in the same folder. Rename it back to keep using it."
+    )]
+    OriginalRenamedAside { name: String },
+    #[error(
+        "The save was interrupted after Windows had already removed the original from its name. The cleaned version was kept as \"{name}\" in the same folder. Rename it to use it."
+    )]
+    OutputKeptAside { name: String },
     #[error("The file could not be read ({0}).")]
     Io(String),
     #[error("This session already holds the maximum of {0} files. Remove some first.")]
@@ -81,6 +97,10 @@ impl AppError {
             Self::VerificationFailed => "verification_failed",
             Self::CloudPlaceholder => "cloud_placeholder",
             Self::FileInUse => "file_in_use",
+            Self::StagedFileBusy => "staged_file_busy",
+            Self::SaveFailed(_) => "save_failed",
+            Self::OriginalRenamedAside { .. } => "original_renamed_aside",
+            Self::OutputKeptAside { .. } => "output_kept_aside",
             Self::Io(_) => "io",
             Self::SessionFull(_) => "session_full",
             Self::Internal => "internal",

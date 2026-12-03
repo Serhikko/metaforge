@@ -1,4 +1,4 @@
-//! Safe file staging, pre-replace verification, Windows `ReplaceFileW` placement and orphan cleanup
+//! Safe file staging with a crash journal, pre-replace verification and Windows `ReplaceFileW` placement
 //! (ADR-004, ADR-010, F1–F7).
 
 pub mod replace;
