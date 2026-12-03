@@ -80,3 +80,20 @@ jobs:
       - name: cargo deny (advisories, licences, sources)
         working-directory: src-tauri
         run: cargo deny --locked check
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Validate cleaned and edited OOXML outputs with Open XML SDK
+        run: |
+          $gateDir = Join-Path $env:RUNNER_TEMP 'ooxml-sdk-gate'
+          New-Item -ItemType Directory -Force -Path $gateDir | Out-Null
+          Push-Location src-tauri
+          try {
+            cargo run --locked --example ooxml_office_gate -- $gateDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+          dotnet run --project scripts/ooxml-validator/OoxmlValidator.csproj -- $gateDir --baseline src-tauri/tests/fixtures/ooxml
