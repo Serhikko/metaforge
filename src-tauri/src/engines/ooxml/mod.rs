@@ -11,7 +11,7 @@ pub mod story;
 pub mod w3cdtf;
 pub mod xml_guard;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -34,8 +34,8 @@ use crate::safety::replace::{
 use crate::safety::staging::{StagedFile, StagingJournal};
 
 use container::{
-    InflationBudget, MAX_XML_PART_BYTES, ValidatedContainer, read_entry_bounded,
-    validate_zip_container, write_rebuilt_container,
+    InflationBudget, MAX_XML_PART_BYTES, ValidatedContainer, open_validated_archive,
+    read_entry_bounded, validate_zip_container, write_rebuilt_container,
 };
 use detect::{
     FindingAction, OoxmlCoverageMatrix, OoxmlFinding, PrivacySeverity, TrackedChangesSummary,
@@ -51,21 +51,25 @@ use parts::{
     REL_LABEL_INFO, REL_NOTES_SLIDE_STRICT, REL_NOTES_SLIDE_TRANSITIONAL,
     REL_OFFICE_DOCUMENT_STRICT, REL_OFFICE_DOCUMENT_TRANSITIONAL, REL_OLE_OBJECT_STRICT,
     REL_OLE_OBJECT_TRANSITIONAL, REL_PIVOT_CACHE_DEF_STRICT, REL_PIVOT_CACHE_DEF_TRANSITIONAL,
-    REL_PRINTER_SETTINGS_STRICT, REL_PRINTER_SETTINGS_TRANSITIONAL, REL_SETTINGS_STRICT,
-    REL_SETTINGS_TRANSITIONAL, REL_SLIDE_STRICT, REL_SLIDE_TRANSITIONAL, REL_THUMBNAIL,
-    REL_VBA_PROJECT, REL_VML_DRAWING_STRICT, REL_VML_DRAWING_TRANSITIONAL, REL_WORKSHEET_STRICT,
-    REL_WORKSHEET_TRANSITIONAL, classify_main_part, is_comment_or_author_rel, is_word_story_rel,
-    rels_path_for, resolve_target,
+    REL_PRINTER_SETTINGS_STRICT, REL_PRINTER_SETTINGS_TRANSITIONAL, REL_THUMBNAIL, REL_VBA_PROJECT,
+    REL_VML_DRAWING_STRICT, REL_VML_DRAWING_TRANSITIONAL, REL_WORKSHEET_STRICT,
+    REL_WORKSHEET_TRANSITIONAL, classify_main_part, is_comment_or_author_rel, rels_path_for,
+    resolve_target,
 };
 use presets::{FieldEdit, OoxmlEditRequest};
 use props::{AppProperties, ContentTypes, CoreProperties, CustomProperties, Relationships};
 use story::{
-    CustomXmlClass, TransformOutcome, VmlStripOutcome, WordStoryTransformOptions,
-    classify_custom_xml, ppt_notes_slide_has_text, scan_excel_workbook, scan_word_people_presence,
-    scan_word_settings, scan_word_story, strip_excel_vml_notes,
-    transform_excel_sheet_remove_legacy_drawing, transform_excel_workbook, transform_word_settings,
-    transform_word_story,
+    CustomXmlClass, TransformOutcome, VmlStripOutcome, WordPartOptions, classify_custom_xml,
+    excel_sheet_legacy_drawing_ids, ppt_notes_slide_has_text, scan_excel_workbook, scan_word_part,
+    scan_word_people_presence, strip_excel_vml_notes, transform_excel_sheet_remove_legacy_drawing,
+    transform_excel_workbook, transform_word_part,
 };
+use xml_guard::validate_xml_namespaces;
+
+/// Transitional relationship-type prefix; Strict types are compared after mapping their prefix here.
+const REL_PREFIX_TRANSITIONAL: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+const REL_PREFIX_STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships/";
 
 /// Known OPC relationship type URIs recognised by the v1 OOXML engine; any other relationship
 /// encountered on walked parts is reported in `unknown_relationship_types` (O1).
@@ -74,15 +78,28 @@ const KNOWN_PASSIVE_RELS: &[&str] = &[
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/stylesWithEffects",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/webSettings",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/font",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/themeOverride",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartUserShapes",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramData",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramLayout",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramQuickStyle",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/diagramColors",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster",
@@ -90,8 +107,26 @@ const KNOWN_PASSIVE_RELS: &[&str] = &[
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/presProps",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/viewProps",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/tableStyles",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/tags",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheRecords",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/queryTable",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/connections",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/ctrlProp",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/control",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/glossaryDocument",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/video",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/audio",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/metadata/core-properties",
+    "http://schemas.microsoft.com/office/2007/relationships/stylesWithEffects",
+    "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing",
+    "http://schemas.microsoft.com/office/2007/relationships/hdphoto",
+    "http://schemas.microsoft.com/office/2007/relationships/media",
+    "http://schemas.microsoft.com/office/2011/relationships/chartStyle",
+    "http://schemas.microsoft.com/office/2011/relationships/chartColorStyle",
+    "http://schemas.microsoft.com/office/2006/relationships/activeXControlBinary",
 ];
 
 /// Complete OOXML inspection report returned to callers and UI.
@@ -111,7 +146,8 @@ pub struct OoxmlInspectReport {
     pub coverage: OoxmlCoverageMatrix,
 }
 
-/// Discovered OOXML package graph walked strictly from `/_rels/.rels` (O1).
+/// OOXML package graph discovered by following every internal relationship from `/_rels/.rels`,
+/// at any depth (O1).
 #[derive(Clone, Debug)]
 struct DiscoveredGraph {
     kind: OoxmlKind,
@@ -121,8 +157,10 @@ struct DiscoveredGraph {
     app_part: Option<String>,
     custom_part: Option<String>,
     thumbnail_parts: Vec<String>,
-    settings_part: Option<String>,
-    word_story_parts: Vec<String>,
+    /// Every reachable WordprocessingML XML part (body, headers, footers, notes, comments, styles,
+    /// settings, numbering, glossary...), main part first.
+    word_xml_parts: Vec<String>,
+    excel_sheets: Vec<String>,
     ppt_notes_slides: Vec<String>,
     comment_and_author_parts: Vec<String>,
     people_part: Option<String>,
@@ -131,24 +169,30 @@ struct DiscoveredGraph {
     rels_files: HashMap<String, Relationships>,
     /// Excel VML drawings per sheet: `(sheet_path, rel_id, vml_part_path)`.
     excel_sheet_vmls: Vec<(String, String, String)>,
-    /// Broadly detected non-removable / privacy-relevant parts.
-    external_rels: Vec<(String, String, String)>, // (rels_file, rel_type, target)
+    /// External relationships: `(rels_file, rel_type, target)`.
+    external_rels: Vec<(String, String, String)>,
     printer_settings_parts: Vec<String>,
     pivot_cache_parts: Vec<String>,
     external_link_parts: Vec<String>,
     embedded_parts: Vec<String>,
     media_parts: Vec<String>,
-    has_vba_macros: bool,
+    vba_parts: Vec<String>,
     has_label_info_part: bool,
     unknown_rel_types: Vec<String>,
     content_types: ContentTypes,
+    /// Internal relationship edges: source part archive name (`""` for the package) -> target parts.
+    edges: HashMap<String, Vec<String>>,
+    /// Lowercase archive names of every part reachable from the package relationships.
+    reachable_lower: HashSet<String>,
+    /// Archive entries that no relationship reaches (other than `[Content_Types].xml` and the
+    /// `.rels` files of reachable parts).
+    unreferenced_parts: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 struct CustomXmlPart {
     item_part: String,
     props_part: Option<String>,
-    rels_part: Option<String>,
     class: CustomXmlClass,
 }
 
@@ -161,8 +205,37 @@ pub struct OoxmlVerifyInvariants {
     pub payload_identical_entries: HashMap<String, (u32, u64)>,
     /// Lowercase archive names that MUST NOT exist in the staged output.
     pub deleted_lower: HashSet<String>,
-    /// If true, every entry in the staged output must carry `1980-01-01 00:00:00`.
+    /// If true, every entry in the staged output must be stored as Office stores it:
+    /// `1980-01-01 00:00:00`, no extra fields other than ZIP64, no entry comment.
     pub expect_all_1980: bool,
+    /// Parts written or added by the rewrite; each must be well-formed XML with every namespace
+    /// prefix declared.
+    pub rewritten_parts: Vec<String>,
+    /// Word clean-ups that must hold in every Word XML part of the output.
+    pub word_postconditions: WordPartOptions,
+    /// When true, the workbook must no longer record `x15ac:absPath`.
+    pub expect_no_abs_path: bool,
+    /// Core properties the output must carry, when the rewrite wrote `docProps/core.xml`.
+    pub expected_core: Option<CoreProperties>,
+    /// Extended properties the output must carry, when the rewrite wrote `docProps/app.xml`.
+    pub expected_app: Option<AppProperties>,
+}
+
+impl OoxmlVerifyInvariants {
+    /// Invariants for a rewrite that copies every entry unchanged.
+    fn unchanged(unchanged_entries: HashMap<String, (u32, u64)>) -> Self {
+        Self {
+            unchanged_entries,
+            payload_identical_entries: HashMap::new(),
+            deleted_lower: HashSet::new(),
+            expect_all_1980: false,
+            rewritten_parts: Vec::new(),
+            word_postconditions: WordPartOptions::default(),
+            expect_no_abs_path: false,
+            expected_core: None,
+            expected_app: None,
+        }
+    }
 }
 
 /// Rejects files that simultaneously start with a ZIP local header and contain `%PDF-` in the first
@@ -196,8 +269,7 @@ pub fn inspect_ooxml_reader<R: Read + Seek>(
 ) -> Result<OoxmlInspectReport, AppError> {
     reject_zip_pdf_polyglot(reader)?;
     let validated = validate_zip_container(reader)?;
-    reader.seek(SeekFrom::Start(0))?;
-    let mut archive = ZipArchive::new(reader).map_err(|_| AppError::MalformedPackage)?;
+    let mut archive = open_validated_archive(reader, &validated)?;
     let mut budget = InflationBudget::default_ooxml();
 
     let graph = discover_graph(&mut archive, &validated, &mut budget)?;
@@ -266,8 +338,7 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
 ) -> Result<(W, OoxmlVerifyInvariants), AppError> {
     reject_zip_pdf_polyglot(&mut src_reader)?;
     let validated = validate_zip_container(&mut src_reader)?;
-    src_reader.seek(SeekFrom::Start(0))?;
-    let mut archive = ZipArchive::new(&mut src_reader).map_err(|_| AppError::MalformedPackage)?;
+    let mut archive = open_validated_archive(&mut src_reader, &validated)?;
     let mut budget = InflationBudget::default_ooxml();
 
     let graph = discover_graph(&mut archive, &validated, &mut budget)?;
@@ -275,11 +346,10 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         return Err(AppError::UnsupportedFormat(reason.clone()));
     }
 
-    // No-op request: raw-copy every entry in original order without mutating any XML (T2 #4).
+    // No-op request: copy every entry in original order without touching any XML (T2 #4).
     if request.is_noop() {
         let crc_map = validated.crc_map();
         drop(archive);
-        src_reader.seek(SeekFrom::Start(0))?;
         let out_w = write_rebuilt_container(
             src_reader,
             &validated,
@@ -289,44 +359,18 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
             &[],
             false,
         )?;
-        let invariants = OoxmlVerifyInvariants {
-            unchanged_entries: crc_map,
-            payload_identical_entries: HashMap::new(),
-            deleted_lower: HashSet::new(),
-            expect_all_1980: false,
-        };
-        return Ok((out_w, invariants));
+        return Ok((out_w, OoxmlVerifyInvariants::unchanged(crc_map)));
     }
 
-    // Check tracked changes BEFORE mutating anything when cleaning a Word document (O10).
-    let mut tracked_count = 0usize;
-    let mut deleted_text_count = 0usize;
-    let is_privacy_clean = request.remove_comments_and_authors
-        || request.remove_rsids_and_doc_ids
-        || request.remove_custom_properties
-        || request.remove_thumbnail
-        || request.remove_sharepoint_custom_xml;
-    if graph.kind == OoxmlKind::Docx && is_privacy_clean {
-        for part in &graph.word_story_parts {
-            let bytes = read_entry_bounded(&mut archive, part, &mut budget, MAX_XML_PART_BYTES)?;
-            let sig = scan_word_story(&bytes)?;
-            tracked_count += sig.tracked_change_count;
-            deleted_text_count += sig.deleted_text_count;
-        }
-        if tracked_count > 0 && !request.anonymise_tracked_changes_override {
-            return Err(AppError::TrackedChangesPresent {
-                count: tracked_count,
-                deleted_text_count,
-            });
-        }
-    }
-
+    let is_docx = graph.kind == OoxmlKind::Docx;
     let mut remove_lower: HashSet<String> = HashSet::new();
     let mut replace_parts: HashMap<String, Vec<u8>> = HashMap::new();
     let mut add_parts: Vec<(String, Vec<u8>)> = Vec::new();
     let mut modified_rels: HashMap<String, Relationships> = HashMap::new();
     let mut ct_modified = false;
     let mut ct = graph.content_types.clone();
+    let mut expected_core = None;
+    let mut expected_app = None;
 
     // 1. Core properties edit (docProps/core.xml)
     if let Some(core_part) = &graph.core_part {
@@ -337,12 +381,14 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         apply_core_edits(&mut updated, request);
         if updated != orig {
             replace_parts.insert(core_part.clone(), updated.to_xml_bytes()?);
+            expected_core = Some(updated);
         }
     } else if has_any_core_set(request) {
         let mut created_core = CoreProperties::default();
         apply_core_edits(&mut created_core, request);
         let core_path = "docProps/core.xml".to_owned();
         add_parts.push((core_path.clone(), created_core.to_xml_bytes()?));
+        expected_core = Some(created_core);
         if let Some(root_rels_entry) = validated.find_entry("_rels/.rels") {
             let root_key = root_rels_entry.name.clone();
             let rels = modified_rels
@@ -373,12 +419,14 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         apply_app_edits(&mut updated, request);
         if updated != orig {
             replace_parts.insert(app_part.clone(), updated.to_xml_bytes()?);
+            expected_app = Some(updated);
         }
     } else if has_any_app_set(request) {
         let mut created_app = AppProperties::default();
         apply_app_edits(&mut created_app, request);
         let app_path = "docProps/app.xml".to_owned();
         add_parts.push((app_path.clone(), created_app.to_xml_bytes()?));
+        expected_app = Some(created_app);
         if let Some(root_rels_entry) = validated.find_entry("_rels/.rels") {
             let root_key = root_rels_entry.name.clone();
             let rels = modified_rels
@@ -424,11 +472,6 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
     if request.remove_comments_and_authors {
         for part in &graph.comment_and_author_parts {
             remove_lower.insert(part.to_ascii_lowercase());
-            // Also remove a comment part's own `.rels` if present.
-            let sub_rels = rels_path_for(part);
-            if validated.find_entry(&sub_rels).is_some() {
-                remove_lower.insert(sub_rels.to_ascii_lowercase());
-            }
         }
         // Excel VML drawings: strip Note shapes; remove entire VML part + `<legacyDrawing r:id>` only if no form controls remain (O9).
         for (sheet_path, rel_id, vml_path) in &graph.excel_sheet_vmls {
@@ -458,44 +501,92 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
                 if let Some(p) = &item.props_part {
                     remove_lower.insert(p.to_ascii_lowercase());
                 }
-                if let Some(r) = &item.rels_part {
-                    remove_lower.insert(r.to_ascii_lowercase());
-                }
             }
         }
     }
 
-    // 7. Word story parts (comment anchors, rsids, tracked-change author/date anonymisation) + settings.xml
-    if graph.kind == OoxmlKind::Docx {
-        let story_opts = WordStoryTransformOptions {
+    // 7. Anonymising tracked changes also drops `word/people.xml`, which lists every reviewer's
+    //    name and account details.
+    if is_docx
+        && request.anonymise_tracked_changes_override
+        && let Some(people) = &graph.people_part
+    {
+        remove_lower.insert(people.to_ascii_lowercase());
+    }
+
+    // 8. Parts that nothing in the document refers to (left behind by other tools or older saves).
+    if request.remove_unreferenced_parts {
+        for part in &graph.unreferenced_parts {
+            remove_lower.insert(part.to_ascii_lowercase());
+        }
+    }
+
+    // 9. Parts only reachable through removed parts go with them (comment pictures, images of
+    //    removed VML drawings, customXml properties...), and so do the `.rels` of removed parts.
+    if !remove_lower.is_empty() {
+        let still_reachable = reachable_without(&graph, &remove_lower);
+        for part in &graph.reachable_lower {
+            if !still_reachable.contains(part) {
+                remove_lower.insert(part.clone());
+            }
+        }
+        let removed_parts: Vec<String> = remove_lower.iter().cloned().collect();
+        for part in removed_parts {
+            if let Some(entry) = validated.find_entry(&rels_path_for(&part)) {
+                remove_lower.insert(entry.name.to_ascii_lowercase());
+            }
+        }
+    }
+
+    // 10. Word parts: block on tracked changes unless the owner chose to anonymise them (O10), then
+    //     strip comment anchors, rsids and document ids and anonymise revisions in every kept part.
+    let word_opts = if is_docx {
+        WordPartOptions {
             strip_comment_anchors: request.remove_comments_and_authors,
             strip_rsids: request.remove_rsids_and_doc_ids,
-            anonymise_tracked_changes: request.anonymise_tracked_changes_override,
-        };
-        if story_opts.strip_comment_anchors
-            || story_opts.strip_rsids
-            || story_opts.anonymise_tracked_changes
-        {
-            for part in &graph.word_story_parts {
-                let bytes =
-                    read_entry_bounded(&mut archive, part, &mut budget, MAX_XML_PART_BYTES)?;
-                if let TransformOutcome::Modified(out) = transform_word_story(&bytes, story_opts)? {
-                    replace_parts.insert(part.clone(), out);
-                }
-            }
+            strip_doc_ids: request.remove_rsids_and_doc_ids,
+            anonymise_revisions: request.anonymise_tracked_changes_override,
         }
-        if request.remove_rsids_and_doc_ids
-            && let Some(settings) = &graph.settings_part
-        {
-            let bytes =
-                read_entry_bounded(&mut archive, settings, &mut budget, MAX_XML_PART_BYTES)?;
-            if let TransformOutcome::Modified(out) = transform_word_settings(&bytes, true, true)? {
-                replace_parts.insert(settings.clone(), out);
+    } else {
+        WordPartOptions::default()
+    };
+    let kept_word_parts: Vec<&String> = graph
+        .word_xml_parts
+        .iter()
+        .filter(|p| !remove_lower.contains(&p.to_ascii_lowercase()))
+        .collect();
+    let is_privacy_clean = request.remove_comments_and_authors
+        || request.remove_rsids_and_doc_ids
+        || request.remove_custom_properties
+        || request.remove_thumbnail
+        || request.remove_sharepoint_custom_xml
+        || request.remove_unreferenced_parts;
+    if is_docx && is_privacy_clean && !request.anonymise_tracked_changes_override {
+        let mut tracked_count = 0usize;
+        let mut deleted_text_count = 0usize;
+        for part in &kept_word_parts {
+            let bytes = read_entry_bounded(&mut archive, part, &mut budget, MAX_XML_PART_BYTES)?;
+            let sig = scan_word_part(&bytes)?;
+            tracked_count += sig.tracked_changes();
+            deleted_text_count += sig.deleted_text_count;
+        }
+        if tracked_count > 0 || deleted_text_count > 0 {
+            return Err(AppError::TrackedChangesPresent {
+                count: tracked_count,
+                deleted_text_count,
+            });
+        }
+    }
+    if word_opts.any() {
+        for part in &kept_word_parts {
+            let bytes = read_entry_bounded(&mut archive, part, &mut budget, MAX_XML_PART_BYTES)?;
+            if let TransformOutcome::Modified(out) = transform_word_part(&bytes, word_opts)? {
+                replace_parts.insert((*part).clone(), out);
             }
         }
     }
 
-    // 8. Excel workbook.xml (`x15ac:absPath`) + sheet `<legacyDrawing>` cleanup
+    // 11. Excel workbook.xml (`x15ac:absPath`) + sheet `<legacyDrawing>` cleanup
     if graph.kind == OoxmlKind::Xlsx {
         if request.remove_excel_abs_path {
             let bytes = read_entry_bounded(
@@ -519,7 +610,7 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         }
     }
 
-    // 9. Prune `.rels` entries pointing to any removed part (4-layer graph cleanup, O8)
+    // 12. Prune `.rels` entries pointing to any removed part (O8)
     if !remove_lower.is_empty() {
         for (rels_path, rels) in &graph.rels_files {
             if remove_lower.contains(&rels_path.to_ascii_lowercase()) {
@@ -544,7 +635,7 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
                 modified_rels.insert(rels_path.clone(), filtered);
             }
         }
-        // 10. Prune `[Content_Types].xml` overrides for removed parts (O8)
+        // 13. Prune `[Content_Types].xml` overrides for removed parts (O8)
         if ct.remove_overrides_for(&remove_lower) {
             ct_modified = true;
         }
@@ -564,16 +655,18 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         if remove_lower.contains(&lower) || replace_parts.contains_key(&entry.name) {
             continue;
         }
-        if request.normalise_zip_timestamps_1980 && !entry.is_office_1980() {
+        if request.normalise_zip_timestamps_1980 && !entry.is_office_clean() {
             payload_identical_entries
                 .insert(entry.name.clone(), (entry.crc32, entry.uncompressed_size));
         } else {
             unchanged_entries.insert(entry.name.clone(), (entry.crc32, entry.uncompressed_size));
         }
     }
+    let mut rewritten_parts: Vec<String> = replace_parts.keys().cloned().collect();
+    rewritten_parts.extend(add_parts.iter().map(|(name, _)| name.clone()));
+    rewritten_parts.sort();
 
     drop(archive);
-    src_reader.seek(SeekFrom::Start(0))?;
     let out_w = write_rebuilt_container(
         src_reader,
         &validated,
@@ -589,24 +682,63 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         payload_identical_entries,
         deleted_lower: remove_lower,
         expect_all_1980: request.normalise_zip_timestamps_1980,
+        rewritten_parts,
+        word_postconditions: word_opts,
+        expect_no_abs_path: graph.kind == OoxmlKind::Xlsx && request.remove_excel_abs_path,
+        expected_core,
+        expected_app,
     };
     Ok((out_w, invariants))
 }
 
-/// Pre-replace verification gate for staged OOXML outputs (F2, ADR-011):
-/// - Re-runs strict ZIP central-directory & local-header validation.
-/// - Asserts every untouched entry has identical name, CRC-32 and uncompressed size.
-/// - Asserts every deleted part is absent.
-/// - Re-parses `[Content_Types].xml`, `core.xml`, `app.xml`, and every walked `.rels` file and verifies
-///   no internal relationship points to a removed or missing part.
+/// Parts still reachable from the package relationships once `removed_lower` parts (and every
+/// relationship they hold) are gone.
+fn reachable_without(graph: &DiscoveredGraph, removed_lower: &HashSet<String>) -> HashSet<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<&str> = VecDeque::from([""]);
+    while let Some(source) = queue.pop_front() {
+        let targets = graph
+            .edges
+            .get(source)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for target in targets {
+            let lower = target.to_ascii_lowercase();
+            if !removed_lower.contains(&lower) && seen.insert(lower) {
+                queue.push_back(target);
+            }
+        }
+    }
+    seen
+}
+
+/// Pre-replace verification gate for staged OOXML outputs (F2, ADR-011). Re-reads the staged file
+/// and fails unless:
+/// - the ZIP container passes the same strict validation as an input and the ZIP reader agrees
+///   with it entry by entry;
+/// - every entry meant to be copied has the same name, CRC-32 and uncompressed size;
+/// - every removed part is gone and no relationship or `[Content_Types].xml` override points at one;
+/// - every part the rewrite wrote is well-formed XML with every namespace prefix declared;
+/// - `core.xml` / `app.xml` parse and carry exactly the values the rewrite meant to write;
+/// - the requested Word, Excel and archive clean-ups hold in the output.
 pub fn verify_ooxml_staged(
     staged_path: &Path,
     invariants: &OoxmlVerifyInvariants,
 ) -> Result<(), AppError> {
     let mut file = File::open(staged_path)?;
-    let validated = validate_zip_container(&mut file)?;
+    verify_staged_reader(&mut file, invariants).map_err(|_| AppError::VerificationFailed)
+}
 
-    if invariants.expect_all_1980 && !validated.archive_timestamps.all_office_1980 {
+fn verify_staged_reader<R: Read + Seek>(
+    reader: &mut R,
+    invariants: &OoxmlVerifyInvariants,
+) -> Result<(), AppError> {
+    let validated = validate_zip_container(reader)?;
+
+    if invariants.expect_all_1980
+        && (!validated.entries.iter().all(|e| e.is_office_clean())
+            || validated.archive_comment_len > 0)
+    {
         return Err(AppError::VerificationFailed);
     }
 
@@ -629,25 +761,43 @@ pub fn verify_ooxml_staged(
         }
     }
 
-    file.seek(SeekFrom::Start(0))?;
-    let mut archive = ZipArchive::new(&mut file).map_err(|_| AppError::VerificationFailed)?;
+    let mut archive = open_validated_archive(&mut *reader, &validated)?;
     let mut budget = InflationBudget::default_ooxml();
-    let graph = discover_graph(&mut archive, &validated, &mut budget)
-        .map_err(|_| AppError::VerificationFailed)?;
+    let graph = discover_graph(&mut archive, &validated, &mut budget)?;
 
-    // Re-parse core.xml and app.xml to prove well-formedness & valid W3CDTF/numeric revision.
-    if let Some(core_part) = &graph.core_part {
-        let bytes = read_entry_bounded(&mut archive, core_part, &mut budget, MAX_XML_PART_BYTES)
-            .map_err(|_| AppError::VerificationFailed)?;
-        CoreProperties::parse(&bytes).map_err(|_| AppError::VerificationFailed)?;
-    }
-    if let Some(app_part) = &graph.app_part {
-        let bytes = read_entry_bounded(&mut archive, app_part, &mut budget, MAX_XML_PART_BYTES)
-            .map_err(|_| AppError::VerificationFailed)?;
-        AppProperties::parse(&bytes).map_err(|_| AppError::VerificationFailed)?;
+    // Every written part must be namespace-well-formed XML.
+    for name in &invariants.rewritten_parts {
+        let bytes = read_entry_bounded(&mut archive, name, &mut budget, MAX_XML_PART_BYTES)?;
+        validate_xml_namespaces(&bytes)?;
     }
 
-    // Verify no walked internal relationship points to a deleted part.
+    // core.xml and app.xml must parse and, when written, hold exactly the intended values.
+    match (&graph.core_part, &invariants.expected_core) {
+        (Some(core_part), expected) => {
+            let bytes =
+                read_entry_bounded(&mut archive, core_part, &mut budget, MAX_XML_PART_BYTES)?;
+            let parsed = CoreProperties::parse(&bytes)?;
+            if expected.as_ref().is_some_and(|e| !parsed.same_fields(e)) {
+                return Err(AppError::VerificationFailed);
+            }
+        }
+        (None, Some(_)) => return Err(AppError::VerificationFailed),
+        (None, None) => {}
+    }
+    match (&graph.app_part, &invariants.expected_app) {
+        (Some(app_part), expected) => {
+            let bytes =
+                read_entry_bounded(&mut archive, app_part, &mut budget, MAX_XML_PART_BYTES)?;
+            let parsed = AppProperties::parse(&bytes)?;
+            if expected.as_ref().is_some_and(|e| !parsed.same_fields(e)) {
+                return Err(AppError::VerificationFailed);
+            }
+        }
+        (None, Some(_)) => return Err(AppError::VerificationFailed),
+        (None, None) => {}
+    }
+
+    // No walked internal relationship may point to a deleted part.
     for (rels_path, rels) in &graph.rels_files {
         let source = source_part_for_rels(rels_path);
         for rel in &rels.items {
@@ -664,11 +814,63 @@ pub fn verify_ooxml_staged(
         }
     }
 
-    // Verify no `[Content_Types].xml` Override points to a deleted part.
+    // No `[Content_Types].xml` Override may point to a deleted part.
     for entry in &graph.content_types.entries {
         if let props::ContentTypeEntry::Override { part_name, .. } = entry {
-            let norm = part_name.trim_start_matches('/').to_ascii_lowercase();
+            let norm =
+                parts::percent_decode_path(part_name.trim_start_matches('/')).to_ascii_lowercase();
             if invariants.deleted_lower.contains(&norm) {
+                return Err(AppError::VerificationFailed);
+            }
+        }
+    }
+
+    // Requested Word clean-ups hold in every Word XML part of the output.
+    let post = invariants.word_postconditions;
+    if post.any() {
+        for part in &graph.word_xml_parts {
+            let bytes = read_entry_bounded(&mut archive, part, &mut budget, MAX_XML_PART_BYTES)?;
+            let sig = scan_word_part(&bytes)?;
+            if (post.strip_rsids && sig.has_rsids())
+                || (post.strip_doc_ids && sig.doc_id_count > 0)
+                || (post.strip_comment_anchors && sig.comment_anchor_count > 0)
+                || (post.anonymise_revisions && sig.revision_identity_count > 0)
+            {
+                return Err(AppError::VerificationFailed);
+            }
+        }
+    }
+
+    // Excel: the folder path is gone, and every `<legacyDrawing>` left in a rewritten sheet still
+    // points at a relationship of that sheet.
+    if invariants.expect_no_abs_path {
+        let bytes = read_entry_bounded(
+            &mut archive,
+            &graph.main_part,
+            &mut budget,
+            MAX_XML_PART_BYTES,
+        )?;
+        if scan_excel_workbook(&bytes)?.abs_path.is_some() {
+            return Err(AppError::VerificationFailed);
+        }
+    }
+    for sheet in &graph.excel_sheets {
+        let rels_name = rels_path_for(sheet);
+        let touched = invariants
+            .rewritten_parts
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(sheet) || p.eq_ignore_ascii_case(&rels_name));
+        if !touched {
+            continue;
+        }
+        let bytes = read_entry_bounded(&mut archive, sheet, &mut budget, MAX_XML_PART_BYTES)?;
+        let sheet_rels = graph
+            .rels_files
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(&rels_name))
+            .map(|(_, rels)| rels);
+        for id in excel_sheet_legacy_drawing_ids(&bytes)? {
+            if !sheet_rels.is_some_and(|r| r.items.iter().any(|rel| rel.id == id)) {
                 return Err(AppError::VerificationFailed);
             }
         }
@@ -738,6 +940,9 @@ pub fn save_ooxml_edit(
 // Graph discovery & detection helpers
 // =================================================================================================
 
+/// Walks the package from `/_rels/.rels` through every internal relationship of every reachable
+/// part, breadth first, so relationships nested at any depth (chart -> embedded workbook, comment
+/// -> picture, header -> external link...) are seen.
 fn discover_graph<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     validated: &ValidatedContainer,
@@ -760,8 +965,6 @@ fn discover_graph<R: Read + Seek>(
     let root_rels = Relationships::parse(&root_rels_bytes)?;
 
     let mut rels_files = HashMap::new();
-    rels_files.insert(root_rels_name.clone(), root_rels.clone());
-
     let mut main_rel: Option<(String, String)> = None;
     let mut core_part = None;
     let mut app_part = None;
@@ -771,45 +974,131 @@ fn discover_graph<R: Read + Seek>(
     let mut has_label_info_part = false;
     let mut external_rels = Vec::new();
     let mut unknown_rel_types_set: HashSet<String> = HashSet::new();
+    let mut excel_sheets = Vec::new();
+    let mut excel_sheets_lower: HashSet<String> = HashSet::new();
+    let mut ppt_notes_slides = Vec::new();
+    let mut comment_and_author_parts = Vec::new();
+    let mut people_part = None;
+    let mut custom_xml_items = Vec::new();
+    let mut excel_sheet_vmls = Vec::new();
+    let mut printer_settings_parts = Vec::new();
+    let mut pivot_cache_parts = Vec::new();
+    let mut external_link_parts = Vec::new();
+    let mut embedded_parts = Vec::new();
+    let mut vba_parts = Vec::new();
+    let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+    let mut reachable_lower: HashSet<String> = HashSet::new();
+    let mut reachable_in_order: Vec<String> = Vec::new();
 
-    for rel in &root_rels.items {
-        if rel.is_external() {
-            external_rels.push((
-                root_rels_name.clone(),
-                rel.rel_type.clone(),
-                rel.target.clone(),
-            ));
-            continue;
-        }
-        let Some(resolved) = resolve_target("", &rel.target) else {
-            return Err(AppError::MalformedPackage);
-        };
-        let actual = validated.find_entry(&resolved).map(|e| e.name.clone());
-        match rel.rel_type.as_str() {
-            REL_OFFICE_DOCUMENT_TRANSITIONAL | REL_OFFICE_DOCUMENT_STRICT => {
-                let target_name = actual.ok_or(AppError::MalformedPackage)?;
-                main_rel = Some((rel.rel_type.clone(), target_name));
-            }
-            REL_CORE_PROPERTIES => core_part = actual,
-            REL_EXTENDED_PROPERTIES_TRANSITIONAL | REL_EXTENDED_PROPERTIES_STRICT => {
-                app_part = actual;
-            }
-            REL_CUSTOM_PROPERTIES_TRANSITIONAL | REL_CUSTOM_PROPERTIES_STRICT => {
-                custom_part = actual;
-            }
-            REL_THUMBNAIL => {
-                if let Some(p) = actual {
-                    thumbnail_parts.push(p);
+    // (source part, its `.rels` archive name, parsed relationships); `""` is the package itself.
+    let mut queue: VecDeque<(String, String, Relationships)> = VecDeque::new();
+    queue.push_back((String::new(), root_rels_name, root_rels));
+
+    while let Some((source, rels_path, rels)) = queue.pop_front() {
+        let is_root = source.is_empty();
+        let source_is_sheet = excel_sheets_lower.contains(&source.to_ascii_lowercase());
+        for rel in &rels.items {
+            let rt = rel.rel_type.as_str();
+            let is_attached_template =
+                rt == REL_ATTACHED_TEMPLATE_TRANSITIONAL || rt == REL_ATTACHED_TEMPLATE_STRICT;
+            if rel.is_external() || is_attached_template {
+                external_rels.push((rels_path.clone(), rel.rel_type.clone(), rel.target.clone()));
+                if rel.is_external() {
+                    continue;
                 }
             }
-            REL_DIGITAL_SIGNATURE_ORIGIN => is_digitally_signed = true,
-            REL_LABEL_INFO => has_label_info_part = true,
-            other => {
-                if !KNOWN_PASSIVE_RELS.contains(&other) {
-                    unknown_rel_types_set.insert(other.to_owned());
+            if is_root && rt == REL_DIGITAL_SIGNATURE_ORIGIN {
+                is_digitally_signed = true;
+            }
+            if rt == REL_LABEL_INFO {
+                has_label_info_part = true;
+            }
+            let is_main_rel = is_root
+                && (rt == REL_OFFICE_DOCUMENT_TRANSITIONAL || rt == REL_OFFICE_DOCUMENT_STRICT);
+            let Some(resolved) = resolve_target(&source, &rel.target) else {
+                if is_root {
+                    return Err(AppError::MalformedPackage);
+                }
+                continue;
+            };
+            let Some(actual) = validated.find_entry(&resolved).map(|e| e.name.clone()) else {
+                if is_main_rel {
+                    return Err(AppError::MalformedPackage);
+                }
+                continue;
+            };
+            edges
+                .entry(source.clone())
+                .or_default()
+                .push(actual.clone());
+
+            // VML drawings are tied to the sheet (and relationship id) that uses them.
+            if rt == REL_VML_DRAWING_TRANSITIONAL || rt == REL_VML_DRAWING_STRICT {
+                if source_is_sheet {
+                    excel_sheet_vmls.push((source.clone(), rel.id.clone(), actual.clone()));
+                }
+            } else if is_main_rel {
+                main_rel = Some((rel.rel_type.clone(), actual.clone()));
+            } else if is_root && rt == REL_CORE_PROPERTIES {
+                core_part = Some(actual.clone());
+            } else if is_root
+                && (rt == REL_EXTENDED_PROPERTIES_TRANSITIONAL
+                    || rt == REL_EXTENDED_PROPERTIES_STRICT)
+            {
+                app_part = Some(actual.clone());
+            } else if is_root
+                && (rt == REL_CUSTOM_PROPERTIES_TRANSITIONAL || rt == REL_CUSTOM_PROPERTIES_STRICT)
+            {
+                custom_part = Some(actual.clone());
+            } else if is_root && rt == REL_THUMBNAIL {
+                thumbnail_parts.push(actual.clone());
+            } else if rt == REL_DIGITAL_SIGNATURE_ORIGIN || rt == REL_LABEL_INFO {
+                // Flags recorded above.
+            } else if is_comment_or_author_rel(rt) {
+                if rt == parts::REL_PEOPLE {
+                    people_part = Some(actual.clone());
+                }
+                comment_and_author_parts.push(actual.clone());
+            } else if rt == REL_WORKSHEET_TRANSITIONAL || rt == REL_WORKSHEET_STRICT {
+                if excel_sheets_lower.insert(actual.to_ascii_lowercase()) {
+                    excel_sheets.push(actual.clone());
+                }
+            } else if rt == REL_NOTES_SLIDE_TRANSITIONAL || rt == REL_NOTES_SLIDE_STRICT {
+                ppt_notes_slides.push(actual.clone());
+            } else if rt == REL_CUSTOM_XML_TRANSITIONAL || rt == REL_CUSTOM_XML_STRICT {
+                if !reachable_lower.contains(&actual.to_ascii_lowercase()) {
+                    custom_xml_items.push(inspect_custom_xml_item(
+                        archive, validated, budget, &actual,
+                    )?);
+                }
+            } else if rt == REL_PRINTER_SETTINGS_TRANSITIONAL || rt == REL_PRINTER_SETTINGS_STRICT {
+                printer_settings_parts.push(actual.clone());
+            } else if rt == REL_PIVOT_CACHE_DEF_TRANSITIONAL || rt == REL_PIVOT_CACHE_DEF_STRICT {
+                pivot_cache_parts.push(actual.clone());
+            } else if rt == REL_EXTERNAL_LINK_TRANSITIONAL || rt == REL_EXTERNAL_LINK_STRICT {
+                external_link_parts.push(actual.clone());
+            } else if rt == REL_EMBEDDED_PACKAGE_TRANSITIONAL
+                || rt == REL_EMBEDDED_PACKAGE_STRICT
+                || rt == REL_OLE_OBJECT_TRANSITIONAL
+                || rt == REL_OLE_OBJECT_STRICT
+            {
+                embedded_parts.push(actual.clone());
+            } else if rt == REL_VBA_PROJECT {
+                vba_parts.push(actual.clone());
+            } else if !is_known_rel_type(rt) {
+                unknown_rel_types_set.insert(rt.to_owned());
+            }
+
+            if reachable_lower.insert(actual.to_ascii_lowercase()) {
+                reachable_in_order.push(actual.clone());
+                if let Some((child_rels_path, child_rels)) =
+                    load_part_rels(archive, validated, budget, &actual)?
+                {
+                    queue.push_back((actual, child_rels_path, child_rels));
                 }
             }
         }
+        rels_files.insert(rels_path, rels);
     }
 
     // Also catch digital signatures or label parts present in archive even without root rel.
@@ -827,180 +1116,25 @@ fn discover_graph<R: Read + Seek>(
     let main_ct = content_types.content_type_for(&main_part);
     let (kind, support) = classify_main_part(&main_rel_type, main_ct, is_digitally_signed);
 
-    let mut settings_part = None;
-    let mut word_story_parts = Vec::new();
+    let mut word_xml_parts = Vec::new();
     if kind == OoxmlKind::Docx || kind == OoxmlKind::MacroEnabledDoc {
-        word_story_parts.push(main_part.clone());
-    }
-    let mut excel_sheets = Vec::new();
-    let mut ppt_slides = Vec::new();
-    let mut ppt_notes_slides = Vec::new();
-    let mut comment_and_author_parts = Vec::new();
-    let mut people_part = None;
-    let mut custom_xml_items = Vec::new();
-    let mut excel_sheet_vmls = Vec::new();
-    let mut printer_settings_parts = Vec::new();
-    let mut pivot_cache_parts = Vec::new();
-    let mut external_link_parts = Vec::new();
-    let mut embedded_parts = Vec::new();
-    let mut has_vba_macros = false;
-
-    // Walk main part's `.rels`
-    if let Some((main_rels_path, main_rels)) =
-        load_part_rels(archive, validated, budget, &main_part)?
-    {
-        rels_files.insert(main_rels_path.clone(), main_rels.clone());
-        for rel in &main_rels.items {
-            if rel.is_external() {
-                external_rels.push((
-                    main_rels_path.clone(),
-                    rel.rel_type.clone(),
-                    rel.target.clone(),
-                ));
-                continue;
-            }
-            let Some(resolved) = resolve_target(&main_part, &rel.target) else {
-                continue;
-            };
-            let Some(actual) = validated.find_entry(&resolved).map(|e| e.name.clone()) else {
-                continue;
-            };
-            let rt = rel.rel_type.as_str();
-            if rt == REL_SETTINGS_TRANSITIONAL || rt == REL_SETTINGS_STRICT {
-                settings_part = Some(actual.clone());
-                // Also inspect settings.xml.rels for attachedTemplate external paths!
-                if let Some((sr_path, sr)) = load_part_rels(archive, validated, budget, &actual)? {
-                    for srel in &sr.items {
-                        if srel.is_external()
-                            || srel.rel_type == REL_ATTACHED_TEMPLATE_TRANSITIONAL
-                            || srel.rel_type == REL_ATTACHED_TEMPLATE_STRICT
-                        {
-                            external_rels.push((
-                                sr_path.clone(),
-                                srel.rel_type.clone(),
-                                srel.target.clone(),
-                            ));
-                        }
-                    }
-                    rels_files.insert(sr_path, sr);
-                }
-            } else if is_word_story_rel(rt) {
-                word_story_parts.push(actual);
-            } else if rt == REL_WORKSHEET_TRANSITIONAL || rt == REL_WORKSHEET_STRICT {
-                excel_sheets.push(actual);
-            } else if rt == REL_SLIDE_TRANSITIONAL || rt == REL_SLIDE_STRICT {
-                ppt_slides.push(actual);
-            } else if is_comment_or_author_rel(rt) {
-                if rt == parts::REL_PEOPLE {
-                    people_part = Some(actual.clone());
-                }
-                comment_and_author_parts.push(actual);
-            } else if rt == REL_CUSTOM_XML_TRANSITIONAL || rt == REL_CUSTOM_XML_STRICT {
-                let item = inspect_custom_xml_item(archive, validated, budget, &actual)?;
-                custom_xml_items.push(item);
-            } else if rt == REL_PRINTER_SETTINGS_TRANSITIONAL || rt == REL_PRINTER_SETTINGS_STRICT {
-                printer_settings_parts.push(actual);
-            } else if rt == REL_PIVOT_CACHE_DEF_TRANSITIONAL || rt == REL_PIVOT_CACHE_DEF_STRICT {
-                pivot_cache_parts.push(actual);
-            } else if rt == REL_EXTERNAL_LINK_TRANSITIONAL || rt == REL_EXTERNAL_LINK_STRICT {
-                external_link_parts.push(actual);
-            } else if rt == REL_EMBEDDED_PACKAGE_TRANSITIONAL
-                || rt == REL_EMBEDDED_PACKAGE_STRICT
-                || rt == REL_OLE_OBJECT_TRANSITIONAL
-                || rt == REL_OLE_OBJECT_STRICT
+        word_xml_parts.push(main_part.clone());
+        for part in &reachable_in_order {
+            if !part.eq_ignore_ascii_case(&main_part)
+                && is_word_xml_content_type(content_types.content_type_for(part))
             {
-                embedded_parts.push(actual);
-            } else if rt == REL_VBA_PROJECT {
-                has_vba_macros = true;
-            } else if !KNOWN_PASSIVE_RELS.contains(&rt) {
-                unknown_rel_types_set.insert(rt.to_owned());
+                word_xml_parts.push(part.clone());
             }
         }
     }
 
-    // Walk Word secondary story part `.rels` (headers/footers/footnotes/endnotes can carry external links/images)
-    for story_part in word_story_parts.iter().skip(1) {
-        if let Some((rp, rels)) = load_part_rels(archive, validated, budget, story_part)? {
-            for rel in &rels.items {
-                if rel.is_external() {
-                    external_rels.push((rp.clone(), rel.rel_type.clone(), rel.target.clone()));
-                }
-            }
-            rels_files.insert(rp, rels);
+    // Embedded files and media found by location as well, even when no relationship reaches them.
+    for entry in &validated.entries {
+        let lower = entry.name.to_ascii_lowercase();
+        if lower.contains("/embeddings/") && !lower.ends_with('/') {
+            embedded_parts.push(entry.name.clone());
         }
     }
-
-    // Walk Excel worksheet `.rels` for comments, threadedComments, VML drawings, printerSettings, external links
-    for sheet in &excel_sheets {
-        if let Some((rp, rels)) = load_part_rels(archive, validated, budget, sheet)? {
-            for rel in &rels.items {
-                if rel.is_external() {
-                    external_rels.push((rp.clone(), rel.rel_type.clone(), rel.target.clone()));
-                    continue;
-                }
-                let Some(resolved) = resolve_target(sheet, &rel.target) else {
-                    continue;
-                };
-                let Some(actual) = validated.find_entry(&resolved).map(|e| e.name.clone()) else {
-                    continue;
-                };
-                let rt = rel.rel_type.as_str();
-                if is_comment_or_author_rel(rt) {
-                    comment_and_author_parts.push(actual);
-                } else if rt == REL_VML_DRAWING_TRANSITIONAL || rt == REL_VML_DRAWING_STRICT {
-                    excel_sheet_vmls.push((sheet.clone(), rel.id.clone(), actual));
-                } else if rt == REL_PRINTER_SETTINGS_TRANSITIONAL
-                    || rt == REL_PRINTER_SETTINGS_STRICT
-                {
-                    printer_settings_parts.push(actual);
-                } else if rt == REL_EMBEDDED_PACKAGE_TRANSITIONAL
-                    || rt == REL_EMBEDDED_PACKAGE_STRICT
-                    || rt == REL_OLE_OBJECT_TRANSITIONAL
-                    || rt == REL_OLE_OBJECT_STRICT
-                {
-                    embedded_parts.push(actual);
-                } else if !KNOWN_PASSIVE_RELS.contains(&rt) {
-                    unknown_rel_types_set.insert(rt.to_owned());
-                }
-            }
-            rels_files.insert(rp, rels);
-        }
-    }
-
-    // Walk PowerPoint slide `.rels` for modern & legacy comments, speaker notes, embedded workbooks
-    for slide in &ppt_slides {
-        if let Some((rp, rels)) = load_part_rels(archive, validated, budget, slide)? {
-            for rel in &rels.items {
-                if rel.is_external() {
-                    external_rels.push((rp.clone(), rel.rel_type.clone(), rel.target.clone()));
-                    continue;
-                }
-                let Some(resolved) = resolve_target(slide, &rel.target) else {
-                    continue;
-                };
-                let Some(actual) = validated.find_entry(&resolved).map(|e| e.name.clone()) else {
-                    continue;
-                };
-                let rt = rel.rel_type.as_str();
-                if is_comment_or_author_rel(rt) {
-                    comment_and_author_parts.push(actual);
-                } else if rt == REL_NOTES_SLIDE_TRANSITIONAL || rt == REL_NOTES_SLIDE_STRICT {
-                    ppt_notes_slides.push(actual);
-                } else if rt == REL_EMBEDDED_PACKAGE_TRANSITIONAL
-                    || rt == REL_EMBEDDED_PACKAGE_STRICT
-                    || rt == REL_OLE_OBJECT_TRANSITIONAL
-                    || rt == REL_OLE_OBJECT_STRICT
-                {
-                    embedded_parts.push(actual);
-                } else if !KNOWN_PASSIVE_RELS.contains(&rt) {
-                    unknown_rel_types_set.insert(rt.to_owned());
-                }
-            }
-            rels_files.insert(rp, rels);
-        }
-    }
-
-    // Collect embedded media entries (`*/media/*`) without inflating them (O7).
     let media_parts: Vec<String> = validated
         .entries
         .iter()
@@ -1013,13 +1147,35 @@ fn discover_graph<R: Read + Seek>(
         .map(|e| e.name.clone())
         .collect();
 
-    // Deduplicate lists cleanly.
+    let unreferenced_parts: Vec<String> = validated
+        .entries
+        .iter()
+        .filter(|e| {
+            let lower = e.name.to_ascii_lowercase();
+            if lower.ends_with('/')
+                || lower == "[content_types].xml"
+                || lower == "_rels/.rels"
+                || reachable_lower.contains(&lower)
+            {
+                return false;
+            }
+            if lower.ends_with(".rels")
+                && (lower.starts_with("_rels/") || lower.contains("/_rels/"))
+            {
+                return !reachable_lower.contains(&source_part_for_rels(&lower));
+            }
+            true
+        })
+        .map(|e| e.name.clone())
+        .collect();
+
     dedup_preserve_order(&mut comment_and_author_parts);
     dedup_preserve_order(&mut printer_settings_parts);
     dedup_preserve_order(&mut pivot_cache_parts);
     dedup_preserve_order(&mut external_link_parts);
     dedup_preserve_order(&mut embedded_parts);
     dedup_preserve_order(&mut ppt_notes_slides);
+    dedup_preserve_order(&mut vba_parts);
 
     let mut unknown_rel_types: Vec<String> = unknown_rel_types_set.into_iter().collect();
     unknown_rel_types.sort();
@@ -1032,8 +1188,8 @@ fn discover_graph<R: Read + Seek>(
         app_part,
         custom_part,
         thumbnail_parts,
-        settings_part,
-        word_story_parts,
+        word_xml_parts,
+        excel_sheets,
         ppt_notes_slides,
         comment_and_author_parts,
         people_part,
@@ -1046,10 +1202,36 @@ fn discover_graph<R: Read + Seek>(
         external_link_parts,
         embedded_parts,
         media_parts,
-        has_vba_macros,
+        vba_parts,
         has_label_info_part,
         unknown_rel_types,
         content_types,
+        edges,
+        reachable_lower,
+        unreferenced_parts,
+    })
+}
+
+/// True for relationship types the engine knows and treats as ordinary document structure.
+/// Strict OOXML types are compared under their Transitional name.
+fn is_known_rel_type(rel_type: &str) -> bool {
+    if KNOWN_PASSIVE_RELS.contains(&rel_type) {
+        return true;
+    }
+    rel_type
+        .strip_prefix(REL_PREFIX_STRICT)
+        .is_some_and(|local| {
+            let transitional = format!("{REL_PREFIX_TRANSITIONAL}{local}");
+            KNOWN_PASSIVE_RELS.contains(&transitional.as_str())
+        })
+}
+
+/// True for WordprocessingML XML content types (document, header, footer, notes, comments, styles,
+/// settings, numbering, glossary...).
+fn is_word_xml_content_type(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|ct| {
+        let ct = ct.to_ascii_lowercase();
+        ct.ends_with("+xml") && (ct.contains("wordprocessingml") || ct.contains("ms-word"))
     })
 }
 
@@ -1078,9 +1260,7 @@ fn inspect_custom_xml_item<R: Read + Seek>(
     let bytes = read_entry_bounded(archive, item_part, budget, MAX_XML_PART_BYTES)?;
     let class = classify_custom_xml(&bytes)?;
     let mut props_part = None;
-    let mut rels_part = None;
-    if let Some((rp, rels)) = load_part_rels(archive, validated, budget, item_part)? {
-        rels_part = Some(rp);
+    if let Some((_, rels)) = load_part_rels(archive, validated, budget, item_part)? {
         for rel in &rels.items {
             if !rel.is_external()
                 && (rel.rel_type == REL_CUSTOM_XML_PROPS_TRANSITIONAL
@@ -1095,7 +1275,6 @@ fn inspect_custom_xml_item<R: Read + Seek>(
     Ok(CustomXmlPart {
         item_part: item_part.to_owned(),
         props_part,
-        rels_part,
         class,
     })
 }
@@ -1155,11 +1334,31 @@ fn collect_property_findings(
                         .to_owned(),
             });
         }
+        if a.hyperlink_base
+            .as_deref()
+            .is_some_and(|h| !h.trim().is_empty())
+        {
+            findings.push(OoxmlFinding {
+                id: "ooxml_hyperlink_base",
+                severity: PrivacySeverity::Medium,
+                action: FindingAction::Removable,
+                location: "docProps/app.xml".to_owned(),
+                title: "Hyperlink base address recorded".to_owned(),
+                explanation: "Extended properties store a base address for relative links. It can reveal a server, network share or folder path."
+                    .to_owned(),
+            });
+        }
     }
     if let Some(cu) = custom
         && !cu.properties.is_empty()
     {
-        if cu.has_sensitivity_labels() {
+        let has_labels = cu.has_sensitivity_labels();
+        let other_count = cu
+            .properties
+            .iter()
+            .filter(|p| !p.is_sensitivity_label)
+            .count();
+        if has_labels {
             findings.push(OoxmlFinding {
                 id: "ooxml_sensitivity_label_custom_props",
                 severity: PrivacySeverity::Medium,
@@ -1169,16 +1368,25 @@ fn collect_property_findings(
                 explanation: "docProps/custom.xml contains MSIP_Label_* classification metadata. MetaForge does not auto-remove sensitivity labels because doing so can violate organisational policy."
                     .to_owned(),
             });
-        } else {
+        }
+        if other_count > 0 {
             findings.push(OoxmlFinding {
                 id: "ooxml_custom_properties",
                 severity: PrivacySeverity::Medium,
-                action: FindingAction::Removable,
+                action: if has_labels {
+                    FindingAction::DetectedOnly
+                } else {
+                    FindingAction::Removable
+                },
                 location: "docProps/custom.xml".to_owned(),
-                title: format!("{} custom document property(ies)", cu.properties.len()),
-                explanation:
+                title: format!("{other_count} custom document property(ies)"),
+                explanation: if has_labels {
+                    "Custom properties can hold internal workflow IDs, client codes, or reviewer notes. They are kept because the same part holds a sensitivity label, which MetaForge does not remove."
+                        .to_owned()
+                } else {
                     "Custom properties can hold internal workflow IDs, client codes, or reviewer notes."
-                        .to_owned(),
+                        .to_owned()
+                },
             });
         }
     }
@@ -1237,36 +1445,36 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
         }
     }
 
-    // Word story & settings scans
+    // Word part scans (body, headers, footers, notes, comments, styles, settings, glossary...)
     if graph.kind == OoxmlKind::Docx || graph.kind == OoxmlKind::MacroEnabledDoc {
-        let mut total_rsids = 0usize;
+        let mut id_parts = Vec::new();
+        let mut field_parts = Vec::new();
         let mut all_fields: HashSet<String> = HashSet::new();
-        for part in &graph.word_story_parts {
+        for part in &graph.word_xml_parts {
             let bytes = read_entry_bounded(archive, part, budget, MAX_XML_PART_BYTES)?;
-            let sig = scan_word_story(&bytes)?;
-            total_rsids += sig.rsid_attr_count;
-            if sig.tracked_change_count > 0 || sig.deleted_text_count > 0 {
-                tracked_changes.revision_count += sig.tracked_change_count;
+            let sig = scan_word_part(&bytes)?;
+            if sig.has_rsids() || sig.doc_id_count > 0 {
+                id_parts.push(part.clone());
+            }
+            let changes = sig.tracked_changes();
+            if changes > 0 || sig.deleted_text_count > 0 {
+                tracked_changes.revision_count += changes;
                 tracked_changes.deleted_text_count += sig.deleted_text_count;
                 tracked_changes.parts.push(part.clone());
+            }
+            if !sig.sensitive_fields.is_empty() {
+                field_parts.push(part.clone());
             }
             for f in sig.sensitive_fields {
                 all_fields.insert(f);
             }
         }
-        let settings_sig = match &graph.settings_part {
-            Some(s) => {
-                let bytes = read_entry_bounded(archive, s, budget, MAX_XML_PART_BYTES)?;
-                scan_word_settings(&bytes)?
-            }
-            None => story::WordSettingsSignals::default(),
-        };
-        if total_rsids > 0 || settings_sig.has_rsids || settings_sig.has_doc_id {
+        if !id_parts.is_empty() {
             findings.push(OoxmlFinding {
                 id: "ooxml_rsids_and_doc_ids",
                 severity: PrivacySeverity::Medium,
                 action: FindingAction::Removable,
-                location: "word/document.xml, word/settings.xml".to_owned(),
+                location: id_parts.join(", "),
                 title: "Revision session IDs (rsid) or document IDs present".to_owned(),
                 explanation: "Word embeds random editing-session identifiers (w:rsid* / w14:docId / w15:docId) that can link derived documents together."
                     .to_owned(),
@@ -1282,7 +1490,7 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
                     "{} tracked change(s) ({} deleted text segment(s))",
                     tracked_changes.revision_count, tracked_changes.deleted_text_count
                 ),
-                explanation: "Tracked changes retain author names, dates, and deleted text (w:delText). Accept or reject them in Word before sharing; MetaForge blocks cleaning unless you explicitly override to anonymise authors only."
+                explanation: "Tracked changes keep reviewer names, dates and deleted text. Accept or reject them in Word before sharing. MetaForge will not clean this document unless you choose to replace reviewer names and dates; the changes themselves stay."
                     .to_owned(),
             });
         }
@@ -1293,7 +1501,7 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
                 id: "ooxml_cached_fields",
                 severity: PrivacySeverity::Medium,
                 action: FindingAction::DetectedOnly,
-                location: "word/document.xml".to_owned(),
+                location: field_parts.join(", "),
                 title: format!("Cached metadata fields in body ({})", list.join(", ")),
                 explanation: "Document body contains Word fields that may display cached author or file-path text even after properties are cleared."
                     .to_owned(),
@@ -1486,14 +1694,54 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
                 .to_owned(),
         });
     }
-    if graph.has_vba_macros {
+    if !graph.vba_parts.is_empty() {
         findings.push(OoxmlFinding {
             id: "ooxml_vba_macros",
             severity: PrivacySeverity::Medium,
             action: FindingAction::DetectedOnly,
-            location: "vbaProject.bin".to_owned(),
+            location: graph.vba_parts.join(", "),
             title: "VBA macro project present".to_owned(),
-            explanation: "Macro-enabled packages are inspect-only in v1.".to_owned(),
+            explanation: "This file contains macros. MetaForge can show the metadata of files with macros but does not change them."
+                .to_owned(),
+        });
+    }
+    if !graph.unreferenced_parts.is_empty() {
+        const SHOWN: usize = 10;
+        let mut location = graph
+            .unreferenced_parts
+            .iter()
+            .take(SHOWN)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if graph.unreferenced_parts.len() > SHOWN {
+            location.push_str(&format!(
+                " and {} more",
+                graph.unreferenced_parts.len() - SHOWN
+            ));
+        }
+        findings.push(OoxmlFinding {
+            id: "ooxml_unreferenced_parts",
+            severity: PrivacySeverity::Medium,
+            action: FindingAction::Removable,
+            location,
+            title: format!(
+                "{} file(s) inside the package that the document does not use",
+                graph.unreferenced_parts.len()
+            ),
+            explanation: "Nothing in the document refers to these files, so Office never shows them, but they can still hold old content or metadata. Corporate Clean removes them."
+                .to_owned(),
+        });
+    }
+    if validated.has_zip_comments() {
+        findings.push(OoxmlFinding {
+            id: "ooxml_zip_comments",
+            severity: PrivacySeverity::Low,
+            action: FindingAction::Removable,
+            location: "ZIP container".to_owned(),
+            title: "Comments stored in the ZIP container".to_owned(),
+            explanation: "The file's ZIP container carries comment text outside the document content. Normalising archive timestamps removes it."
+                .to_owned(),
         });
     }
     if !validated.archive_timestamps.all_office_1980 {

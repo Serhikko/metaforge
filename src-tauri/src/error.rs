@@ -80,9 +80,11 @@ pub enum AppError {
     SessionFull(usize),
     #[error("This file is not a well-formed Office file and cannot be processed safely.")]
     MalformedPackage,
-    #[error("This archive exceeds MetaForge's safety size or entry limits and cannot be opened.")]
+    #[error("This file is too large or has too many internal parts to open safely.")]
     ArchiveLimitExceeded,
-    #[error("This file matches more than one file format header and cannot be processed safely.")]
+    #[error(
+        "This file looks like two different kinds of file at once, so MetaForge will not process it."
+    )]
     PolyglotFile,
     #[error("{0}")]
     UnsupportedFormat(String),

@@ -12,14 +12,14 @@ use std::time::{Duration, UNIX_EPOCH};
 use metaforge_lib::engines::ooxml::container::{
     InflationBudget, read_entry_bounded, validate_zip_container,
 };
-use metaforge_lib::engines::ooxml::detect::{FindingAction, coverage_matrix_for};
+use metaforge_lib::engines::ooxml::detect::{FindingAction, OoxmlFinding, coverage_matrix_for};
 use metaforge_lib::engines::ooxml::ole2::Ole2Kind;
 use metaforge_lib::engines::ooxml::parts::{OoxmlKind, OoxmlSupport};
 use metaforge_lib::engines::ooxml::presets::{FieldEdit, OoxmlEditRequest};
 use metaforge_lib::engines::ooxml::w3cdtf::{OoxmlDate, W3cdtfPrecision};
 use metaforge_lib::engines::ooxml::{
-    inspect_ooxml_path, inspect_ooxml_reader, rewrite_ooxml_stream, save_ooxml_edit,
-    verify_ooxml_staged,
+    OoxmlInspectReport, inspect_ooxml_path, inspect_ooxml_reader, rewrite_ooxml_stream,
+    save_ooxml_edit, verify_ooxml_staged,
 };
 use metaforge_lib::engines::timestamps::precision::TimestampProducer;
 use metaforge_lib::engines::timestamps::read_os_timestamps;
@@ -414,6 +414,21 @@ fn inspects_real_microsoft_365_fixtures_with_accurate_findings_and_coverage() {
     assert!(p_ids.contains(&"ooxml_thumbnail"));
     assert!(p_ids.contains(&"ooxml_ppt_speaker_notes"));
     assert!(p_ids.contains(&"ooxml_custom_properties"));
+
+    // Walking every relationship at any depth must not report Office's own parts as unused or
+    // their relationships as unknown.
+    for rep in [&w, &wt, &x, &p] {
+        let unused = rep
+            .findings
+            .iter()
+            .find(|f| f.id == "ooxml_unreferenced_parts");
+        assert!(unused.is_none(), "{unused:?}");
+        assert!(
+            rep.unknown_relationship_types.is_empty(),
+            "{:?}",
+            rep.unknown_relationship_types
+        );
+    }
 }
 
 #[test]
@@ -1424,18 +1439,82 @@ fn checked_in_fixtures_contain_no_personal_data_leaks() {
                 "local user path leaked in {:?}::{name}",
                 path.file_name()
             );
-            for real_provider in [
-                "providerid=\"ad\"",
-                "providerid=\"liveid\"",
-                "providerid=\"orgid\"",
-                "providerid=\"msa\"",
-                "providerid=\"aad\"",
-            ] {
+            // Account details: only the synthetic provider (or Office's "None" for local accounts).
+            for (i, _) in lower.match_indices("providerid=\"") {
+                let value = lower[i + "providerid=\"".len()..]
+                    .split('"')
+                    .next()
+                    .unwrap_or_default();
                 assert!(
-                    !lower.contains(real_provider),
-                    "real account providerId leaked in {:?}::{name}",
+                    matches!(value, "syntheticprovider" | "none"),
+                    "non-synthetic account providerId '{value}' in {:?}::{name}",
                     path.file_name()
                 );
+            }
+            for (i, _) in lower.match_indices("userid=\"") {
+                let value = lower[i + "userid=\"".len()..]
+                    .split('"')
+                    .next()
+                    .unwrap_or_default();
+                assert!(
+                    !(value.len() == 16 && value.bytes().all(|b| b.is_ascii_hexdigit())),
+                    "account user ID pattern in {:?}::{name}",
+                    path.file_name()
+                );
+            }
+            for leak in [
+                "windows live",
+                "d.docs.live.net/",
+                "-my.sharepoint.com/personal/",
+            ] {
+                assert!(
+                    !lower.contains(leak),
+                    "account or personal cloud address '{leak}' in {:?}::{name}",
+                    path.file_name()
+                );
+            }
+            for prefix in ["desktop-", "laptop-"] {
+                for (i, _) in lower.match_indices(prefix) {
+                    let rest = &lower[i + prefix.len()..];
+                    let run = rest
+                        .bytes()
+                        .take_while(|b| b.is_ascii_alphanumeric())
+                        .count();
+                    let starts_word = i == 0 || !lower.as_bytes()[i - 1].is_ascii_alphanumeric();
+                    assert!(
+                        !(starts_word && run >= 5),
+                        "Windows computer name pattern in {:?}::{name}",
+                        path.file_name()
+                    );
+                }
+            }
+            for (var, generic) in [
+                (
+                    "USERNAME",
+                    &[
+                        "runneradmin",
+                        "runner",
+                        "administrator",
+                        "admin",
+                        "user",
+                        "containeradministrator",
+                    ][..],
+                ),
+                (
+                    "COMPUTERNAME",
+                    &["localhost", "runner", "buildkitsandbox"][..],
+                ),
+            ] {
+                if let Ok(value) = std::env::var(var) {
+                    let value = value.to_ascii_lowercase();
+                    if value.len() >= 4 && !generic.contains(&value.as_str()) {
+                        assert!(
+                            !lower.contains(&value),
+                            "current {var} found in {:?}::{name}",
+                            path.file_name()
+                        );
+                    }
+                }
             }
             // Any email-like token inside fixtures must use an RFC 2606 synthetic domain.
             for token in text.split(['"', '\'', '<', '>', ' ', '\t', '\r', '\n']) {
@@ -1457,4 +1536,412 @@ fn checked_in_fixtures_contain_no_personal_data_leaks() {
         }
     }
     assert_eq!(archive_count, 4, "expected 4 checked-in OOXML fixtures");
+}
+
+// =================================================================================================
+// 9. Package graph at any depth, cascade removals, unused parts and the verification gate
+// =================================================================================================
+
+const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const PKG_RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+const REL_TYPE_PREFIX: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+
+fn rel(id: &str, kind: &str, target: &str) -> String {
+    format!(r#"<Relationship Id="{id}" Type="{REL_TYPE_PREFIX}{kind}" Target="{target}"/>"#)
+}
+
+fn rels_xml(items: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="{PKG_RELS_NS}">{items}</Relationships>"#
+    )
+}
+
+/// Minimal Word package with `body`, document relationships and content-type overrides; an
+/// `extra` part replaces a base part of the same name.
+fn synthetic_docx(body: &str, doc_rels: &str, overrides: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
+    let content_types = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="dat" ContentType="application/octet-stream"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>{overrides}</Types>"#
+    );
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="{W_NS}"><w:body>{body}</w:body></w:document>"#
+    );
+    let document_rels = rels_xml(doc_rels);
+    let mut entries: Vec<(&str, &[u8])> = vec![
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("word/document.xml", document.as_bytes()),
+        ("word/_rels/document.xml.rels", document_rels.as_bytes()),
+    ];
+    for (name, data) in minimal_docx_parts() {
+        if !entries.iter().any(|(n, _)| *n == name) {
+            entries.push((name, data));
+        }
+    }
+    entries.retain(|(name, _)| !extra.iter().any(|(n, _)| n == name));
+    entries.extend_from_slice(extra);
+    build_zip(&entries, DateTime::default())
+}
+
+/// Rewrites `bytes`, runs the pre-replace verification gate on the output and returns it.
+fn rewrite_and_verify(bytes: &[u8], req: &OoxmlEditRequest) -> Vec<u8> {
+    let (out, inv) =
+        rewrite_ooxml_stream(Cursor::new(bytes), Cursor::new(Vec::new()), req).unwrap();
+    let out = out.into_inner();
+    let dir = temp_dir("verify");
+    let path = dir.join("out.zip");
+    fs::write(&path, &out).unwrap();
+    let verdict = verify_ooxml_staged(&path, &inv);
+    let _ = fs::remove_dir_all(&dir);
+    verdict.unwrap();
+    out
+}
+
+fn inspect_bytes(bytes: &[u8]) -> OoxmlInspectReport {
+    let os_times = read_os_timestamps(&fixture_path("word_sample.docx")).unwrap();
+    inspect_ooxml_reader(&mut Cursor::new(bytes), os_times).unwrap()
+}
+
+fn find_finding<'a>(rep: &'a OoxmlInspectReport, id: &str) -> Option<&'a OoxmlFinding> {
+    rep.findings.iter().find(|f| f.id == id)
+}
+
+fn assert_no_removable_findings(rep: &OoxmlInspectReport) {
+    assert!(
+        rep.findings
+            .iter()
+            .all(|f| f.action != FindingAction::Removable),
+        "removable findings left: {:?}",
+        rep.findings
+    );
+}
+
+#[test]
+fn word_cleanup_reaches_comment_pictures_glossary_styles_and_percent_encoded_targets() {
+    let body = r#"<w:p w:rsidR="00A1B2C3"><w:commentRangeStart w:id="0"/><w:r><w:t>Body text</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r></w:p>"#;
+    let doc_rels = [
+        rel("rId1", "comments", "comments%20one.xml"),
+        rel("rId2", "glossaryDocument", "glossary/document.xml"),
+        rel("rId3", "styles", "styles.xml"),
+    ]
+    .concat();
+    let overrides = r#"<Override PartName="/word/comments%20one.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/><Override PartName="/word/glossary/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.glossary+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>"#;
+    let comments = format!(
+        r#"<w:comments xmlns:w="{W_NS}"><w:comment w:id="0" w:author="Pat Doe" w:date="2026-11-01T10:00:00Z"><w:p><w:r><w:t>Look</w:t></w:r></w:p></w:comment></w:comments>"#
+    );
+    let comment_rels = rels_xml(&rel("rId1", "image", "media/comment.png"));
+    let glossary = format!(
+        r#"<w:glossaryDocument xmlns:w="{W_NS}"><w:docParts><w:docPart><w:docPartBody><w:p><w:ins w:id="1" w:author="Pat Doe" w:date="2026-11-01T10:00:00Z"><w:r><w:t>Saved block</w:t></w:r></w:ins></w:p></w:docPartBody></w:docPart></w:docParts></w:glossaryDocument>"#
+    );
+    let styles = format!(
+        r#"<w:styles xmlns:w="{W_NS}"><w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/><w:rsid w:val="00724716"/></w:style></w:styles>"#
+    );
+    let raw = synthetic_docx(
+        body,
+        &doc_rels,
+        overrides,
+        &[
+            ("word/comments one.xml", comments.as_bytes()),
+            ("word/_rels/comments one.xml.rels", comment_rels.as_bytes()),
+            ("word/media/comment.png", b"synthetic picture"),
+            ("word/glossary/document.xml", glossary.as_bytes()),
+            ("word/styles.xml", styles.as_bytes()),
+        ],
+    );
+
+    let before = inspect_bytes(&raw);
+    assert!(
+        find_finding(&before, "ooxml_comments_or_authors")
+            .unwrap()
+            .location
+            .contains("word/comments one.xml")
+    );
+    assert_eq!(
+        before.tracked_changes.parts,
+        vec!["word/glossary/document.xml".to_owned()]
+    );
+    let id_parts = &find_finding(&before, "ooxml_rsids_and_doc_ids")
+        .unwrap()
+        .location;
+    assert!(id_parts.contains("word/document.xml") && id_parts.contains("word/styles.xml"));
+    assert!(find_finding(&before, "ooxml_unreferenced_parts").is_none());
+
+    // A tracked change in the glossary blocks the clean just like one in the body.
+    let err = rewrite_ooxml_stream(
+        Cursor::new(&raw),
+        Cursor::new(Vec::new()),
+        &OoxmlEditRequest::corporate_clean(false),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, AppError::TrackedChangesPresent { count: 1, .. }),
+        "{err:?}"
+    );
+
+    let out = rewrite_and_verify(&raw, &OoxmlEditRequest::corporate_clean(true));
+    let (names, parts) = read_all_zip_parts(&out);
+    for gone in [
+        "word/comments one.xml",
+        "word/_rels/comments one.xml.rels",
+        "word/media/comment.png",
+    ] {
+        assert!(!names.contains(&gone.to_owned()), "{gone} still present");
+    }
+    let text = |name: &str| String::from_utf8(parts[name].clone()).unwrap();
+    let document = text("word/document.xml");
+    assert!(document.contains("Body text"));
+    assert!(!document.contains("comment"));
+    assert!(!document.contains("rsid"));
+    assert!(!text("word/styles.xml").contains("rsid"));
+    let glossary_out = text("word/glossary/document.xml");
+    assert!(glossary_out.contains(r#"<w:ins w:id="1" w:author="Author">"#));
+    assert!(!glossary_out.contains("Pat Doe"));
+    assert!(!text("[Content_Types].xml").contains("comments"));
+    assert!(!text("word/_rels/document.xml.rels").contains("comments"));
+
+    assert_no_removable_findings(&inspect_bytes(&out));
+}
+
+#[test]
+fn unused_parts_hyperlink_base_and_labelled_custom_properties_are_reported_and_handled() {
+    let body = "<w:p><w:r><w:t>Body</w:t></w:r></w:p>";
+    let custom_override = r#"<Override PartName="/docProps/custom.xml" ContentType="application/vnd.openxmlformats-officedocument.custom-properties+xml"/>"#;
+    let app = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><Application>Synthetic Producer</Application><HyperlinkBase>https://intranet.example.invalid/projects/</HyperlinkBase></Properties>"#;
+    let orphan_custom = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ClientCode"><vt:lpwstr>NW-2026-01</vt:lpwstr></property></Properties>"#;
+
+    // docProps/custom.xml without a package relationship, plus a leftover file nothing uses.
+    let raw = synthetic_docx(
+        body,
+        "",
+        custom_override,
+        &[
+            ("docProps/app.xml", app),
+            ("docProps/custom.xml", orphan_custom),
+            ("[trash]/0001.dat", b"old content"),
+        ],
+    );
+    let before = inspect_bytes(&raw);
+    let unused = find_finding(&before, "ooxml_unreferenced_parts").expect("unused parts reported");
+    assert!(unused.location.contains("docProps/custom.xml"));
+    assert!(unused.location.contains("[trash]/0001.dat"));
+    assert!(find_finding(&before, "ooxml_hyperlink_base").is_some());
+
+    let out = rewrite_and_verify(&raw, &OoxmlEditRequest::corporate_clean(false));
+    let (names, parts) = read_all_zip_parts(&out);
+    assert!(!names.contains(&"docProps/custom.xml".to_owned()));
+    assert!(!names.contains(&"[trash]/0001.dat".to_owned()));
+    assert!(!String::from_utf8_lossy(&parts["[Content_Types].xml"]).contains("custom.xml"));
+    assert!(!String::from_utf8_lossy(&parts["docProps/app.xml"]).contains("HyperlinkBase"));
+    assert_no_removable_findings(&inspect_bytes(&out));
+
+    // A custom.xml that also holds a sensitivity label is kept, and its other properties are
+    // reported as kept rather than silently hidden behind the label finding.
+    let root_rels = rels_xml(&format!(
+        r#"{}<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>{}{}"#,
+        rel("rId1", "officeDocument", "word/document.xml"),
+        rel("rId3", "extended-properties", "docProps/app.xml"),
+        rel("rId4", "custom-properties", "docProps/custom.xml"),
+    ));
+    let labelled = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="MSIP_Label_00000000-0000-0000-0000-000000000000_Enabled"><vt:lpwstr>true</vt:lpwstr></property><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="ClientCode"><vt:lpwstr>NW-2026-01</vt:lpwstr></property></Properties>"#;
+    let raw = synthetic_docx(
+        body,
+        "",
+        custom_override,
+        &[
+            ("_rels/.rels", root_rels.as_bytes()),
+            ("docProps/custom.xml", labelled),
+        ],
+    );
+    let rep = inspect_bytes(&raw);
+    assert!(find_finding(&rep, "ooxml_sensitivity_label_custom_props").is_some());
+    let others = find_finding(&rep, "ooxml_custom_properties").expect("other properties reported");
+    assert_eq!(others.action, FindingAction::DetectedOnly);
+    assert!(others.title.starts_with("1 "), "{}", others.title);
+    let out = rewrite_and_verify(&raw, &OoxmlEditRequest::corporate_clean(false));
+    assert!(
+        read_all_zip_parts(&out)
+            .0
+            .contains(&"docProps/custom.xml".to_owned())
+    );
+}
+
+#[test]
+fn excel_note_drawing_pictures_go_with_the_drawing_and_chart_workbooks_are_found_at_depth() {
+    let ct = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/><Default Extension="png" ContentType="image/png"/><Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/comments1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/><Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/></Types>"#;
+    let root = rels_xml(&rel("rId1", "officeDocument", "xl/workbook.xml"));
+    let workbook_rels = rels_xml(&rel("rId1", "worksheet", "worksheets/sheet1.xml"));
+    let sheet_rels = rels_xml(
+        &[
+            rel("rId1", "vmlDrawing", "../drawings/vmlDrawing1.vml"),
+            rel("rId2", "comments", "../comments1.xml"),
+            rel("rId3", "drawing", "../drawings/drawing1.xml"),
+        ]
+        .concat(),
+    );
+    let vml_rels = rels_xml(&rel("rId1", "image", "../media/image1.png"));
+    let drawing_rels = rels_xml(&rel("rId1", "chart", "../charts/chart1.xml"));
+    let chart_rels = rels_xml(&format!(
+        r#"{}<Relationship Id="rId2" Type="{REL_TYPE_PREFIX}oleObject" Target="file:///C:/Synthetic/Northwind/source.xlsx" TargetMode="External"/>"#,
+        rel(
+            "rId1",
+            "package",
+            "../embeddings/Microsoft_Excel_Worksheet.xlsx"
+        ),
+    ));
+    let raw = build_zip(
+        &[
+            ("[Content_Types].xml", ct),
+            ("_rels/.rels", root.as_bytes()),
+            (
+                "xl/workbook.xml",
+                br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            ),
+            ("xl/_rels/workbook.xml.rels", workbook_rels.as_bytes()),
+            (
+                "xl/worksheets/sheet1.xml",
+                br#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData/><drawing r:id="rId3"/><legacyDrawing r:id="rId1"/></worksheet>"#,
+            ),
+            ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
+            (
+                "xl/comments1.xml",
+                br#"<?xml version="1.0"?><comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>Alex Mercer</author></authors><commentList/></comments>"#,
+            ),
+            (
+                "xl/drawings/vmlDrawing1.vml",
+                br##"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:x="urn:schemas-microsoft-com:office:excel"><v:shape id="_x0000_s1025" type="#_x0000_t202"><x:ClientData ObjectType="Note"><x:Row>1</x:Row></x:ClientData></v:shape></xml>"##,
+            ),
+            ("xl/drawings/_rels/vmlDrawing1.vml.rels", vml_rels.as_bytes()),
+            ("xl/media/image1.png", b"synthetic picture"),
+            (
+                "xl/drawings/drawing1.xml",
+                br#"<?xml version="1.0"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"/>"#,
+            ),
+            ("xl/drawings/_rels/drawing1.xml.rels", drawing_rels.as_bytes()),
+            (
+                "xl/charts/chart1.xml",
+                br#"<?xml version="1.0"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>"#,
+            ),
+            ("xl/charts/_rels/chart1.xml.rels", chart_rels.as_bytes()),
+            ("xl/embeddings/Microsoft_Excel_Worksheet.xlsx", b"synthetic workbook"),
+        ],
+        DateTime::default(),
+    );
+
+    let before = inspect_bytes(&raw);
+    assert!(
+        find_finding(&before, "ooxml_embedded_objects")
+            .unwrap()
+            .location
+            .contains("xl/embeddings/Microsoft_Excel_Worksheet.xlsx")
+    );
+    assert!(
+        find_finding(&before, "ooxml_external_relationships")
+            .unwrap()
+            .location
+            .contains("xl/charts/_rels/chart1.xml.rels")
+    );
+    assert!(find_finding(&before, "ooxml_unreferenced_parts").is_none());
+    assert!(before.unknown_relationship_types.is_empty());
+
+    let out = rewrite_and_verify(&raw, &OoxmlEditRequest::corporate_clean(false));
+    let (names, parts) = read_all_zip_parts(&out);
+    for gone in [
+        "xl/comments1.xml",
+        "xl/drawings/vmlDrawing1.vml",
+        "xl/drawings/_rels/vmlDrawing1.vml.rels",
+        "xl/media/image1.png",
+    ] {
+        assert!(!names.contains(&gone.to_owned()), "{gone} still present");
+    }
+    for kept in [
+        "xl/drawings/drawing1.xml",
+        "xl/charts/chart1.xml",
+        "xl/embeddings/Microsoft_Excel_Worksheet.xlsx",
+    ] {
+        assert!(names.contains(&kept.to_owned()), "{kept} was removed");
+    }
+    let sheet = String::from_utf8_lossy(&parts["xl/worksheets/sheet1.xml"]).into_owned();
+    assert!(!sheet.contains("legacyDrawing"));
+    assert!(sheet.contains(r#"<drawing r:id="rId3"/>"#));
+}
+
+#[test]
+fn verify_gate_rejects_outputs_that_undo_the_requested_cleanup() {
+    let orig = read_fixture("word_sample.docx");
+    let (out, inv) = rewrite_ooxml_stream(
+        Cursor::new(&orig),
+        Cursor::new(Vec::new()),
+        &OoxmlEditRequest::corporate_clean(false),
+    )
+    .unwrap();
+    let out = out.into_inner();
+    let (order, parts) = read_all_zip_parts(&out);
+    let dir = temp_dir("tamper");
+    let repack_and_verify = |label: &str, replace: &[(&str, Vec<u8>)]| {
+        let entries: Vec<(&str, &[u8])> = order
+            .iter()
+            .map(|name| {
+                let data = replace
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map_or(parts[name].as_slice(), |(_, d)| d.as_slice());
+                (name.as_str(), data)
+            })
+            .collect();
+        let path = dir.join(format!("{label}.docx"));
+        fs::write(&path, build_zip(&entries, DateTime::default())).unwrap();
+        verify_ooxml_staged(&path, &inv)
+    };
+
+    // Control: the same parts repacked as Office stores them pass.
+    repack_and_verify("control", &[]).unwrap();
+
+    let document = String::from_utf8(parts["word/document.xml"].clone()).unwrap();
+    let with_rsid = document.replacen("<w:body>", r#"<w:body><w:p w:rsidR="00ABCDEF"/>"#, 1);
+    assert_ne!(with_rsid, document);
+    assert!(matches!(
+        repack_and_verify("rsid", &[("word/document.xml", with_rsid.into_bytes())]),
+        Err(AppError::VerificationFailed)
+    ));
+
+    let undeclared_prefix = document.replacen("<w:body>", "<w:body><zz:tag/>", 1);
+    assert!(matches!(
+        repack_and_verify(
+            "prefix",
+            &[("word/document.xml", undeclared_prefix.into_bytes())]
+        ),
+        Err(AppError::VerificationFailed)
+    ));
+
+    let original_core = read_all_zip_parts(&orig).1["docProps/core.xml"].clone();
+    assert!(matches!(
+        repack_and_verify("core", &[("docProps/core.xml", original_core)]),
+        Err(AppError::VerificationFailed)
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn streamed_zip_with_data_descriptors_is_inspected_cleaned_and_verified() {
+    let orig = read_fixture("word_sample.docx");
+    let (order, parts) = read_all_zip_parts(&orig);
+    let mut writer = ZipWriter::new_stream(Vec::new());
+    let opts = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .last_modified_time(DateTime::default());
+    for name in &order {
+        writer.start_file(name.as_str(), opts).unwrap();
+        writer.write_all(&parts[name]).unwrap();
+    }
+    let streamed = writer.finish().unwrap().into_inner();
+    assert_ne!(streamed[6] & 0x08, 0, "entries must use data descriptors");
+
+    let rep = inspect_bytes(&streamed);
+    assert_eq!(rep.kind, OoxmlKind::Docx);
+    assert!(rep.core.as_ref().unwrap().creator.is_some());
+
+    let out = rewrite_and_verify(&streamed, &OoxmlEditRequest::corporate_clean(false));
+    let cleaned = inspect_bytes(&out);
+    assert_eq!(cleaned.core.as_ref().unwrap().creator, None);
+    assert_no_removable_findings(&cleaned);
 }

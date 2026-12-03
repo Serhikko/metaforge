@@ -1,16 +1,18 @@
-//! Streaming `quick-xml` `NsReader` -> `Writer` story-part transforms and scanners
-//! (ADR-011, T2 #2, O5, O8, O9, O10, O11).
+//! Streaming `quick-xml` `NsReader` scanners and byte-splicing transforms for story and settings
+//! parts (ADR-011, T2 #2, O5, O8, O9, O10, O11).
 //!
 //! Matches elements and attributes strictly by `(namespace URI, local name)` across both
-//! Transitional and Strict OOXML namespaces. Untouched events pass through verbatim so a no-op
-//! streaming pass produces byte-identical output.
+//! Transitional and Strict OOXML namespaces. Transforms never re-serialise the document: they read
+//! events only to find byte ranges and then copy the original bytes, replacing or dropping just
+//! those ranges ([`Splicer`]). Untouched bytes are therefore identical, a part with nothing to change
+//! reports [`TransformOutcome::Unchanged`], and memory stays about one copy of the part however many
+//! elements it holds (no per-event buffering).
 
 use std::collections::HashSet;
-use std::io::Cursor;
 
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{QName, ResolveResult};
-use quick_xml::{NsReader, Writer, XmlVersion};
+use quick_xml::{NsReader, XmlVersion};
 
 use super::xml_guard::validate_and_decode_xml;
 use crate::error::AppError;
@@ -38,7 +40,10 @@ pub const NS_R_STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/relatio
 pub const NS_VML: &str = "urn:schemas-microsoft-com:vml";
 pub const NS_VML_EXCEL: &str = "urn:schemas-microsoft-com:office:excel";
 
-/// WordprocessingML revision elements that carry `w:author` / `w:date` (O10).
+/// WordprocessingML revision elements counted as tracked changes (O10). Move ranges
+/// (`moveFromRangeStart` / `moveToRangeStart`) are not counted separately so one move is not
+/// reported several times, but their `w:author` / `w:date` are detected and anonymised like every
+/// other Word element that carries them (see [`WordPartSignals::revision_identity_count`]).
 const WORD_REVISION_ELEMENTS: &[&str] = &[
     "ins",
     "del",
@@ -61,11 +66,21 @@ const WORD_REVISION_ELEMENTS: &[&str] = &[
     "cellMerge",
 ];
 
+/// Word elements whose only job is to record editing-session ids (`w:rsid` in style definitions,
+/// the `w:rsids` table and its `w:rsidRoot` in settings).
+const WORD_RSID_ELEMENTS: &[&str] = &["rsid", "rsids", "rsidRoot"];
+
+/// Comment anchors left in story parts when comments are removed (O8).
+const WORD_COMMENT_ANCHORS: &[&str] = &["commentRangeStart", "commentRangeEnd", "commentReference"];
+
+/// Value written in place of every tracked-change author when the owner chooses to anonymise.
+pub const ANONYMISED_AUTHOR: &str = "Author";
+
 /// Cached Word field instructions that commonly embed author/path metadata in document body text (O5).
 const SENSITIVE_FIELD_KEYWORDS: &[&str] =
     &["AUTHOR", "FILENAME", "USERNAME", "USERINITIALS", "SAVEDBY"];
 
-/// Result of a streaming story-part pass.
+/// Result of a streaming part pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransformOutcome {
     /// Zero mutations were needed; caller should copy the original ZIP entry raw.
@@ -75,31 +90,251 @@ pub enum TransformOutcome {
 }
 
 // =================================================================================================
-// Word story parts (document.xml, header*.xml, footer*.xml, footnotes.xml, endnotes.xml)
+// Byte splicing
 // =================================================================================================
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WordStoryTransformOptions {
+/// Builds a rewritten part from the original bytes plus non-overlapping edits supplied in document
+/// order. Bytes between edits are copied lazily, so a [`Checkpoint`] can be rolled back cheaply
+/// (used to drop a whole run or wrapper once its end shows it holds nothing worth keeping).
+struct Splicer<'a> {
+    src: &'a [u8],
+    out: Vec<u8>,
+    copied: usize,
+    edits: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Checkpoint {
+    out_len: usize,
+    copied: usize,
+    edits: usize,
+}
+
+impl<'a> Splicer<'a> {
+    fn new(src: &'a [u8]) -> Self {
+        Self {
+            src,
+            out: Vec::new(),
+            copied: 0,
+            edits: 0,
+        }
+    }
+
+    fn replace(&mut self, start: usize, end: usize, with: &[u8]) -> Result<(), AppError> {
+        let gap = self.src.get(self.copied..start).ok_or(AppError::Internal)?;
+        if end < start || end > self.src.len() {
+            return Err(AppError::Internal);
+        }
+        if self.out.capacity() == 0 {
+            self.out.reserve(self.src.len());
+        }
+        self.out.extend_from_slice(gap);
+        self.out.extend_from_slice(with);
+        self.copied = end;
+        self.edits += 1;
+        Ok(())
+    }
+
+    fn remove(&mut self, start: usize, end: usize) -> Result<(), AppError> {
+        self.replace(start, end, &[])
+    }
+
+    fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            out_len: self.out.len(),
+            copied: self.copied,
+            edits: self.edits,
+        }
+    }
+
+    fn rollback(&mut self, cp: Checkpoint) {
+        self.out.truncate(cp.out_len);
+        self.copied = cp.copied;
+        self.edits = cp.edits;
+    }
+
+    fn finish(mut self) -> Result<TransformOutcome, AppError> {
+        if self.edits == 0 {
+            return Ok(TransformOutcome::Unchanged);
+        }
+        let tail = self.src.get(self.copied..).ok_or(AppError::Internal)?;
+        self.out.extend_from_slice(tail);
+        Ok(TransformOutcome::Modified(self.out))
+    }
+}
+
+fn reader_pos(reader: &NsReader<&[u8]>) -> Result<usize, AppError> {
+    usize::try_from(reader.buffer_position()).map_err(|_| AppError::Internal)
+}
+
+/// Namespace of a start, empty or end tag, resolved after the read (the same bindings
+/// `read_resolved_event_into` would use) so the reader stays free for position queries.
+fn resolve_event_ns<'r>(reader: &'r NsReader<&[u8]>, event: &Event<'_>) -> ResolveResult<'r> {
+    match event {
+        Event::Start(e) | Event::Empty(e) => reader.resolver().resolve_element(e.name()).0,
+        Event::End(e) => reader.resolver().resolve_element(e.name()).0,
+        _ => ResolveResult::Unbound,
+    }
+}
+
+/// Tracks an element being dropped together with everything inside it.
+#[derive(Default)]
+struct SkipState {
+    start: usize,
+    depth: usize,
+}
+
+impl SkipState {
+    fn active(&self) -> bool {
+        self.depth > 0
+    }
+
+    /// Starts dropping an element. Empty elements are removed at once.
+    fn begin(
+        &mut self,
+        sp: &mut Splicer<'_>,
+        start: usize,
+        end: usize,
+        is_empty: bool,
+    ) -> Result<(), AppError> {
+        if is_empty {
+            sp.remove(start, end)
+        } else {
+            self.start = start;
+            self.depth = 1;
+            Ok(())
+        }
+    }
+
+    /// Feeds an event while skipping; removes the whole element once its end tag is reached.
+    fn feed(
+        &mut self,
+        sp: &mut Splicer<'_>,
+        event: &Event<'_>,
+        end: usize,
+    ) -> Result<(), AppError> {
+        match event {
+            Event::Start(_) => self.depth += 1,
+            Event::End(_) => {
+                self.depth -= 1;
+                if self.depth == 0 {
+                    sp.remove(self.start, end)?;
+                }
+            }
+            Event::Eof => return Err(AppError::MalformedPackage),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Serialises a start tag from `e`, dropping or replacing attributes. Values are copied as written
+/// (they are already escaped); a literal `"` from a single-quoted value is escaped so the rebuilt
+/// double-quoted attribute stays well-formed.
+fn rebuild_start_tag<F>(
+    e: &BytesStart<'_>,
+    is_empty: bool,
+    mut decide: F,
+) -> Result<Vec<u8>, AppError>
+where
+    F: FnMut(QName<'_>) -> AttrAction,
+{
+    let mut tag = String::with_capacity(e.len() + 3);
+    tag.push('<');
+    tag.push_str(e.name().as_ref());
+    for attr in e.attributes() {
+        let attr = attr.map_err(|_| AppError::MalformedPackage)?;
+        let value: &str = match decide(attr.key) {
+            AttrAction::Drop => continue,
+            AttrAction::Keep => &attr.value,
+            AttrAction::Replace(v) => v,
+        };
+        tag.push(' ');
+        tag.push_str(attr.key.as_ref());
+        tag.push_str("=\"");
+        tag.push_str(&value.replace('"', "&quot;"));
+        tag.push('"');
+    }
+    tag.push_str(if is_empty { "/>" } else { ">" });
+    Ok(tag.into_bytes())
+}
+
+enum AttrAction {
+    Keep,
+    Drop,
+    Replace(&'static str),
+}
+
+// =================================================================================================
+// Word parts (document, headers, footers, notes, comments, styles, settings, glossary, ...)
+// =================================================================================================
+
+/// What to remove or anonymise in a WordprocessingML part.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WordPartOptions {
+    /// Drop `w:commentRangeStart`, `w:commentRangeEnd` and `w:commentReference` anywhere (including
+    /// inside text boxes), and drop any run left holding only run properties and the reference.
     pub strip_comment_anchors: bool,
+    /// Drop every `w:rsid*` attribute and the `w:rsid` / `w:rsids` / `w:rsidRoot` elements.
     pub strip_rsids: bool,
-    pub anonymise_tracked_changes: bool,
+    /// Drop `w14:docId` / `w15:docId`.
+    pub strip_doc_ids: bool,
+    /// On every Word element except `w:comment`: set `w:author` to [`ANONYMISED_AUTHOR`] and drop
+    /// `w:date` and `w16du:dateUtc` (covers insertions, deletions, moves and their ranges, property
+    /// changes and table-cell changes).
+    pub anonymise_revisions: bool,
+}
+
+impl WordPartOptions {
+    /// True when at least one clean-up is requested.
+    pub fn any(self) -> bool {
+        self.strip_comment_anchors
+            || self.strip_rsids
+            || self.strip_doc_ids
+            || self.anonymise_revisions
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WordStorySignals {
+pub struct WordPartSignals {
+    /// `w:rsid*` attributes.
     pub rsid_attr_count: usize,
+    /// `w:rsid`, `w:rsids` and `w:rsidRoot` elements.
+    pub rsid_element_count: usize,
+    pub doc_id_count: usize,
     pub comment_anchor_count: usize,
+    /// Revision elements (see [`WORD_REVISION_ELEMENTS`]).
     pub tracked_change_count: usize,
+    /// Word elements other than `w:comment` that still carry a real author name (anything but
+    /// [`ANONYMISED_AUTHOR`]), a `w:date` or a `w16du:dateUtc`.
+    pub revision_identity_count: usize,
     pub deleted_text_count: usize,
     pub sensitive_fields: Vec<String>,
 }
 
-/// Scans a Word story part for rsids, comment anchors, tracked changes, deleted text, and cached fields.
-pub fn scan_word_story(raw: &[u8]) -> Result<WordStorySignals, AppError> {
+impl WordPartSignals {
+    pub fn has_rsids(&self) -> bool {
+        self.rsid_attr_count > 0 || self.rsid_element_count > 0
+    }
+
+    /// Tracked changes as shown to the owner: revision elements, or (when only move ranges or other
+    /// author-carrying elements remain) the number of those.
+    pub fn tracked_changes(&self) -> usize {
+        if self.tracked_change_count > 0 {
+            self.tracked_change_count
+        } else {
+            self.revision_identity_count
+        }
+    }
+}
+
+/// Scans a Word part for rsids, document ids, comment anchors, tracked changes, author identities on
+/// revisions, deleted text, and cached fields.
+pub fn scan_word_part(raw: &[u8]) -> Result<WordPartSignals, AppError> {
     let xml = validate_and_decode_xml(raw)?;
     let mut reader = NsReader::from_reader(xml.as_ref());
     let mut buf = Vec::new();
-    let mut sig = WordStorySignals::default();
+    let mut sig = WordPartSignals::default();
     let mut in_instr_text = false;
     let mut instr_buf = String::new();
     let mut seen_fields: HashSet<String> = HashSet::new();
@@ -112,17 +347,20 @@ pub fn scan_word_story(raw: &[u8]) -> Result<WordStorySignals, AppError> {
         match event {
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let is_empty = matches!(event, Event::Empty(_));
+                if is_doc_id_elem(&ns, e.local_name().as_ref()) {
+                    sig.doc_id_count += 1;
+                }
                 if is_word_ns(&ns) {
                     let local = e.local_name();
                     let local_str = local.as_ref();
-                    if matches!(
-                        local_str,
-                        "commentRangeStart" | "commentRangeEnd" | "commentReference"
-                    ) {
+                    if WORD_COMMENT_ANCHORS.contains(&local_str) {
                         sig.comment_anchor_count += 1;
                     }
                     if WORD_REVISION_ELEMENTS.contains(&local_str) {
                         sig.tracked_change_count += 1;
+                    }
+                    if WORD_RSID_ELEMENTS.contains(&local_str) {
+                        sig.rsid_element_count += 1;
                     }
                     if local_str == "delText" {
                         sig.deleted_text_count += 1;
@@ -144,10 +382,23 @@ pub fn scan_word_story(raw: &[u8]) -> Result<WordStorySignals, AppError> {
                             }
                         }
                     }
-                    for attr in e.attributes().flatten() {
+                    let mut carries_identity = false;
+                    for attr in e.attributes() {
+                        let attr = attr.map_err(|_| AppError::MalformedPackage)?;
                         if attr_is_word_rsid(&reader, attr.key) {
                             sig.rsid_attr_count += 1;
                         }
+                        if local_str != "comment"
+                            && (attr_is_word_local(&reader, attr.key, "date")
+                                || attr_is_w16du_date_utc(&reader, attr.key)
+                                || (attr_is_word_local(&reader, attr.key, "author")
+                                    && attr.value != ANONYMISED_AUTHOR))
+                        {
+                            carries_identity = true;
+                        }
+                    }
+                    if carries_identity {
+                        sig.revision_identity_count += 1;
                     }
                 }
             }
@@ -179,180 +430,177 @@ fn record_sensitive_field(instr: &str, seen: &mut HashSet<String>, out: &mut Vec
     }
 }
 
-/// Streams a Word story part applying requested removals/anonymisations while keeping untouched XML intact.
-pub fn transform_word_story(
-    raw: &[u8],
-    opts: WordStoryTransformOptions,
-) -> Result<TransformOutcome, AppError> {
-    let xml = validate_and_decode_xml(raw)?;
-    let mut reader = NsReader::from_reader(xml.as_ref());
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(xml.len())));
-    let mut buf = Vec::new();
-    let mut modified = false;
-    let mut skip_depth: usize = 0;
+/// An open `<w:r>` whose fate is decided at its end tag.
+struct RunFrame {
+    start: usize,
+    checkpoint: Checkpoint,
+    /// Element depth of the run itself (its direct children are read at this depth).
+    level: usize,
+    had_comment_ref: bool,
+    has_other_content: bool,
+}
 
-    // Buffer a single `<w:r>...</w:r>` run when stripping comment anchors so we can drop a run that
-    // contains ONLY `<w:rPr>` + `<w:commentReference/>`, without ever dropping real text runs.
-    let mut in_run = false;
-    let mut run_depth: usize = 0;
-    let mut run_events: Vec<Event<'static>> = Vec::new();
-    let mut run_had_comment_ref = false;
-    let mut run_has_non_comment_content = false;
+/// Applies [`WordPartOptions`] to one Word part, touching only the affected byte ranges.
+pub fn transform_word_part(
+    raw: &[u8],
+    opts: WordPartOptions,
+) -> Result<TransformOutcome, AppError> {
+    if !opts.any() {
+        return Ok(TransformOutcome::Unchanged);
+    }
+    let xml = validate_and_decode_xml(raw)?;
+    let src = xml.as_ref();
+    let mut reader = NsReader::from_reader(src);
+    let mut buf = Vec::new();
+    let mut sp = Splicer::new(src);
+    let mut skip = SkipState::default();
+    let mut depth: usize = 0;
+    let mut runs: Vec<RunFrame> = Vec::new();
 
     loop {
         buf.clear();
-        let (ns, event) = reader
-            .read_resolved_event_into(&mut buf)
+        let start = reader_pos(&reader)?;
+        let event = reader
+            .read_event_into(&mut buf)
             .map_err(|_| AppError::MalformedPackage)?;
+        let end = reader_pos(&reader)?;
+        let ns = resolve_event_ns(&reader, &event);
 
-        if matches!(event, Event::Eof) {
-            break;
-        }
-
-        if skip_depth > 0 {
-            match event {
-                Event::Start(_) => skip_depth += 1,
-                Event::End(_) => skip_depth -= 1,
-                _ => {}
-            }
+        if skip.active() {
+            skip.feed(&mut sp, &event, end)?;
             continue;
         }
 
-        let is_w = is_word_ns(&ns);
-
-        // Handle `<w:r>` run buffering when stripping comment anchors.
-        if opts.strip_comment_anchors && !in_run {
-            if let Event::Start(ref e) = event
-                && is_w
-                && e.local_name().as_ref() == "r"
-            {
-                in_run = true;
-                run_depth = 1;
-                run_events.clear();
-                run_had_comment_ref = false;
-                run_has_non_comment_content = false;
-                let (ev, changed) = rewrite_word_element(&reader, e, is_w, false, opts)?;
-                if changed {
-                    modified = true;
-                }
-                run_events.push(ev);
-                continue;
-            }
-        } else if in_run {
-            match event {
-                Event::Start(ref e) => {
-                    let local = e.local_name();
-                    if is_w && local.as_ref() == "commentReference" {
-                        run_had_comment_ref = true;
-                        modified = true;
-                        skip_depth = 1;
-                        continue;
-                    }
-                    if run_depth == 1 && !(is_w && local.as_ref() == "rPr") {
-                        run_has_non_comment_content = true;
-                    }
-                    run_depth += 1;
-                    let (ev, changed) = rewrite_word_element(&reader, e, is_w, false, opts)?;
-                    if changed {
-                        modified = true;
-                    }
-                    run_events.push(ev);
-                    continue;
-                }
-                Event::Empty(ref e) => {
-                    let local = e.local_name();
-                    if is_w && local.as_ref() == "commentReference" {
-                        run_had_comment_ref = true;
-                        modified = true;
-                        continue;
-                    }
-                    if run_depth == 1 && !(is_w && local.as_ref() == "rPr") {
-                        run_has_non_comment_content = true;
-                    }
-                    let (ev, changed) = rewrite_word_element(&reader, e, is_w, true, opts)?;
-                    if changed {
-                        modified = true;
-                    }
-                    run_events.push(ev);
-                    continue;
-                }
-                Event::End(e) => {
-                    run_depth -= 1;
-                    run_events.push(Event::End(e.into_owned()));
-                    if run_depth == 0 {
-                        in_run = false;
-                        // Drop the whole `<w:r>` only when it held a commentReference and no real content.
-                        if !(run_had_comment_ref && !run_has_non_comment_content) {
-                            for ev in run_events.drain(..) {
-                                writer.write_event(ev).map_err(|_| AppError::Internal)?;
-                            }
-                        } else {
-                            run_events.clear();
-                        }
-                    }
-                    continue;
-                }
-                other => {
-                    run_events.push(other.into_owned());
-                    continue;
-                }
-            }
-        }
-
         match event {
-            Event::Start(ref e) => {
-                if opts.strip_comment_anchors
-                    && is_w
-                    && matches!(
-                        e.local_name().as_ref(),
-                        "commentRangeStart" | "commentRangeEnd" | "commentReference"
-                    )
+            Event::Eof => break,
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let is_empty = matches!(event, Event::Empty(_));
+                let is_w = is_word_ns(&ns);
+                let local_name = e.local_name();
+                let local = local_name.as_ref();
+
+                // Direct children of the innermost open run decide whether it only held a reference.
+                if let Some(run) = runs.last_mut()
+                    && depth == run.level
                 {
-                    modified = true;
-                    skip_depth = 1;
+                    if is_w && local == "commentReference" {
+                        run.had_comment_ref = true;
+                    } else if !(is_w && local == "rPr") {
+                        run.has_other_content = true;
+                    }
+                }
+
+                let drop_element =
+                    (opts.strip_comment_anchors && is_w && WORD_COMMENT_ANCHORS.contains(&local))
+                        || (opts.strip_rsids && is_w && WORD_RSID_ELEMENTS.contains(&local))
+                        || (opts.strip_doc_ids && is_doc_id_elem(&ns, local));
+                if drop_element {
+                    skip.begin(&mut sp, start, end, is_empty)?;
                     continue;
                 }
-                let (ev, changed) = rewrite_word_element(&reader, e, is_w, false, opts)?;
-                if changed {
-                    modified = true;
+
+                if opts.strip_comment_anchors && is_w && local == "r" && !is_empty {
+                    runs.push(RunFrame {
+                        start,
+                        checkpoint: sp.checkpoint(),
+                        level: depth + 1,
+                        had_comment_ref: false,
+                        has_other_content: false,
+                    });
                 }
-                writer.write_event(ev).map_err(|_| AppError::Internal)?;
-            }
-            Event::Empty(ref e) => {
-                if opts.strip_comment_anchors
-                    && is_w
-                    && matches!(
-                        e.local_name().as_ref(),
-                        "commentRangeStart" | "commentRangeEnd" | "commentReference"
-                    )
+
+                if let Some(tag) = rewrite_word_attributes(&reader, e, is_w, local, is_empty, opts)?
                 {
-                    modified = true;
-                    continue;
+                    sp.replace(start, end, &tag)?;
                 }
-                let (ev, changed) = rewrite_word_element(&reader, e, is_w, true, opts)?;
-                if changed {
-                    modified = true;
+                if !is_empty {
+                    depth += 1;
                 }
-                writer.write_event(ev).map_err(|_| AppError::Internal)?;
             }
-            other => {
-                writer.write_event(other).map_err(|_| AppError::Internal)?;
+            Event::End(_) => {
+                if runs.last().is_some_and(|run| run.level == depth)
+                    && let Some(run) = runs.pop()
+                    && run.had_comment_ref
+                    && !run.has_other_content
+                {
+                    // A run that only carried the comment reference: drop it entirely, including
+                    // any edits already made inside it.
+                    sp.rollback(run.checkpoint);
+                    sp.remove(run.start, end)?;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Event::Text(ref t) => {
+                if let Some(run) = runs.last_mut()
+                    && depth == run.level
+                    && !t.as_ref().trim().is_empty()
+                {
+                    run.has_other_content = true;
+                }
+            }
+            _ => {
+                if let Some(run) = runs.last_mut()
+                    && depth == run.level
+                {
+                    run.has_other_content = true;
+                }
             }
         }
     }
-
-    if !modified {
-        Ok(TransformOutcome::Unchanged)
-    } else {
-        Ok(TransformOutcome::Modified(writer.into_inner().into_inner()))
-    }
+    sp.finish()
 }
 
-/// Streams a Word XML part through `NsReader -> Writer` with zero edits (exposed for byte-identity property tests).
+/// Returns a rebuilt start tag when rsid attributes must go or revision identities must be
+/// anonymised on this element; `None` when the tag is already clean.
+fn rewrite_word_attributes(
+    reader: &NsReader<&[u8]>,
+    e: &BytesStart<'_>,
+    is_w: bool,
+    local: &str,
+    is_empty: bool,
+    opts: WordPartOptions,
+) -> Result<Option<Vec<u8>>, AppError> {
+    let anonymise_here = opts.anonymise_revisions && is_w && local != "comment";
+    if !opts.strip_rsids && !anonymise_here {
+        return Ok(None);
+    }
+    let is_date = |key: QName<'_>| {
+        attr_is_word_local(reader, key, "date") || attr_is_w16du_date_utc(reader, key)
+    };
+    let mut needs_rewrite = false;
+    for attr in e.attributes() {
+        let attr = attr.map_err(|_| AppError::MalformedPackage)?;
+        if (opts.strip_rsids && attr_is_word_rsid(reader, attr.key))
+            || (anonymise_here
+                && (is_date(attr.key)
+                    || (attr_is_word_local(reader, attr.key, "author")
+                        && attr.value != ANONYMISED_AUTHOR)))
+        {
+            needs_rewrite = true;
+            break;
+        }
+    }
+    if !needs_rewrite {
+        return Ok(None);
+    }
+    let tag = rebuild_start_tag(e, is_empty, |key| {
+        if (opts.strip_rsids && attr_is_word_rsid(reader, key)) || (anonymise_here && is_date(key))
+        {
+            AttrAction::Drop
+        } else if anonymise_here && attr_is_word_local(reader, key, "author") {
+            AttrAction::Replace(ANONYMISED_AUTHOR)
+        } else {
+            AttrAction::Keep
+        }
+    })?;
+    Ok(Some(tag))
+}
+
+/// Streams a Word XML part through `NsReader -> Writer` with zero edits (kept for byte-identity tests).
 #[cfg(test)]
 pub fn stream_noop_round_trip(raw: &[u8]) -> Result<Vec<u8>, AppError> {
     let mut reader = NsReader::from_reader(raw);
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(raw.len())));
+    let mut writer = quick_xml::Writer::new(std::io::Cursor::new(Vec::with_capacity(raw.len())));
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -365,175 +613,6 @@ pub fn stream_noop_round_trip(raw: &[u8]) -> Result<Vec<u8>, AppError> {
         writer.write_event(event).map_err(|_| AppError::Internal)?;
     }
     Ok(writer.into_inner().into_inner())
-}
-
-fn rewrite_word_element(
-    reader: &NsReader<&[u8]>,
-    e: &BytesStart<'_>,
-    is_w: bool,
-    is_empty: bool,
-    opts: WordStoryTransformOptions,
-) -> Result<(Event<'static>, bool), AppError> {
-    let is_rev = is_w
-        && opts.anonymise_tracked_changes
-        && WORD_REVISION_ELEMENTS.contains(&e.local_name().as_ref());
-
-    if !opts.strip_rsids && !is_rev {
-        let ev = if is_empty {
-            Event::Empty(e.to_owned())
-        } else {
-            Event::Start(e.to_owned())
-        };
-        return Ok((ev, false));
-    }
-
-    let mut needs_rewrite = false;
-    for attr in e.attributes() {
-        let attr = attr.map_err(|_| AppError::MalformedPackage)?;
-        if (opts.strip_rsids && attr_is_word_rsid(reader, attr.key))
-            || (is_rev
-                && (attr_is_word_local(reader, attr.key, "author")
-                    || attr_is_word_local(reader, attr.key, "date")
-                    || attr_is_w16du_date_utc(reader, attr.key)))
-        {
-            needs_rewrite = true;
-            break;
-        }
-    }
-    if !needs_rewrite {
-        let ev = if is_empty {
-            Event::Empty(e.to_owned())
-        } else {
-            Event::Start(e.to_owned())
-        };
-        return Ok((ev, false));
-    }
-
-    let mut rebuilt = BytesStart::new(e.name().as_ref().to_owned());
-    for attr in e.attributes() {
-        let attr = attr.map_err(|_| AppError::MalformedPackage)?;
-        if opts.strip_rsids && attr_is_word_rsid(reader, attr.key) {
-            continue;
-        }
-        if is_rev
-            && (attr_is_word_local(reader, attr.key, "date")
-                || attr_is_w16du_date_utc(reader, attr.key))
-        {
-            continue;
-        }
-        if is_rev && attr_is_word_local(reader, attr.key, "author") {
-            rebuilt.push_attribute((attr.key.as_ref(), "Author"));
-            continue;
-        }
-        rebuilt.push_attribute(attr);
-    }
-    let ev = if is_empty {
-        Event::Empty(rebuilt)
-    } else {
-        Event::Start(rebuilt)
-    };
-    Ok((ev, true))
-}
-
-// =================================================================================================
-// Word settings.xml (w:rsids, w14:docId, w15:docId)
-// =================================================================================================
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WordSettingsSignals {
-    pub has_rsids: bool,
-    pub has_doc_id: bool,
-}
-
-pub fn scan_word_settings(raw: &[u8]) -> Result<WordSettingsSignals, AppError> {
-    let xml = validate_and_decode_xml(raw)?;
-    let mut reader = NsReader::from_reader(xml.as_ref());
-    let mut buf = Vec::new();
-    let mut sig = WordSettingsSignals::default();
-    loop {
-        buf.clear();
-        let (ns, event) = reader
-            .read_resolved_event_into(&mut buf)
-            .map_err(|_| AppError::MalformedPackage)?;
-        match event {
-            Event::Start(ref e) | Event::Empty(ref e) => {
-                if is_word_ns(&ns) && e.local_name().as_ref() == "rsids" {
-                    sig.has_rsids = true;
-                }
-                if is_doc_id_elem(&ns, e.local_name().as_ref()) {
-                    sig.has_doc_id = true;
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    Ok(sig)
-}
-
-pub fn transform_word_settings(
-    raw: &[u8],
-    strip_rsids: bool,
-    strip_doc_ids: bool,
-) -> Result<TransformOutcome, AppError> {
-    if !strip_rsids && !strip_doc_ids {
-        return Ok(TransformOutcome::Unchanged);
-    }
-    let xml = validate_and_decode_xml(raw)?;
-    let mut reader = NsReader::from_reader(xml.as_ref());
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(xml.len())));
-    let mut buf = Vec::new();
-    let mut modified = false;
-    let mut skip_depth: usize = 0;
-
-    loop {
-        buf.clear();
-        let (ns, event) = reader
-            .read_resolved_event_into(&mut buf)
-            .map_err(|_| AppError::MalformedPackage)?;
-        if matches!(event, Event::Eof) {
-            break;
-        }
-        if skip_depth > 0 {
-            match event {
-                Event::Start(_) => skip_depth += 1,
-                Event::End(_) => skip_depth -= 1,
-                _ => {}
-            }
-            continue;
-        }
-        match event {
-            Event::Start(ref e) => {
-                let drop_this =
-                    (strip_rsids && is_word_ns(&ns) && e.local_name().as_ref() == "rsids")
-                        || (strip_doc_ids && is_doc_id_elem(&ns, e.local_name().as_ref()));
-                if drop_this {
-                    modified = true;
-                    skip_depth = 1;
-                    continue;
-                }
-                writer.write_event(event).map_err(|_| AppError::Internal)?;
-            }
-            Event::Empty(ref e) => {
-                let drop_this =
-                    (strip_rsids && is_word_ns(&ns) && e.local_name().as_ref() == "rsids")
-                        || (strip_doc_ids && is_doc_id_elem(&ns, e.local_name().as_ref()));
-                if drop_this {
-                    modified = true;
-                    continue;
-                }
-                writer.write_event(event).map_err(|_| AppError::Internal)?;
-            }
-            other => {
-                writer.write_event(other).map_err(|_| AppError::Internal)?;
-            }
-        }
-    }
-    if !modified {
-        Ok(TransformOutcome::Unchanged)
-    } else {
-        Ok(TransformOutcome::Modified(writer.into_inner().into_inner()))
-    }
 }
 
 // =================================================================================================
@@ -560,13 +639,16 @@ pub fn scan_excel_workbook(raw: &[u8]) -> Result<ExcelWorkbookSignals, AppError>
         match event {
             Event::Start(ref e) | Event::Empty(ref e) => {
                 if matches_ns(&ns, NS_X15AC) && e.local_name().as_ref() == "absPath" {
+                    // Recorded even without a readable url, so verification can still see the element.
+                    let mut url = String::new();
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == "url"
                             && let Ok(v) = attr.normalized_value(XmlVersion::Explicit1_0)
                         {
-                            sig.abs_path = Some(v.into_owned());
+                            url = v.into_owned();
                         }
                     }
+                    sig.abs_path = Some(url);
                 }
                 if is_spreadsheet_ns(&ns) && e.local_name().as_ref() == "sheet" {
                     let mut name = None;
@@ -604,6 +686,15 @@ pub fn scan_excel_workbook(raw: &[u8]) -> Result<ExcelWorkbookSignals, AppError>
     Ok(sig)
 }
 
+/// An open `<mc:AlternateContent>` whose fate is decided at its end tag.
+struct McFrame {
+    start: usize,
+    checkpoint: Checkpoint,
+    level: usize,
+    had_abs_path: bool,
+    has_other_elements: bool,
+}
+
 /// Removes `<x15ac:absPath .../>` from `xl/workbook.xml`. If wrapped in an `<mc:AlternateContent>`
 /// whose sole content is `<mc:Choice Requires="x15ac"><x15ac:absPath .../></mc:Choice>`, drops the
 /// empty `<mc:AlternateContent>` wrapper cleanly as well.
@@ -615,125 +706,72 @@ pub fn transform_excel_workbook(
         return Ok(TransformOutcome::Unchanged);
     }
     let xml = validate_and_decode_xml(raw)?;
-    let mut reader = NsReader::from_reader(xml.as_ref());
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(xml.len())));
+    let src = xml.as_ref();
+    let mut reader = NsReader::from_reader(src);
     let mut buf = Vec::new();
-    let mut modified = false;
-    let mut skip_depth: usize = 0;
-
-    let mut in_mc = false;
-    let mut mc_depth: usize = 0;
-    let mut mc_events: Vec<Event<'static>> = Vec::new();
-    let mut mc_had_abs_path = false;
-    let mut mc_has_other_elements = false;
+    let mut sp = Splicer::new(src);
+    let mut skip = SkipState::default();
+    let mut depth: usize = 0;
+    let mut wrappers: Vec<McFrame> = Vec::new();
 
     loop {
         buf.clear();
-        let (ns, event) = reader
-            .read_resolved_event_into(&mut buf)
+        let start = reader_pos(&reader)?;
+        let event = reader
+            .read_event_into(&mut buf)
             .map_err(|_| AppError::MalformedPackage)?;
-        if matches!(event, Event::Eof) {
-            break;
-        }
-        if skip_depth > 0 {
-            match event {
-                Event::Start(_) => skip_depth += 1,
-                Event::End(_) => skip_depth -= 1,
-                _ => {}
-            }
+        let end = reader_pos(&reader)?;
+        let ns = resolve_event_ns(&reader, &event);
+        if skip.active() {
+            skip.feed(&mut sp, &event, end)?;
             continue;
         }
-
-        if !in_mc {
-            if let Event::Start(ref e) = event
-                && matches_ns(&ns, NS_MC)
-                && e.local_name().as_ref() == "AlternateContent"
-            {
-                in_mc = true;
-                mc_depth = 1;
-                mc_events.clear();
-                mc_had_abs_path = false;
-                mc_has_other_elements = false;
-                mc_events.push(Event::Start(e.to_owned()));
-                continue;
-            }
-        } else {
-            match event {
-                Event::Start(ref e) => {
-                    if matches_ns(&ns, NS_X15AC) && e.local_name().as_ref() == "absPath" {
-                        mc_had_abs_path = true;
-                        modified = true;
-                        skip_depth = 1;
-                        continue;
-                    }
-                    if !(matches_ns(&ns, NS_MC)
-                        && matches!(e.local_name().as_ref(), "Choice" | "Fallback"))
-                    {
-                        mc_has_other_elements = true;
-                    }
-                    mc_depth += 1;
-                    mc_events.push(Event::Start(e.to_owned()));
-                    continue;
-                }
-                Event::Empty(ref e) => {
-                    if matches_ns(&ns, NS_X15AC) && e.local_name().as_ref() == "absPath" {
-                        mc_had_abs_path = true;
-                        modified = true;
-                        continue;
-                    }
-                    if !(matches_ns(&ns, NS_MC)
-                        && matches!(e.local_name().as_ref(), "Choice" | "Fallback"))
-                    {
-                        mc_has_other_elements = true;
-                    }
-                    mc_events.push(Event::Empty(e.to_owned()));
-                    continue;
-                }
-                Event::End(e) => {
-                    mc_depth -= 1;
-                    mc_events.push(Event::End(e.into_owned()));
-                    if mc_depth == 0 {
-                        in_mc = false;
-                        if !(mc_had_abs_path && !mc_has_other_elements) {
-                            for ev in mc_events.drain(..) {
-                                writer.write_event(ev).map_err(|_| AppError::Internal)?;
-                            }
-                        } else {
-                            mc_events.clear();
-                        }
-                    }
-                    continue;
-                }
-                other => {
-                    mc_events.push(other.into_owned());
-                    continue;
-                }
-            }
-        }
-
         match event {
-            Event::Start(ref e)
-                if matches_ns(&ns, NS_X15AC) && e.local_name().as_ref() == "absPath" =>
-            {
-                modified = true;
-                skip_depth = 1;
+            Event::Eof => break,
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let is_empty = matches!(event, Event::Empty(_));
+                let local_name = e.local_name();
+                let local = local_name.as_ref();
+                let is_abs = matches_ns(&ns, NS_X15AC) && local == "absPath";
+                if let Some(frame) = wrappers.last_mut() {
+                    if is_abs {
+                        frame.had_abs_path = true;
+                    } else if !(matches_ns(&ns, NS_MC) && matches!(local, "Choice" | "Fallback")) {
+                        frame.has_other_elements = true;
+                    }
+                }
+                if is_abs {
+                    skip.begin(&mut sp, start, end, is_empty)?;
+                    continue;
+                }
+                if !is_empty {
+                    if matches_ns(&ns, NS_MC) && local == "AlternateContent" {
+                        wrappers.push(McFrame {
+                            start,
+                            checkpoint: sp.checkpoint(),
+                            level: depth + 1,
+                            had_abs_path: false,
+                            has_other_elements: false,
+                        });
+                    }
+                    depth += 1;
+                }
             }
-            Event::Empty(ref e)
-                if matches_ns(&ns, NS_X15AC) && e.local_name().as_ref() == "absPath" =>
-            {
-                modified = true;
+            Event::End(_) => {
+                if wrappers.last().is_some_and(|f| f.level == depth)
+                    && let Some(frame) = wrappers.pop()
+                    && frame.had_abs_path
+                    && !frame.has_other_elements
+                {
+                    sp.rollback(frame.checkpoint);
+                    sp.remove(frame.start, end)?;
+                }
+                depth = depth.saturating_sub(1);
             }
-            other => {
-                writer.write_event(other).map_err(|_| AppError::Internal)?;
-            }
+            _ => {}
         }
     }
-
-    if !modified {
-        Ok(TransformOutcome::Unchanged)
-    } else {
-        Ok(TransformOutcome::Modified(writer.into_inner().into_inner()))
-    }
+    sp.finish()
 }
 
 /// Removes `<legacyDrawing r:id="..."/>` elements whose `r:id` is in `remove_rids` from an Excel worksheet
@@ -746,53 +784,64 @@ pub fn transform_excel_sheet_remove_legacy_drawing(
         return Ok(TransformOutcome::Unchanged);
     }
     let xml = validate_and_decode_xml(raw)?;
-    let mut reader = NsReader::from_reader(xml.as_ref());
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(xml.len())));
+    let src = xml.as_ref();
+    let mut reader = NsReader::from_reader(src);
     let mut buf = Vec::new();
-    let mut modified = false;
-    let mut skip_depth: usize = 0;
+    let mut sp = Splicer::new(src);
+    let mut skip = SkipState::default();
 
     loop {
         buf.clear();
-        let (ns, event) = reader
-            .read_resolved_event_into(&mut buf)
+        let start = reader_pos(&reader)?;
+        let event = reader
+            .read_event_into(&mut buf)
             .map_err(|_| AppError::MalformedPackage)?;
-        if matches!(event, Event::Eof) {
-            break;
-        }
-        if skip_depth > 0 {
-            match event {
-                Event::Start(_) => skip_depth += 1,
-                Event::End(_) => skip_depth -= 1,
-                _ => {}
-            }
+        let end = reader_pos(&reader)?;
+        let ns = resolve_event_ns(&reader, &event);
+        if skip.active() {
+            skip.feed(&mut sp, &event, end)?;
             continue;
         }
         match event {
+            Event::Eof => break,
             Event::Start(ref e) | Event::Empty(ref e)
                 if is_spreadsheet_ns(&ns) && e.local_name().as_ref() == "legacyDrawing" =>
             {
                 let rid = extract_rel_id(&reader, e)?;
                 if rid.is_some_and(|id| remove_rids.contains(&id)) {
-                    modified = true;
-                    if matches!(event, Event::Start(_)) {
-                        skip_depth = 1;
-                    }
-                    continue;
+                    skip.begin(&mut sp, start, end, matches!(event, Event::Empty(_)))?;
                 }
-                writer.write_event(event).map_err(|_| AppError::Internal)?;
             }
-            other => {
-                writer.write_event(other).map_err(|_| AppError::Internal)?;
-            }
+            _ => {}
         }
     }
+    sp.finish()
+}
 
-    if !modified {
-        Ok(TransformOutcome::Unchanged)
-    } else {
-        Ok(TransformOutcome::Modified(writer.into_inner().into_inner()))
+/// Lists the `r:id` values of `<legacyDrawing>` elements in a worksheet (used by verification).
+pub fn excel_sheet_legacy_drawing_ids(raw: &[u8]) -> Result<Vec<String>, AppError> {
+    let xml = validate_and_decode_xml(raw)?;
+    let mut reader = NsReader::from_reader(xml.as_ref());
+    let mut buf = Vec::new();
+    let mut ids = Vec::new();
+    loop {
+        buf.clear();
+        let (ns, event) = reader
+            .read_resolved_event_into(&mut buf)
+            .map_err(|_| AppError::MalformedPackage)?;
+        match event {
+            Event::Start(ref e) | Event::Empty(ref e)
+                if is_spreadsheet_ns(&ns) && e.local_name().as_ref() == "legacyDrawing" =>
+            {
+                if let Some(id) = extract_rel_id(&reader, e)? {
+                    ids.push(id);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
     }
+    Ok(ids)
 }
 
 /// Outcome of inspecting/stripping Note shapes inside an Excel `vmlDrawing*.vml` part (O9).
@@ -808,94 +857,87 @@ pub enum VmlStripOutcome {
     StripNotesKeepPart(Vec<u8>),
 }
 
+/// A top-level `<v:shape>` being read; only its start offset and classification are kept, never its
+/// events, so a shape with millions of children costs no extra memory.
+struct ShapeState {
+    start: usize,
+    level: usize,
+    is_note: bool,
+    type_is_202: bool,
+    has_non_note_client: bool,
+}
+
 /// Inspects an Excel VML drawing (`xl/drawings/vmlDrawing*.vml`) and strips only `<v:shape>` elements
 /// representing legacy notes (`<x:ClientData ObjectType="Note">`), preserving form controls (O9).
 pub fn strip_excel_vml_notes(raw: &[u8]) -> Result<VmlStripOutcome, AppError> {
     let xml = validate_and_decode_xml(raw)?;
-    let mut reader = NsReader::from_reader(xml.as_ref());
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(xml.len())));
+    let src = xml.as_ref();
+    let mut reader = NsReader::from_reader(src);
     let mut buf = Vec::new();
-
+    let mut sp = Splicer::new(src);
     let mut note_shapes = 0usize;
     let mut other_shapes = 0usize;
-
-    let mut in_shape = false;
-    let mut shape_depth: usize = 0;
-    let mut shape_events: Vec<Event<'static>> = Vec::new();
-    let mut shape_is_note = false;
-    let mut shape_type_is_202 = false;
-    let mut shape_has_non_note_client = false;
+    let mut depth: usize = 0;
+    let mut shape: Option<ShapeState> = None;
 
     loop {
         buf.clear();
-        let (ns, event) = reader
-            .read_resolved_event_into(&mut buf)
+        let start = reader_pos(&reader)?;
+        let event = reader
+            .read_event_into(&mut buf)
             .map_err(|_| AppError::MalformedPackage)?;
-        if matches!(event, Event::Eof) {
-            break;
-        }
-
-        if !in_shape {
-            match event {
-                Event::Start(ref e) if is_vml_shape(&ns, e.local_name().as_ref()) => {
-                    in_shape = true;
-                    shape_depth = 1;
-                    shape_events.clear();
-                    shape_is_note = false;
-                    shape_has_non_note_client = false;
-                    shape_type_is_202 = e.attributes().flatten().any(|a| {
-                        a.key.as_ref() == "type"
-                            && a.normalized_value(XmlVersion::Explicit1_0)
-                                .ok()
-                                .is_some_and(|v| v.contains("_x0000_t202"))
+        let end = reader_pos(&reader)?;
+        let ns = resolve_event_ns(&reader, &event);
+        match event {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let local_name = e.local_name();
+                let local = local_name.as_ref();
+                if shape.is_none() && is_vml_shape(&ns, local) {
+                    shape = Some(ShapeState {
+                        start,
+                        level: depth + 1,
+                        is_note: false,
+                        type_is_202: e.attributes().flatten().any(|a| {
+                            a.key.as_ref() == "type"
+                                && a.normalized_value(XmlVersion::Explicit1_0)
+                                    .ok()
+                                    .is_some_and(|v| v.contains("_x0000_t202"))
+                        }),
+                        has_non_note_client: false,
                     });
-                    shape_events.push(Event::Start(e.to_owned()));
+                } else if let Some(s) = shape.as_mut()
+                    && is_excel_client_data(&ns, local)
+                {
+                    classify_client_data(e, &mut s.is_note, &mut s.has_non_note_client);
                 }
-                Event::Empty(ref e) if is_vml_shape(&ns, e.local_name().as_ref()) => {
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                let local_name = e.local_name();
+                let local = local_name.as_ref();
+                if shape.is_none() && is_vml_shape(&ns, local) {
                     other_shapes += 1;
-                    writer.write_event(event).map_err(|_| AppError::Internal)?;
-                }
-                other => {
-                    writer.write_event(other).map_err(|_| AppError::Internal)?;
-                }
-            }
-        } else {
-            match event {
-                Event::Start(ref e) => {
-                    if is_excel_client_data(&ns, e.local_name().as_ref()) {
-                        classify_client_data(e, &mut shape_is_note, &mut shape_has_non_note_client);
-                    }
-                    shape_depth += 1;
-                    shape_events.push(Event::Start(e.to_owned()));
-                }
-                Event::Empty(ref e) => {
-                    if is_excel_client_data(&ns, e.local_name().as_ref()) {
-                        classify_client_data(e, &mut shape_is_note, &mut shape_has_non_note_client);
-                    }
-                    shape_events.push(Event::Empty(e.to_owned()));
-                }
-                Event::End(e) => {
-                    shape_depth -= 1;
-                    shape_events.push(Event::End(e.into_owned()));
-                    if shape_depth == 0 {
-                        in_shape = false;
-                        let is_note =
-                            shape_is_note || (shape_type_is_202 && !shape_has_non_note_client);
-                        if is_note {
-                            note_shapes += 1;
-                            shape_events.clear();
-                        } else {
-                            other_shapes += 1;
-                            for ev in shape_events.drain(..) {
-                                writer.write_event(ev).map_err(|_| AppError::Internal)?;
-                            }
-                        }
-                    }
-                }
-                other => {
-                    shape_events.push(other.into_owned());
+                } else if let Some(s) = shape.as_mut()
+                    && is_excel_client_data(&ns, local)
+                {
+                    classify_client_data(e, &mut s.is_note, &mut s.has_non_note_client);
                 }
             }
+            Event::End(_) => {
+                if shape.as_ref().is_some_and(|s| s.level == depth)
+                    && let Some(s) = shape.take()
+                {
+                    if s.is_note || (s.type_is_202 && !s.has_non_note_client) {
+                        note_shapes += 1;
+                        sp.remove(s.start, end)?;
+                    } else {
+                        other_shapes += 1;
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
         }
     }
 
@@ -904,9 +946,10 @@ pub fn strip_excel_vml_notes(raw: &[u8]) -> Result<VmlStripOutcome, AppError> {
     } else if other_shapes == 0 {
         Ok(VmlStripOutcome::RemoveEntirePart)
     } else {
-        Ok(VmlStripOutcome::StripNotesKeepPart(
-            writer.into_inner().into_inner(),
-        ))
+        match sp.finish()? {
+            TransformOutcome::Modified(out) => Ok(VmlStripOutcome::StripNotesKeepPart(out)),
+            TransformOutcome::Unchanged => Err(AppError::Internal),
+        }
     }
 }
 
@@ -1117,6 +1160,20 @@ fn extract_rel_id(
 mod tests {
     use super::*;
 
+    const ALL_WORD: WordPartOptions = WordPartOptions {
+        strip_comment_anchors: true,
+        strip_rsids: true,
+        strip_doc_ids: true,
+        anonymise_revisions: true,
+    };
+
+    fn modified(outcome: TransformOutcome) -> String {
+        match outcome {
+            TransformOutcome::Modified(out) => String::from_utf8(out).unwrap(),
+            TransformOutcome::Unchanged => panic!("expected Modified"),
+        }
+    }
+
     #[test]
     fn streaming_noop_is_byte_identical() {
         let doc = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -1124,8 +1181,15 @@ mod tests {
         let round = stream_noop_round_trip(doc).unwrap();
         assert_eq!(round, doc);
 
-        let res = transform_word_story(doc, WordStoryTransformOptions::default()).unwrap();
+        let res = transform_word_part(doc, WordPartOptions::default()).unwrap();
         assert_eq!(res, TransformOutcome::Unchanged);
+
+        // Options that find nothing to change also leave the part untouched.
+        let clean = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>"#;
+        assert_eq!(
+            transform_word_part(clean, ALL_WORD).unwrap(),
+            TransformOutcome::Unchanged
+        );
     }
 
     #[test]
@@ -1144,33 +1208,189 @@ mod tests {
   </w:body>
 </w:document>"#;
 
-        let sig = scan_word_story(doc).unwrap();
+        let sig = scan_word_part(doc).unwrap();
         assert_eq!(sig.rsid_attr_count, 3);
         assert_eq!(sig.comment_anchor_count, 3);
         assert_eq!(sig.tracked_change_count, 2);
+        assert_eq!(sig.revision_identity_count, 2);
         assert_eq!(sig.deleted_text_count, 1);
 
-        let TransformOutcome::Modified(out) = transform_word_story(
-            doc,
-            WordStoryTransformOptions {
-                strip_comment_anchors: true,
-                strip_rsids: true,
-                anonymise_tracked_changes: true,
-            },
-        )
-        .unwrap() else {
-            panic!("expected Modified");
-        };
-        let text = std::str::from_utf8(&out).unwrap();
+        let text = modified(transform_word_part(doc, ALL_WORD).unwrap());
         assert!(text.contains("Visible text"));
         assert!(text.contains(" added"));
         assert!(!text.contains("commentRangeStart"));
         assert!(!text.contains("commentRangeEnd"));
         assert!(!text.contains("commentReference"));
+        assert!(
+            !text.contains("CommentReference"),
+            "reference-only run must go"
+        );
         assert!(!text.contains("rsid"));
         assert!(!text.contains("Alex Mercer"));
         assert!(!text.contains("2026-12-01T10:00:00Z"));
         assert!(text.contains("w:author=\"Author\""));
+
+        let after = scan_word_part(text.as_bytes()).unwrap();
+        assert!(!after.has_rsids());
+        assert_eq!(after.comment_anchor_count, 0);
+        assert_eq!(after.revision_identity_count, 0);
+        assert_eq!(
+            after.tracked_change_count, 2,
+            "changes are anonymised, not accepted"
+        );
+    }
+
+    #[test]
+    fn tracked_moves_lose_author_and_dates_on_their_range_markers() {
+        let doc = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w16du="http://schemas.microsoft.com/office/word/2023/wordml/word16du"><w:body>
+<w:p><w:moveFromRangeStart w:id="10" w:author="Jordan Vance" w:date="2026-11-01T10:00:00Z" w16du:dateUtc="2026-11-01T10:00:00Z" w:name="move1"/><w:moveFrom w:id="11" w:author="Jordan Vance" w:date="2026-11-01T10:00:00Z"><w:r><w:t>moved</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id="10"/></w:p>
+<w:p><w:moveToRangeStart w:id="12" w:author="Jordan Vance" w:date="2026-11-01T10:00:00Z" w:name="move1"/><w:moveTo w:id="13" w:author="Jordan Vance" w:date="2026-11-01T10:00:00Z"><w:r><w:t>moved</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id="12"/></w:p>
+</w:body></w:document>"#;
+        let before = scan_word_part(doc).unwrap();
+        assert_eq!(before.tracked_change_count, 2);
+        assert_eq!(before.revision_identity_count, 4);
+
+        let text = modified(
+            transform_word_part(
+                doc,
+                WordPartOptions {
+                    anonymise_revisions: true,
+                    ..WordPartOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        assert!(!text.contains("Jordan Vance"));
+        assert!(!text.contains("2026-11-01"));
+        assert!(
+            text.contains(
+                "<w:moveFromRangeStart w:id=\"10\" w:author=\"Author\" w:name=\"move1\"/>"
+            )
+        );
+        assert_eq!(
+            scan_word_part(text.as_bytes())
+                .unwrap()
+                .revision_identity_count,
+            0
+        );
+    }
+
+    #[test]
+    fn comment_anchors_inside_text_boxes_and_nested_reference_runs_are_removed() {
+        let doc = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><w:txbxContent><w:p><w:commentRangeStart w:id="5"/><w:r><w:t>boxed</w:t></w:r><w:commentRangeEnd w:id="5"/><w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="5"/></w:r></w:p></w:txbxContent></w:drawing></mc:Choice><mc:Fallback><w:pict><w:txbxContent><w:p><w:commentRangeStart w:id="5"/><w:r><w:t>boxed</w:t></w:r><w:commentRangeEnd w:id="5"/></w:p></w:txbxContent></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p></w:body></w:document>"#;
+        let text = modified(
+            transform_word_part(
+                doc,
+                WordPartOptions {
+                    strip_comment_anchors: true,
+                    ..WordPartOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        assert!(!text.contains("commentRange"));
+        assert!(!text.contains("commentReference"));
+        assert!(!text.contains("CommentReference"));
+        assert_eq!(text.matches("boxed").count(), 2);
+        // The outer run holding the drawing is kept.
+        assert!(text.contains("<w:p><w:r><mc:AlternateContent>"));
+        assert_eq!(
+            super::super::xml_guard::validate_xml_namespaces(text.as_bytes()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn rebuilt_tags_stay_well_formed_with_single_quoted_values() {
+        let doc = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p w:rsidR="00AA0002" w:x='a"b'><w:r><w:t>t</w:t></w:r></w:p></w:body></w:document>"#;
+        let text = modified(
+            transform_word_part(
+                doc,
+                WordPartOptions {
+                    strip_rsids: true,
+                    ..WordPartOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        assert!(text.contains("<w:p w:x=\"a&quot;b\">"));
+        assert!(validate_and_decode_xml(text.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn rsid_elements_in_styles_and_settings_and_doc_ids_are_removed() {
+        let styles = br#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/><w:rsid w:val="00724716"/></w:style></w:styles>"#;
+        assert!(scan_word_part(styles).unwrap().has_rsids());
+        let out = modified(
+            transform_word_part(
+                styles,
+                WordPartOptions {
+                    strip_rsids: true,
+                    ..WordPartOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        assert!(!out.contains("00724716"));
+        assert!(out.contains("<w:name w:val=\"Normal\"/>"));
+
+        let settings = br#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml"><w:zoom w:percent="100"/><w:rsids><w:rsidRoot w:val="00724716"/><w:rsid w:val="00724716"/></w:rsids><w14:docId w14:val="1A2B3C4D"/><w15:docId w15:val="{00000000-0000-0000-0000-000000000000}"/></w:settings>"#;
+        let sig = scan_word_part(settings).unwrap();
+        assert!(sig.has_rsids());
+        assert_eq!(sig.doc_id_count, 2);
+        let out = modified(
+            transform_word_part(
+                settings,
+                WordPartOptions {
+                    strip_rsids: true,
+                    strip_doc_ids: true,
+                    ..WordPartOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        assert!(!out.contains("rsid"));
+        assert!(!out.contains("docId"));
+        assert!(out.contains("<w:zoom w:percent=\"100\"/>"));
+    }
+
+    #[test]
+    fn comment_authors_are_left_to_comment_removal() {
+        let comments = br#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="0" w:author="Pat Doe" w:date="2026-11-01T10:00:00Z"><w:p><w:ins w:id="1" w:author="Pat Doe" w:date="2026-11-01T10:00:00Z"><w:r><w:t>x</w:t></w:r></w:ins></w:p></w:comment></w:comments>"#;
+        let out = modified(
+            transform_word_part(
+                comments,
+                WordPartOptions {
+                    anonymise_revisions: true,
+                    ..WordPartOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        assert!(out.contains("<w:comment w:id=\"0\" w:author=\"Pat Doe\""));
+        assert!(out.contains("<w:ins w:id=\"1\" w:author=\"Author\">"));
+    }
+
+    #[test]
+    fn utf16_parts_are_rewritten_as_utf8_with_a_matching_declaration() {
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-16\" standalone=\"yes\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p w:rsidR=\"00112233\"><w:r><w:t>caf\u{e9}</w:t></w:r></w:p></w:body></w:document>";
+        let mut utf16 = vec![0xFFu8, 0xFE];
+        for u in xml.encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        let out = modified(
+            transform_word_part(
+                &utf16,
+                WordPartOptions {
+                    strip_rsids: true,
+                    ..WordPartOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        assert!(out.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"));
+        assert!(out.contains("caf\u{e9}"));
+        assert!(!out.contains("rsid"));
     }
 
     #[test]
@@ -1194,6 +1414,64 @@ mod tests {
         assert!(!s.contains("_x0000_s1025"));
         assert!(s.contains("_x0000_s1026"));
         assert!(s.contains("Button"));
+    }
+
+    #[test]
+    fn excel_vml_with_a_huge_note_shape_is_handled_without_buffering_events() {
+        // 200k tiny children inside one note shape: the splice keeps only offsets, so the outcome is
+        // computed from the classification alone.
+        let mut vml = String::from(
+            "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\"><v:shape id=\"n\" type=\"#_x0000_t202\">",
+        );
+        for _ in 0..200_000 {
+            vml.push_str("<x/>");
+        }
+        vml.push_str("<x:ClientData ObjectType=\"Note\"/></v:shape><v:shape id=\"b\"><x:ClientData ObjectType=\"Button\"/></v:shape></xml>");
+        let VmlStripOutcome::StripNotesKeepPart(out) =
+            strip_excel_vml_notes(vml.as_bytes()).unwrap()
+        else {
+            panic!("expected StripNotesKeepPart");
+        };
+        let s = std::str::from_utf8(&out).unwrap();
+        assert!(!s.contains("<x/>"));
+        assert!(s.contains("id=\"b\""));
+    }
+
+    #[test]
+    fn workbook_abs_path_and_its_wrapper_are_removed() {
+        let wb = br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x15ac="http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac"><fileVersion appName="xl"/><mc:AlternateContent><mc:Choice Requires="x15ac"><x15ac:absPath url="C:\Users\student\Documents\"/></mc:Choice></mc:AlternateContent><sheets><sheet name="A" sheetId="1"/></sheets></workbook>"#;
+        let out = modified(transform_excel_workbook(wb, true).unwrap());
+        assert!(!out.contains("absPath"));
+        assert!(!out.contains("AlternateContent"));
+        assert!(out.contains("<fileVersion appName=\"xl\"/><sheets>"));
+        assert!(
+            scan_excel_workbook(out.as_bytes())
+                .unwrap()
+                .abs_path
+                .is_none()
+        );
+
+        // A wrapper that also holds something else is kept, only absPath goes.
+        let mixed = br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x15ac="http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac"><mc:AlternateContent><mc:Choice Requires="x15ac"><x15ac:absPath url="C:\x\"/><other/></mc:Choice></mc:AlternateContent></workbook>"#;
+        let out = modified(transform_excel_workbook(mixed, true).unwrap());
+        assert!(out.contains("<mc:AlternateContent><mc:Choice Requires=\"x15ac\"><other/></mc:Choice></mc:AlternateContent>"));
+    }
+
+    #[test]
+    fn sheet_legacy_drawing_is_removed_by_relationship_id() {
+        let sheet = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData/><legacyDrawing r:id="rId2"/></worksheet>"#;
+        let mut ids = HashSet::new();
+        ids.insert("rId2".to_owned());
+        let out = modified(transform_excel_sheet_remove_legacy_drawing(sheet, &ids).unwrap());
+        assert_eq!(
+            out,
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData/></worksheet>"#
+        );
+        assert!(
+            excel_sheet_legacy_drawing_ids(out.as_bytes())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

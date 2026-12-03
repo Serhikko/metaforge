@@ -37,6 +37,8 @@ const EXTRA_ID_ZIP64: u16 = 0x0001;
 const EXTRA_ID_UNICODE_PATH: u16 = 0x7075;
 const EXTRA_ID_EXTENDED_TIMESTAMP: u16 = 0x5455;
 const EXTRA_ID_NTFS_TIMESTAMP: u16 = 0x000A;
+/// Info-ZIP "Unix (old)" extra field: access and modification times plus owner ids.
+const EXTRA_ID_INFOZIP_UNIX_OLD: u16 = 0x5855;
 
 /// DOS date for `1980-01-01`: `(0 << 9) | (1 << 5) | 1 = 0x0021`.
 pub const OFFICE_1980_DOS_DATE: u16 = 0x0021;
@@ -53,7 +55,12 @@ pub struct ValidatedEntry {
     pub uncompressed_size: u64,
     pub dos_date: u16,
     pub dos_time: u16,
+    /// True when either header carries a timestamp extra field (`0x5455`, `0x000A` or `0x5855`).
     pub has_extended_timestamp_extra: bool,
+    /// Ids of every extra field other than ZIP64 found in the local or central header.
+    pub extra_field_ids: Vec<u16>,
+    /// True when the central directory stores a per-entry comment.
+    pub has_comment: bool,
     pub local_header_offset: u64,
 }
 
@@ -63,6 +70,12 @@ impl ValidatedEntry {
         self.dos_date == OFFICE_1980_DOS_DATE
             && self.dos_time == OFFICE_1980_DOS_TIME
             && !self.has_extended_timestamp_extra
+    }
+
+    /// True if the entry looks exactly like one written by Office: 1980-01-01 timestamp, no extra
+    /// fields (other than ZIP64) and no entry comment.
+    pub fn is_office_clean(&self) -> bool {
+        self.is_office_1980() && self.extra_field_ids.is_empty() && !self.has_comment
     }
 
     pub fn dos_typed_time(&self) -> Option<TypedTime> {
@@ -75,13 +88,22 @@ impl ValidatedEntry {
 pub struct ValidatedContainer {
     pub entries: Vec<ValidatedEntry>,
     pub archive_timestamps: ArchiveTimestampSummary,
+    /// Length in bytes of the archive-level comment stored after the end record.
+    pub archive_comment_len: usize,
+    /// ASCII-lowercased entry name -> index into `entries` (names are unique case-insensitively).
+    index: HashMap<String, usize>,
 }
 
 impl ValidatedContainer {
+    /// Case-insensitive (ASCII) lookup, matching OPC part-name equivalence.
     pub fn find_entry(&self, name: &str) -> Option<&ValidatedEntry> {
-        self.entries
-            .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(name))
+        let idx = *self.index.get(&name.to_ascii_lowercase())?;
+        self.entries.get(idx)
+    }
+
+    /// True if any entry carries a per-entry comment or the archive carries a comment.
+    pub fn has_zip_comments(&self) -> bool {
+        self.archive_comment_len > 0 || self.entries.iter().any(|e| e.has_comment)
     }
 
     /// Snapshot of `(name, crc32, uncompressed_size)` keyed by exact entry name for post-write invariant checks (F2).
@@ -151,7 +173,10 @@ impl InflationBudget {
 /// - Rejects encrypted entries and methods other than Stored (0) or Deflate (8).
 /// - Rejects mismatched Info-ZIP Unicode Path (`0x7075`) extra fields.
 /// - Rejects local-vs-central header disagreements (name, method, critical flags, sizes/CRC when non-DD).
-/// - Rejects overlapping entry data spans or gaps outside valid ZIP structures.
+/// - Rejects overlapping entry data spans, and requires the first entry to start at offset 0
+///   (gaps between entries are tolerated; nothing in them is ever read).
+/// - Rejects an end record that is ambiguous: a second candidate that also reaches the end of the
+///   file, or end-record signatures hidden inside the archive comment (parser differential).
 pub fn validate_zip_container<R: Read + Seek>(
     reader: &mut R,
 ) -> Result<ValidatedContainer, AppError> {
@@ -179,6 +204,7 @@ pub fn validate_zip_container<R: Read + Seek>(
         find_valid_eocd(&tail, tail_start, file_len).ok_or(AppError::MalformedPackage)?;
     let eocd_offset = tail_start + eocd_rel as u64;
     let eocd = &tail[eocd_rel..eocd_rel + 22];
+    let archive_comment_len = usize::from(read_u16(eocd, 20));
 
     let disk_num = read_u16(eocd, 4);
     let cd_start_disk = read_u16(eocd, 6);
@@ -386,6 +412,16 @@ pub fn validate_zip_container<R: Read + Seek>(
             dos_date: cd_date,
             dos_time: cd_time,
             has_extended_timestamp_extra: cd_extra.has_ext_time || lh_extra.has_ext_time,
+            extra_field_ids: {
+                let mut ids = cd_extra.ids;
+                for id in lh_extra.ids {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                ids
+            },
+            has_comment: comment_len > 0,
             local_header_offset: lho,
         });
     }
@@ -407,26 +443,75 @@ pub fn validate_zip_container<R: Read + Seek>(
     }
 
     let archive_timestamps = summarize_archive_timestamps(&entries);
+    let index = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.name.to_ascii_lowercase(), i))
+        .collect();
     Ok(ValidatedContainer {
         entries,
         archive_timestamps,
+        archive_comment_len,
+        index,
     })
+}
+
+/// Opens `zip::ZipArchive` over an archive that already passed [`validate_zip_container`] and
+/// confirms the library sees exactly the same entries (order, names, header offsets, CRC-32 and
+/// sizes). Any disagreement means the two parsers read different central directories, so the
+/// package is refused rather than inspected or rewritten from a view nobody validated.
+pub fn open_validated_archive<R: Read + Seek>(
+    mut reader: R,
+    validated: &ValidatedContainer,
+) -> Result<ZipArchive<R>, AppError> {
+    reader.seek(SeekFrom::Start(0))?;
+    let mut archive = ZipArchive::new(reader).map_err(|_| AppError::MalformedPackage)?;
+    if archive.len() != validated.entries.len() || archive.offset() != 0 {
+        return Err(AppError::MalformedPackage);
+    }
+    for (i, expected) in validated.entries.iter().enumerate() {
+        let file = archive
+            .by_index_raw(i)
+            .map_err(|_| AppError::MalformedPackage)?;
+        if file.name_raw() != expected.name.as_bytes()
+            || file.header_start() != expected.local_header_offset
+            || file.crc32() != expected.crc32
+            || file.compressed_size() != expected.compressed_size
+            || file.size() != expected.uncompressed_size
+        {
+            return Err(AppError::MalformedPackage);
+        }
+    }
+    Ok(archive)
 }
 
 fn find_valid_eocd(tail: &[u8], tail_start: u64, file_len: u64) -> Option<usize> {
     if tail.len() < 22 {
         return None;
     }
+    let mut found: Option<usize> = None;
     for i in (0..=tail.len() - 22).rev() {
         if read_u32(tail, i) == SIG_EOCD {
             let comment_len = u64::from(read_u16(tail, i + 20));
             let abs = tail_start + i as u64;
             if abs + 22 + comment_len == file_len {
-                return Some(i);
+                if found.is_some() {
+                    // Two end records both reach the end of the file: parsers may pick different ones.
+                    return None;
+                }
+                found = Some(i);
             }
         }
     }
-    None
+    let i = found?;
+    // Parsers that scan backwards for the first signature (without checking the comment length)
+    // would stop at a signature hidden in the comment, so the comment must not contain one.
+    let comment = &tail[i + 22..];
+    let hides_signature = comment.windows(4).any(|w| {
+        let sig = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        sig == SIG_EOCD || sig == SIG_ZIP64_EOCD || sig == SIG_ZIP64_LOCATOR
+    });
+    if hides_signature { None } else { Some(i) }
 }
 
 fn parse_zip64_eocd<R: Read + Seek>(
@@ -455,6 +540,16 @@ fn parse_zip64_eocd<R: Read + Seek>(
     if read_u32(&z64, 0) != SIG_ZIP64_EOCD {
         return Err(AppError::MalformedPackage);
     }
+    // The ZIP64 end record must run exactly up to its locator (its size field excludes the
+    // leading 12 bytes), leaving no room for a second, hidden record.
+    let record_size = read_u64(&z64, 4);
+    if z64_offset
+        .checked_add(12)
+        .and_then(|v| v.checked_add(record_size))
+        != Some(locator_offset)
+    {
+        return Err(AppError::MalformedPackage);
+    }
     let disk_num = read_u32(&z64, 16);
     let cd_start_disk = read_u32(&z64, 20);
     let entries_disk = read_u64(&z64, 24);
@@ -472,6 +567,8 @@ struct ExtraInspect {
     comp_64: Option<u64>,
     lho_64: Option<u64>,
     has_ext_time: bool,
+    /// Ids of all extra fields except ZIP64, in order of first appearance.
+    ids: Vec<u16>,
 }
 
 fn inspect_extra_fields(
@@ -486,6 +583,7 @@ fn inspect_extra_fields(
         comp_64: None,
         lho_64: None,
         has_ext_time: false,
+        ids: Vec::new(),
     };
     let mut i = 0;
     while i < extra.len() {
@@ -500,6 +598,9 @@ fn inspect_extra_fields(
         }
         let body = &extra[i..i + len];
         i += len;
+        if id != EXTRA_ID_ZIP64 && !out.ids.contains(&id) {
+            out.ids.push(id);
+        }
 
         match id {
             EXTRA_ID_ZIP64 => {
@@ -535,7 +636,7 @@ fn inspect_extra_fields(
                     return Err(AppError::MalformedPackage);
                 }
             }
-            EXTRA_ID_EXTENDED_TIMESTAMP | EXTRA_ID_NTFS_TIMESTAMP => {
+            EXTRA_ID_EXTENDED_TIMESTAMP | EXTRA_ID_NTFS_TIMESTAMP | EXTRA_ID_INFOZIP_UNIX_OLD => {
                 out.has_ext_time = true;
             }
             _ => {}
@@ -637,9 +738,16 @@ pub fn read_entry_bounded<R: Read + Seek>(
 /// Rewrites an OOXML package preserving original entry order (O2):
 /// - Entries in `remove` are omitted.
 /// - Entries in `replace` are written with explicit `1980-01-01 00:00:00` timestamp and no extra fields.
-/// - Untouched entries are copied raw (`raw_copy_file`), or touched to `1980-01-01` via `raw_copy_file_touch`
-///   without re-inflating when `normalise_timestamps_1980` is true and the entry wasn't already 1980.
+/// - Untouched entries are copied raw (`raw_copy_file`), which keeps their compressed bytes, extra
+///   fields and comments exactly.
+/// - When `normalise_timestamps_1980` is true, an untouched entry that does not already look like an
+///   Office entry (a non-1980 time, any extra field other than ZIP64, or an entry comment) is
+///   re-written as Office writes it: `1980-01-01`, no extra fields, no comment. The `zip` crate's
+///   raw copy always carries extra fields such as NTFS times (`0x000A`) and the entry comment over,
+///   so these entries are decompressed and recompressed instead; their content (CRC-32 and size)
+///   is unchanged and is checked again by the verifier.
 /// - New entries in `add` (if any, not already in original) are appended at the end with `1980-01-01`.
+/// - The archive-level comment is never copied.
 pub fn write_rebuilt_container<R: Read + Seek, W: Write + Seek>(
     src_reader: R,
     validated: &ValidatedContainer,
@@ -649,7 +757,7 @@ pub fn write_rebuilt_container<R: Read + Seek, W: Write + Seek>(
     add: &[(String, Vec<u8>)],
     normalise_timestamps_1980: bool,
 ) -> Result<W, AppError> {
-    let mut src = ZipArchive::new(src_reader).map_err(|_| AppError::MalformedPackage)?;
+    let mut src = open_validated_archive(src_reader, validated)?;
     let mut dst = ZipWriter::new(dst_writer);
 
     let office_options = SimpleFileOptions::default()
@@ -667,14 +775,13 @@ pub fn write_rebuilt_container<R: Read + Seek, W: Write + Seek>(
             dst.write_all(new_bytes)?;
             continue;
         }
-        let raw_entry = src
+        let mut entry = src
             .by_name(&entry_meta.name)
             .map_err(|_| AppError::MalformedPackage)?;
-        if normalise_timestamps_1980 && !entry_meta.is_office_1980() {
-            dst.raw_copy_file_touch(raw_entry, DateTime::default(), None)
-                .map_err(zip_write_err)?;
+        if normalise_timestamps_1980 && !entry_meta.is_office_clean() {
+            copy_entry_as_office(&mut entry, entry_meta, &mut dst)?;
         } else {
-            dst.raw_copy_file(raw_entry).map_err(zip_write_err)?;
+            dst.raw_copy_file(entry).map_err(zip_write_err)?;
         }
     }
 
@@ -685,6 +792,58 @@ pub fn write_rebuilt_container<R: Read + Seek, W: Write + Seek>(
     }
 
     dst.finish().map_err(zip_write_err)
+}
+
+/// Streams one entry's content into a fresh entry written the way Office writes it (1980-01-01,
+/// no extra fields, no comment), keeping its compression method. Reads stop one byte past the size
+/// the central directory declared, so a lying entry cannot inflate without bound, and the `zip`
+/// reader checks the CRC-32 at the end of the stream.
+fn copy_entry_as_office<R: Read, W: Write + Seek>(
+    entry: &mut R,
+    meta: &ValidatedEntry,
+    dst: &mut ZipWriter<W>,
+) -> Result<(), AppError> {
+    let method = if meta.compression_method == 0 {
+        CompressionMethod::Stored
+    } else {
+        CompressionMethod::Deflated
+    };
+    let options = SimpleFileOptions::default()
+        .compression_method(method)
+        .last_modified_time(DateTime::default())
+        .large_file(meta.uncompressed_size >= u64::from(u32::MAX));
+    if meta.name.ends_with('/') {
+        if meta.uncompressed_size != 0 {
+            return Err(AppError::MalformedPackage);
+        }
+        dst.add_directory(meta.name.as_str(), options)
+            .map_err(zip_write_err)?;
+        return Ok(());
+    }
+    dst.start_file(meta.name.as_str(), options)
+        .map_err(zip_write_err)?;
+    let mut limited = entry.take(meta.uncompressed_size.saturating_add(1));
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut copied: u64 = 0;
+    loop {
+        // A read failure here is corrupt or inconsistent entry data (including a CRC mismatch),
+        // not a problem with the destination.
+        let n = limited
+            .read(&mut buf)
+            .map_err(|_| AppError::MalformedPackage)?;
+        if n == 0 {
+            break;
+        }
+        copied += n as u64;
+        if copied > meta.uncompressed_size {
+            return Err(AppError::MalformedPackage);
+        }
+        dst.write_all(&buf[..n])?;
+    }
+    if copied != meta.uncompressed_size {
+        return Err(AppError::MalformedPackage);
+    }
+    Ok(())
 }
 
 fn zip_write_err(error: zip::result::ZipError) -> AppError {
@@ -851,7 +1010,127 @@ mod tests {
     }
 
     #[test]
-    fn normalise_timestamps_preserves_order_and_crc_without_recompressing() {
+    fn rejects_end_record_signature_hidden_in_archive_comment() {
+        let good = make_minimal_zip(&[("a.xml", b"<a/>")], DateTime::default());
+
+        // An ordinary archive comment is accepted and reported.
+        let mut with_comment = good.clone();
+        let n = with_comment.len();
+        with_comment[n - 2..n].copy_from_slice(&5u16.to_le_bytes());
+        with_comment.extend_from_slice(b"hello");
+        let v = validate_zip_container(&mut Cursor::new(&with_comment)).unwrap();
+        assert_eq!(v.archive_comment_len, 5);
+        assert!(v.has_zip_comments());
+
+        // A copy of the end record inside the comment that also reaches the end of the file:
+        // two candidates, so the archive is ambiguous.
+        let eocd_copy = good[good.len() - 22..].to_vec();
+        let mut ambiguous = good.clone();
+        let n = ambiguous.len();
+        ambiguous[n - 2..n].copy_from_slice(&22u16.to_le_bytes());
+        ambiguous.extend_from_slice(&eocd_copy);
+        assert_eq!(
+            validate_zip_container(&mut Cursor::new(&ambiguous)).unwrap_err(),
+            AppError::MalformedPackage
+        );
+
+        // A copy that does not reach the end of the file is still a signature hidden in the
+        // comment, which backwards-scanning parsers would stop at.
+        let mut hidden = good.clone();
+        let n = hidden.len();
+        hidden[n - 2..n].copy_from_slice(&23u16.to_le_bytes());
+        hidden.extend_from_slice(&eocd_copy);
+        hidden.push(b'X');
+        assert_eq!(
+            validate_zip_container(&mut Cursor::new(&hidden)).unwrap_err(),
+            AppError::MalformedPackage
+        );
+    }
+
+    #[test]
+    fn entry_lookup_is_case_insensitive_and_matches_the_zip_reader() {
+        let bytes = make_minimal_zip(
+            &[("Word/Document.xml", b"<a/>"), ("b.xml", b"<b/>")],
+            DateTime::default(),
+        );
+        let validated = validate_zip_container(&mut Cursor::new(&bytes)).unwrap();
+        assert_eq!(
+            validated.find_entry("word/document.xml").unwrap().name,
+            "Word/Document.xml"
+        );
+        assert!(validated.find_entry("missing.xml").is_none());
+        let archive = open_validated_archive(Cursor::new(&bytes), &validated).unwrap();
+        assert_eq!(archive.len(), 2);
+    }
+
+    #[test]
+    fn normalisation_drops_ntfs_extras_and_entry_comments_keeping_content() {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut w = ZipWriter::new(&mut cursor);
+            // NTFS extra: 4 reserved bytes, attribute tag 1, size 24, then three FILETIMEs.
+            let mut ntfs = vec![0u8; 4];
+            ntfs.extend_from_slice(&1u16.to_le_bytes());
+            ntfs.extend_from_slice(&24u16.to_le_bytes());
+            for _ in 0..3 {
+                ntfs.extend_from_slice(&133_000_000_000_000_000u64.to_le_bytes());
+            }
+            let mut opts = zip::write::FullFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .last_modified_time(DateTime::default())
+                .with_file_comment("reviewed");
+            opts.add_extra_field(EXTRA_ID_NTFS_TIMESTAMP, ntfs, false)
+                .unwrap();
+            w.start_file("a.xml", opts).unwrap();
+            w.write_all(b"<a>payload</a>").unwrap();
+            let stored = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .last_modified_time(DateTime::default());
+            w.start_file("b.bin", stored).unwrap();
+            w.write_all(b"plain bytes").unwrap();
+            w.finish().unwrap();
+        }
+        let src = cursor.into_inner();
+        let validated = validate_zip_container(&mut Cursor::new(&src)).unwrap();
+        let a = validated.find_entry("a.xml").unwrap();
+        assert!(a.has_extended_timestamp_extra);
+        assert!(a.has_comment);
+        assert!(!a.is_office_clean());
+        assert!(!validated.archive_timestamps.all_office_1980);
+        assert!(validated.find_entry("b.bin").unwrap().is_office_clean());
+
+        let out = write_rebuilt_container(
+            Cursor::new(&src),
+            &validated,
+            Cursor::new(Vec::new()),
+            &HashSet::new(),
+            &HashMap::new(),
+            &[],
+            true,
+        )
+        .unwrap()
+        .into_inner();
+        let out_valid = validate_zip_container(&mut Cursor::new(&out)).unwrap();
+        assert!(
+            out_valid
+                .entries
+                .iter()
+                .all(ValidatedEntry::is_office_clean)
+        );
+        assert!(out_valid.archive_timestamps.all_office_1980);
+        assert!(!out_valid.has_zip_comments());
+        assert_eq!(out_valid.find_entry("b.bin").unwrap().compression_method, 0);
+        let triples = |v: &ValidatedContainer| {
+            v.entries
+                .iter()
+                .map(|e| (e.name.clone(), e.crc32, e.uncompressed_size))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(triples(&out_valid), triples(&validated));
+    }
+
+    #[test]
+    fn normalise_timestamps_preserves_order_and_content() {
         let dt2025 = DateTime::from_date_and_time(2025, 3, 14, 15, 9, 26).unwrap();
         let src = make_minimal_zip(
             &[("first.xml", b"<1/>"), ("second.bin", b"media-bytes")],

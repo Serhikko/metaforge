@@ -7,7 +7,8 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::engines::ooxml::container::{
-    InflationBudget, MAX_XML_PART_BYTES, read_entry_bounded, validate_zip_container,
+    InflationBudget, MAX_XML_PART_BYTES, open_validated_archive, read_entry_bounded,
+    validate_zip_container,
 };
 use crate::engines::ooxml::ole2::{OLE2_MAGIC, Ole2Kind, classify_ole2};
 use crate::engines::ooxml::parts::{
@@ -95,7 +96,7 @@ fn try_classify_ooxml_zip<R: Read + Seek>(
     let ct_name = ct_entry.name.clone();
     let rels_name = rels_entry.name.clone();
     reader.seek(SeekFrom::Start(0))?;
-    let mut archive = zip::ZipArchive::new(reader).map_err(|_| AppError::MalformedPackage)?;
+    let mut archive = open_validated_archive(reader, &validated)?;
     let mut budget = InflationBudget::default_ooxml();
 
     let ct = ContentTypes::parse(&read_entry_bounded(

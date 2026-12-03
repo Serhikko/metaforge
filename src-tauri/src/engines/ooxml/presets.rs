@@ -24,7 +24,7 @@ pub enum FieldEdit<T> {
 
 /// Complete, explicit OOXML edit & clean specification.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct OoxmlEditRequest {
     // Core properties (docProps/core.xml)
     pub title: FieldEdit<String>,
@@ -54,12 +54,17 @@ pub struct OoxmlEditRequest {
     pub remove_rsids_and_doc_ids: bool,
     pub remove_excel_abs_path: bool,
     pub remove_sharepoint_custom_xml: bool,
+    /// Removes files inside the package that no relationship reaches (Office never shows them).
+    pub remove_unreferenced_parts: bool,
 
-    /// Explicit override for O10: when true, anonymises tracked-change `w:author`/`w:date` attributes
-    /// instead of blocking on tracked changes. Never silently accepts or deletes changes.
+    /// Explicit override for O10: when true, replaces every Word revision author with `Author` and
+    /// drops revision dates (in every Word part, including move ranges), and removes
+    /// `word/people.xml`, instead of blocking on tracked changes. Never accepts, rejects or
+    /// deletes changes.
     pub anonymise_tracked_changes_override: bool,
 
-    /// Layer 2 archive action (ADR-002, N1): normalises non-1980 ZIP entry timestamps to 1980-01-01.
+    /// Layer 2 archive action (ADR-002, N1): rewrites every ZIP entry the way Office stores it:
+    /// `1980-01-01 00:00:00`, no extra fields (such as NTFS times) and no entry comment.
     pub normalise_zip_timestamps_1980: bool,
 }
 
@@ -70,12 +75,15 @@ impl OoxmlEditRequest {
     }
 
     /// **Corporate Clean** preset (PLAN.md §5.1 `O14`):
-    /// - Clears `dc:creator`, `cp:lastModifiedBy`, `Company`, `Manager`, `Template`, `cp:lastPrinted`.
+    /// - Clears `dc:creator`, `cp:lastModifiedBy`, `Company`, `Manager`, `Template`,
+    ///   `HyperlinkBase`, `cp:lastPrinted`.
     /// - Resets `cp:revision` to `1` and `TotalTime` to `0`.
     /// - Leaves `dcterms:created` / `modified` unchanged.
-    /// - Normalises ZIP entry timestamps to `1980-01-01`.
-    /// - Removes comments, `people.xml`/`authors.xml`, `custom.xml` (unless sensitivity labels present),
-    ///   thumbnails, `rsids`, `docIds`, `absPath`, and SharePoint `customXml`.
+    /// - Normalises ZIP entries as Office stores them (1980-01-01, no extra fields, no comments).
+    /// - Removes comments (with their anchors and any pictures only they use),
+    ///   `people.xml`/`authors.xml`, `custom.xml` (unless sensitivity labels are present),
+    ///   thumbnails, `rsids`, `docIds`, `absPath`, SharePoint `customXml`, and files the
+    ///   document does not use.
     /// - Blocks if Word tracked changes exist unless `allow_tracked_changes_override` is explicitly true.
     pub fn corporate_clean(allow_tracked_changes_override: bool) -> Self {
         Self {
@@ -84,6 +92,7 @@ impl OoxmlEditRequest {
             company: FieldEdit::Clear,
             manager: FieldEdit::Clear,
             template: FieldEdit::Clear,
+            hyperlink_base: FieldEdit::Clear,
             revision: FieldEdit::Set { value: 1 },
             total_time: FieldEdit::Set { value: 0 },
             last_printed: FieldEdit::Clear,
@@ -93,6 +102,7 @@ impl OoxmlEditRequest {
             remove_rsids_and_doc_ids: true,
             remove_excel_abs_path: true,
             remove_sharepoint_custom_xml: true,
+            remove_unreferenced_parts: true,
             anonymise_tracked_changes_override: allow_tracked_changes_override,
             normalise_zip_timestamps_1980: true,
             ..Self::default()
@@ -104,7 +114,7 @@ impl OoxmlEditRequest {
     /// - Sets `dcterms:created` and `dcterms:modified` to `now` (minute-truncated for Word, second-precision
     ///   for Excel/PowerPoint).
     /// - Optionally clears `dc:creator` / `cp:lastModifiedBy` if `clear_authors` is true.
-    /// - Normalises ZIP entry timestamps to `1980-01-01`; leaves comments/content untouched;
+    /// - Normalises ZIP entries as Office stores them; leaves comments/content untouched;
     ///   optionally removes `rsids`/`docIds` if `remove_rsids_and_doc_ids` is true.
     pub fn fresh_document(
         kind: OoxmlKind,

@@ -22,8 +22,24 @@ function Scan-Text([string]$location, [string]$text) {
   if ($text -match '\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._$-]+') {
     $violations.Add("${location}: UNC share path pattern")
   }
-  if ($text -match '(?i)(?:w15:)?providerId="(?:AD|LiveId|OrgId|MSA|AAD)"') {
-    $violations.Add("${location}: real Microsoft account providerId")
+  # Account details written by Office into people.xml / authors.xml: only the synthetic provider
+  # (or Office's "None" for local accounts) may appear.
+  foreach ($m in [regex]::Matches($text, '(?i)providerId="([^"]*)"')) {
+    if ($m.Groups[1].Value -notin @('SyntheticProvider', 'None')) {
+      $violations.Add("${location}: non-synthetic account providerId ($($m.Groups[1].Value))")
+    }
+  }
+  if ($text -match '(?i)Windows Live') {
+    $violations.Add("${location}: Microsoft account provider name")
+  }
+  if ($text -match '(?i)userId="[0-9a-f]{16}"') {
+    $violations.Add("${location}: Microsoft account user ID pattern")
+  }
+  if ($text -match '(?i)(?:d\.docs\.live\.net/|-my\.sharepoint\.com/personal/)') {
+    $violations.Add("${location}: personal OneDrive or SharePoint address")
+  }
+  if ($text -match '(?i)\b(?:DESKTOP|LAPTOP)-[A-Z0-9]{5,}\b') {
+    $violations.Add("${location}: Windows computer name pattern")
   }
   if ($text -match 'S-1-5-21-(?!0+-0+-0+)[0-9-]+') {
     $violations.Add("${location}: Windows SID pattern")
@@ -38,6 +54,12 @@ function Scan-Text([string]$location, [string]$text) {
   if ($env:USERNAME -and $env:USERNAME.Length -ge 4 -and ($env:USERNAME.ToLowerInvariant() -notin $genericUsers)) {
     if ($text -match [regex]::Escape($env:USERNAME)) {
       $violations.Add("${location}: current OS username detected")
+    }
+  }
+  $genericHosts = @('localhost', 'runner', 'buildkitsandbox')
+  if ($env:COMPUTERNAME -and $env:COMPUTERNAME.Length -ge 4 -and ($env:COMPUTERNAME.ToLowerInvariant() -notin $genericHosts)) {
+    if ($text -match [regex]::Escape($env:COMPUTERNAME)) {
+      $violations.Add("${location}: current computer name detected")
     }
   }
 }

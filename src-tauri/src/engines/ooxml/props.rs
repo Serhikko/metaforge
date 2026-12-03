@@ -11,6 +11,7 @@ use quick_xml::name::ResolveResult;
 use quick_xml::{NsReader, Writer, XmlVersion};
 use serde::{Deserialize, Serialize};
 
+use super::parts::percent_decode_path;
 use super::w3cdtf::OoxmlDate;
 use super::xml_guard::validate_and_decode_xml;
 use crate::error::AppError;
@@ -62,9 +63,55 @@ pub struct CoreProperties {
     /// Unknown child elements preserved verbatim so round-trips never silently drop vendor properties.
     #[serde(skip)]
     pub unknown_children: Vec<Vec<u8>>,
+    /// Namespace declarations (`xmlns`, `xmlns:*`) on the original root, re-emitted on rewrite so the
+    /// prefixes used by preserved children stay declared.
+    #[serde(skip)]
+    pub root_namespace_decls: Vec<(String, String)>,
+    /// Attributes found on recognised fields (for example `xml:lang` on `dc:title`), keyed by field
+    /// and re-emitted whenever that field is written. `xsi:type` is not kept: dates get their own.
+    #[serde(skip)]
+    pub field_attributes: Vec<(String, Vec<(String, String)>)>,
+}
+
+/// Message used when a property part cannot be rewritten without changing what its preserved
+/// content means (a prefix the canonical writer needs is bound to a different namespace).
+const UNREWRITABLE_PROPERTIES: &str =
+    "This document's properties are stored in an unusual way that MetaForge cannot rewrite safely.";
+
+/// Compares two optional dates by the text stored in the file.
+fn same_date_text(a: &Option<OoxmlDate>, b: &Option<OoxmlDate>) -> bool {
+    a.as_ref().map(|d| d.raw.trim()) == b.as_ref().map(|d| d.raw.trim())
 }
 
 impl CoreProperties {
+    /// True when every recognised field (everything except preserved raw XML) matches `other`.
+    /// Dates are compared by the text written to the file.
+    pub fn same_fields(&self, other: &Self) -> bool {
+        self.title == other.title
+            && self.subject == other.subject
+            && self.creator == other.creator
+            && self.keywords == other.keywords
+            && self.description == other.description
+            && self.last_modified_by == other.last_modified_by
+            && self.revision == other.revision
+            && same_date_text(&self.created, &other.created)
+            && same_date_text(&self.modified, &other.modified)
+            && same_date_text(&self.last_printed, &other.last_printed)
+            && self.category == other.category
+            && self.content_status == other.content_status
+            && self.identifier == other.identifier
+            && self.language == other.language
+            && self.version == other.version
+    }
+
+    fn attrs_for(&self, field: &str) -> &[(String, String)] {
+        self.field_attributes
+            .iter()
+            .find(|(k, _)| k == field)
+            .map(|(_, v)| v.as_slice())
+            .unwrap_or(&[])
+    }
+
     /// Parses `docProps/core.xml`. Rejects duplicate standard properties, non-numeric `cp:revision`,
     /// malformed `dcterms:created`/`modified` dates, DOCTYPEs, and disallowed encodings (T2, Appendix A.6).
     pub fn parse(raw: &[u8]) -> Result<Self, AppError> {
@@ -85,6 +132,7 @@ impl CoreProperties {
                     if !matches_ns(&ns, NS_CP) || e.local_name().as_ref() != "coreProperties" {
                         return Err(AppError::MalformedPackage);
                     }
+                    props.root_namespace_decls = namespace_decls(e)?;
                     in_root = true;
                 }
                 Event::Empty(ref e) if !in_root => {
@@ -106,6 +154,10 @@ impl CoreProperties {
                         {
                             // Word & Excel refuse core dates missing xsi:type="dcterms:W3CDTF" (W8/X6).
                             return Err(AppError::MalformedPackage);
+                        }
+                        let attrs = field_attrs_without_xsi_type(&reader, e)?;
+                        if !attrs.is_empty() {
+                            props.field_attributes.push((field_key.to_owned(), attrs));
                         }
                         let text = read_simple_element_text(&mut reader)?;
                         assign_core_field(&mut props, field_key, text)?;
@@ -149,51 +201,114 @@ impl CoreProperties {
             )))
             .map_err(|_| AppError::Internal)?;
 
-        let mut root = BytesStart::new("cp:coreProperties");
-        root.push_attribute((
-            "xmlns:cp",
-            "http://schemas.openxmlformats.org/package/2006/metadata/core-properties",
-        ));
-        root.push_attribute(("xmlns:dc", "http://purl.org/dc/elements/1.1/"));
-        root.push_attribute(("xmlns:dcterms", "http://purl.org/dc/terms/"));
-        root.push_attribute(("xmlns:dcmitype", "http://purl.org/dc/dcmitype/"));
-        root.push_attribute(("xmlns:xsi", "http://www.w3.org/2001/XMLSchema-instance"));
+        const CANONICAL: [(&str, &str); 5] = [
+            ("xmlns:cp", NS_CP),
+            ("xmlns:dc", NS_DC),
+            ("xmlns:dcterms", NS_DCTERMS),
+            ("xmlns:dcmitype", NS_DCMITYPE),
+            ("xmlns:xsi", NS_XSI),
+        ];
+        let root =
+            root_with_namespaces("cp:coreProperties", &CANONICAL, &self.root_namespace_decls)?;
         writer
             .write_event(Event::Start(root))
             .map_err(|_| AppError::Internal)?;
 
-        write_opt_text_elem(&mut writer, "dc:title", self.title.as_deref())?;
-        write_opt_text_elem(&mut writer, "dc:subject", self.subject.as_deref())?;
-        write_opt_text_elem(&mut writer, "dc:creator", self.creator.as_deref())?;
-        write_opt_text_elem(&mut writer, "cp:keywords", self.keywords.as_deref())?;
-        write_opt_text_elem(&mut writer, "dc:description", self.description.as_deref())?;
-        write_opt_text_elem(
-            &mut writer,
+        let w = &mut writer;
+        write_field(
+            w,
+            "dc:title",
+            self.title.as_deref(),
+            self.attrs_for("title"),
+        )?;
+        write_field(
+            w,
+            "dc:subject",
+            self.subject.as_deref(),
+            self.attrs_for("subject"),
+        )?;
+        write_field(
+            w,
+            "dc:creator",
+            self.creator.as_deref(),
+            self.attrs_for("creator"),
+        )?;
+        write_field(
+            w,
+            "cp:keywords",
+            self.keywords.as_deref(),
+            self.attrs_for("keywords"),
+        )?;
+        write_field(
+            w,
+            "dc:description",
+            self.description.as_deref(),
+            self.attrs_for("description"),
+        )?;
+        write_field(
+            w,
             "cp:lastModifiedBy",
             self.last_modified_by.as_deref(),
+            self.attrs_for("last_modified_by"),
         )?;
         if let Some(rev) = self.revision {
             let s = rev.to_string();
-            write_opt_text_elem(&mut writer, "cp:revision", Some(&s))?;
+            write_field(w, "cp:revision", Some(&s), self.attrs_for("revision"))?;
         }
         if let Some(printed) = &self.last_printed {
-            write_opt_text_elem(&mut writer, "cp:lastPrinted", Some(&printed.raw))?;
+            write_field(
+                w,
+                "cp:lastPrinted",
+                Some(&printed.raw),
+                self.attrs_for("last_printed"),
+            )?;
         }
         if let Some(created) = &self.created {
-            write_w3cdtf_elem(&mut writer, "dcterms:created", &created.raw)?;
+            write_w3cdtf_elem(
+                w,
+                "dcterms:created",
+                &created.raw,
+                self.attrs_for("created"),
+            )?;
         }
         if let Some(modified) = &self.modified {
-            write_w3cdtf_elem(&mut writer, "dcterms:modified", &modified.raw)?;
+            write_w3cdtf_elem(
+                w,
+                "dcterms:modified",
+                &modified.raw,
+                self.attrs_for("modified"),
+            )?;
         }
-        write_opt_text_elem(&mut writer, "cp:category", self.category.as_deref())?;
-        write_opt_text_elem(
-            &mut writer,
+        write_field(
+            w,
+            "cp:category",
+            self.category.as_deref(),
+            self.attrs_for("category"),
+        )?;
+        write_field(
+            w,
             "cp:contentStatus",
             self.content_status.as_deref(),
+            self.attrs_for("content_status"),
         )?;
-        write_opt_text_elem(&mut writer, "dc:identifier", self.identifier.as_deref())?;
-        write_opt_text_elem(&mut writer, "dc:language", self.language.as_deref())?;
-        write_opt_text_elem(&mut writer, "cp:version", self.version.as_deref())?;
+        write_field(
+            w,
+            "dc:identifier",
+            self.identifier.as_deref(),
+            self.attrs_for("identifier"),
+        )?;
+        write_field(
+            w,
+            "dc:language",
+            self.language.as_deref(),
+            self.attrs_for("language"),
+        )?;
+        write_field(
+            w,
+            "cp:version",
+            self.version.as_deref(),
+            self.attrs_for("version"),
+        )?;
 
         for unknown in &self.unknown_children {
             writer
@@ -268,7 +383,8 @@ fn assign_core_field(
             if let Some(s) = opt {
                 let rev = s.trim().parse::<u32>().map_err(|_| {
                     AppError::InvalidProperty(
-                        "cp:revision must be a whole non-negative number.".to_owned(),
+                        "This document's revision number is not a whole number, so MetaForge cannot read its properties."
+                            .to_owned(),
                     )
                 })?;
                 props.revision = Some(rev);
@@ -276,22 +392,32 @@ fn assign_core_field(
         }
         "created" => {
             if let Some(s) = opt {
-                props.created = Some(OoxmlDate::parse(&s)?);
+                props.created = Some(parse_document_date(&s, "creation")?);
             }
         }
         "modified" => {
             if let Some(s) = opt {
-                props.modified = Some(OoxmlDate::parse(&s)?);
+                props.modified = Some(parse_document_date(&s, "last-saved")?);
             }
         }
         "last_printed" => {
             if let Some(s) = opt {
-                props.last_printed = Some(OoxmlDate::parse(&s)?);
+                props.last_printed = Some(parse_document_date(&s, "last-printed")?);
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+/// Dates stored inside the document get their own message: nothing was requested by the user and
+/// the file system is not involved, so the generic invalid-timestamp text would be untrue here.
+fn parse_document_date(text: &str, which: &str) -> Result<OoxmlDate, AppError> {
+    OoxmlDate::parse(text).map_err(|_| {
+        AppError::InvalidProperty(format!(
+            "This document's {which} date is not in a format MetaForge can read."
+        ))
+    })
 }
 
 // =================================================================================================
@@ -313,9 +439,24 @@ pub struct AppProperties {
     /// Preserves all other child elements (Pages, Words, HeadingPairs, TitlesOfParts, DocSecurity, etc.) verbatim.
     #[serde(skip)]
     pub preserved_children: Vec<Vec<u8>>,
+    /// Namespace declarations on the original root, re-emitted so preserved children keep their
+    /// prefixes bound (a file written with `ns0:`/`ns1:` prefixes stays readable).
+    #[serde(skip)]
+    pub root_namespace_decls: Vec<(String, String)>,
 }
 
 impl AppProperties {
+    /// True when every editable field matches `other` (preserved raw XML is not compared).
+    pub fn same_fields(&self, other: &Self) -> bool {
+        self.company == other.company
+            && self.manager == other.manager
+            && self.total_time == other.total_time
+            && self.application == other.application
+            && self.app_version == other.app_version
+            && self.template == other.template
+            && self.hyperlink_base == other.hyperlink_base
+    }
+
     pub fn parse(raw: &[u8]) -> Result<Self, AppError> {
         let xml = validate_and_decode_xml(raw)?;
         let mut reader = NsReader::from_reader(xml.as_ref());
@@ -336,6 +477,7 @@ impl AppProperties {
                         return Err(AppError::MalformedPackage);
                     }
                     props.is_strict_ns = matches_ns(&ns, NS_EP_STRICT);
+                    props.root_namespace_decls = namespace_decls(e)?;
                     in_root = true;
                 }
                 Event::Empty(ref e) if !in_root => {
@@ -401,23 +543,23 @@ impl AppProperties {
             NS_VT_TRANSITIONAL
         };
 
-        let mut root = BytesStart::new("Properties");
-        root.push_attribute(("xmlns", ep_ns));
-        root.push_attribute(("xmlns:vt", vt_ns));
+        let canonical = [("xmlns", ep_ns), ("xmlns:vt", vt_ns)];
+        let root = root_with_namespaces("Properties", &canonical, &self.root_namespace_decls)?;
         writer
             .write_event(Event::Start(root))
             .map_err(|_| AppError::Internal)?;
 
-        write_opt_text_elem(&mut writer, "Template", self.template.as_deref())?;
+        let w = &mut writer;
+        write_field(w, "Template", self.template.as_deref(), &[])?;
         if let Some(tt) = self.total_time {
             let s = tt.to_string();
-            write_opt_text_elem(&mut writer, "TotalTime", Some(&s))?;
+            write_field(w, "TotalTime", Some(&s), &[])?;
         }
-        write_opt_text_elem(&mut writer, "Application", self.application.as_deref())?;
-        write_opt_text_elem(&mut writer, "Manager", self.manager.as_deref())?;
-        write_opt_text_elem(&mut writer, "Company", self.company.as_deref())?;
-        write_opt_text_elem(&mut writer, "HyperlinkBase", self.hyperlink_base.as_deref())?;
-        write_opt_text_elem(&mut writer, "AppVersion", self.app_version.as_deref())?;
+        write_field(w, "Application", self.application.as_deref(), &[])?;
+        write_field(w, "Manager", self.manager.as_deref(), &[])?;
+        write_field(w, "Company", self.company.as_deref(), &[])?;
+        write_field(w, "HyperlinkBase", self.hyperlink_base.as_deref(), &[])?;
+        write_field(w, "AppVersion", self.app_version.as_deref(), &[])?;
 
         for preserved in &self.preserved_children {
             writer
@@ -459,7 +601,7 @@ fn assign_app_field(props: &mut AppProperties, local: &str, text: String) -> Res
             if let Some(s) = opt {
                 let mins = s.trim().parse::<u32>().map_err(|_| {
                     AppError::InvalidProperty(
-                        "TotalTime in docProps/app.xml must be a whole non-negative number."
+                        "This document's total editing time is not a whole number of minutes, so MetaForge cannot read its properties."
                             .to_owned(),
                     )
                 })?;
@@ -782,7 +924,7 @@ impl ContentTypes {
                 part_name,
                 content_type,
             } = entry
-                && part_name.eq_ignore_ascii_case(&norm)
+                && percent_decode_path(part_name).eq_ignore_ascii_case(&norm)
             {
                 return Some(content_type.as_str());
             }
@@ -808,7 +950,8 @@ impl ContentTypes {
         self.entries.retain(|entry| match entry {
             ContentTypeEntry::Default { .. } => true,
             ContentTypeEntry::Override { part_name, .. } => {
-                let stripped = part_name.trim_start_matches('/').to_ascii_lowercase();
+                let decoded = percent_decode_path(part_name);
+                let stripped = decoded.trim_start_matches('/').to_ascii_lowercase();
                 !removed_lower.contains(&stripped)
             }
         });
@@ -996,16 +1139,93 @@ fn serialize_empty_event(empty: &BytesStart<'_>) -> Result<Vec<u8>, AppError> {
     Ok(writer.into_inner().into_inner())
 }
 
-fn write_opt_text_elem(
+/// Raw `(key, value)` pairs of the `xmlns` / `xmlns:*` declarations on `e`. Values are kept as
+/// written (still escaped), with any `"` re-escaped so they can be emitted inside double quotes.
+fn namespace_decls(e: &BytesStart<'_>) -> Result<Vec<(String, String)>, AppError> {
+    let mut out = Vec::new();
+    for attr in e.attributes() {
+        let attr = attr.map_err(|_| AppError::MalformedPackage)?;
+        let key = attr.key.as_ref();
+        if key == "xmlns" || key.starts_with("xmlns:") {
+            out.push((key.to_owned(), raw_value_for_double_quotes(&attr.value)));
+        }
+    }
+    Ok(out)
+}
+
+/// Raw attributes of a recognised core field, except its `xsi:type` (dates are always written with
+/// `xsi:type="dcterms:W3CDTF"`, so a second copy would duplicate the attribute).
+fn field_attrs_without_xsi_type(
+    reader: &NsReader<&[u8]>,
+    e: &BytesStart<'_>,
+) -> Result<Vec<(String, String)>, AppError> {
+    let mut out = Vec::new();
+    for attr in e.attributes() {
+        let attr = attr.map_err(|_| AppError::MalformedPackage)?;
+        let (attr_ns, attr_local) = reader.resolver().resolve_attribute(attr.key);
+        if matches_ns(&attr_ns, NS_XSI) && attr_local.as_ref() == "type" {
+            continue;
+        }
+        out.push((
+            attr.key.as_ref().to_owned(),
+            raw_value_for_double_quotes(&attr.value),
+        ));
+    }
+    Ok(out)
+}
+
+/// An attribute value as written in the source is already escaped, except that a single-quoted
+/// value may contain a literal `"`. Escaping that quote keeps the value valid inside `"..."`.
+fn raw_value_for_double_quotes(raw: &str) -> String {
+    raw.replace('"', "&quot;")
+}
+
+/// Builds a root start tag with the canonical namespace declarations first, then every original
+/// declaration that does not repeat one of them. If the original bound a canonical prefix to a
+/// different namespace, preserved children using that prefix would change meaning, so the rewrite is
+/// refused instead.
+fn root_with_namespaces(
+    tag: &str,
+    canonical: &[(&str, &str)],
+    original: &[(String, String)],
+) -> Result<BytesStart<'static>, AppError> {
+    let mut content = String::from(tag);
+    for (k, v) in canonical {
+        content.push_str(&format!(" {k}=\"{v}\""));
+    }
+    for (k, v) in original {
+        if let Some((_, canon)) = canonical.iter().find(|(ck, _)| *ck == k.as_str()) {
+            if v != canon {
+                return Err(AppError::InvalidProperty(
+                    UNREWRITABLE_PROPERTIES.to_owned(),
+                ));
+            }
+            continue;
+        }
+        content.push_str(&format!(" {k}=\"{v}\""));
+    }
+    Ok(BytesStart::from_content(content, tag.len()))
+}
+
+fn start_with_attrs(tag: &str, attrs: &[(String, String)]) -> BytesStart<'static> {
+    let mut content = String::from(tag);
+    for (k, v) in attrs {
+        content.push_str(&format!(" {k}=\"{v}\""));
+    }
+    BytesStart::from_content(content, tag.len())
+}
+
+fn write_field(
     writer: &mut Writer<Cursor<Vec<u8>>>,
     tag: &str,
     value: Option<&str>,
+    attrs: &[(String, String)],
 ) -> Result<(), AppError> {
     let Some(val) = value else {
         return Ok(());
     };
     writer
-        .write_event(Event::Start(BytesStart::new(tag)))
+        .write_event(Event::Start(start_with_attrs(tag, attrs)))
         .map_err(|_| AppError::Internal)?;
     writer
         .write_event(Event::Text(BytesText::new(val)))
@@ -1020,8 +1240,9 @@ fn write_w3cdtf_elem(
     writer: &mut Writer<Cursor<Vec<u8>>>,
     tag: &str,
     value: &str,
+    attrs: &[(String, String)],
 ) -> Result<(), AppError> {
-    let mut start = BytesStart::new(tag);
+    let mut start = start_with_attrs(tag, attrs);
     start.push_attribute(("xsi:type", "dcterms:W3CDTF"));
     writer
         .write_event(Event::Start(start))
@@ -1090,6 +1311,61 @@ mod tests {
         assert!(s3.contains(
             "<vendorTag xmlns=\"https://example.invalid/vendor\">opaque-value</vendorTag>"
         ));
+    }
+
+    #[test]
+    fn rewrites_keep_original_prefixes_declared_and_field_language() {
+        // app.xml written with generated prefixes (as some XML libraries do).
+        let app_raw = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ns0:Properties xmlns:ns0="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:ns1="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><ns0:Pages>1</ns0:Pages><ns0:Company>Acme</ns0:Company><ns0:HeadingPairs><ns1:vector size="1" baseType="variant"><ns1:variant><ns1:lpstr>Title</ns1:lpstr></ns1:variant></ns1:vector></ns0:HeadingPairs></ns0:Properties>"#;
+        let mut app = AppProperties::parse(app_raw).unwrap();
+        assert_eq!(app.company.as_deref(), Some("Acme"));
+        app.company = None;
+        let out = app.to_xml_bytes().unwrap();
+        assert_eq!(
+            super::super::xml_guard::validate_xml_namespaces(&out),
+            Ok(())
+        );
+        let reparsed = AppProperties::parse(&out).unwrap();
+        assert!(reparsed.same_fields(&app));
+        assert!(
+            std::str::from_utf8(&out)
+                .unwrap()
+                .contains("<ns0:Pages>1</ns0:Pages>")
+        );
+
+        // core.xml with an extra prefix and xml:lang on the title.
+        let core_raw = br#"<?xml version="1.0" encoding="UTF-8"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:ns1="http://purl.org/dc/terms/"><dc:title xml:lang="fr-FR">Titre</dc:title><dc:creator>Pat Doe</dc:creator><ns1:contributor>Pat Doe</ns1:contributor></cp:coreProperties>"#;
+        let mut core = CoreProperties::parse(core_raw).unwrap();
+        core.creator = None;
+        let out = core.to_xml_bytes().unwrap();
+        assert_eq!(
+            super::super::xml_guard::validate_xml_namespaces(&out),
+            Ok(())
+        );
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(text.contains("<dc:title xml:lang=\"fr-FR\">Titre</dc:title>"));
+        assert!(text.contains("<ns1:contributor>Pat Doe</ns1:contributor>"));
+        assert!(!text.contains("<dc:creator>"));
+
+        // A canonical prefix bound to some other namespace cannot be rewritten safely.
+        let clash = br#"<?xml version="1.0"?><ns0:coreProperties xmlns:ns0="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="urn:not-dublin-core"><dc:thing>x</dc:thing></ns0:coreProperties>"#;
+        let parsed = CoreProperties::parse(clash).unwrap();
+        assert!(matches!(
+            parsed.to_xml_bytes(),
+            Err(AppError::InvalidProperty(_))
+        ));
+    }
+
+    #[test]
+    fn unreadable_document_dates_get_a_document_specific_message() {
+        let year_only = br#"<?xml version="1.0"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dcterms:created xsi:type="dcterms:W3CDTF">2024</dcterms:created></cp:coreProperties>"#;
+        let Err(AppError::InvalidProperty(msg)) = CoreProperties::parse(year_only) else {
+            panic!("expected InvalidProperty");
+        };
+        assert!(msg.contains("creation date"));
+        assert!(!msg.contains("file system"));
     }
 
     #[test]

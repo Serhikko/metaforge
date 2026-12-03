@@ -202,7 +202,7 @@ pub fn classify_main_part(
         return (
             OoxmlKind::StrictOoxml,
             OoxmlSupport::InspectOnly {
-                reason: "Strict OOXML packages are inspect-only in v1.".to_owned(),
+                reason: "This document is saved in the Strict Open XML format. MetaForge can show its metadata but cannot change it yet.".to_owned(),
             },
         );
     }
@@ -211,7 +211,7 @@ pub fn classify_main_part(
         return (
             OoxmlKind::UnknownOoxml,
             OoxmlSupport::InspectOnly {
-                reason: "Unrecognised Office package content type; inspect-only in v1.".to_owned(),
+                reason: "MetaForge does not recognise this kind of Office file. It can show its metadata but cannot change it.".to_owned(),
             },
         );
     };
@@ -226,14 +226,14 @@ pub fn classify_main_part(
         (
             OoxmlKind::MacroEnabledDoc,
             OoxmlSupport::InspectOnly {
-                reason: "Macro-enabled Word documents (.docm) are inspect-only in v1.".to_owned(),
+                reason: "Macro-enabled Word documents (.docm) can be inspected but not changed in this version.".to_owned(),
             },
         )
     } else if ct.eq_ignore_ascii_case(CT_XLSM) {
         (
             OoxmlKind::MacroEnabledSheet,
             OoxmlSupport::InspectOnly {
-                reason: "Macro-enabled Excel workbooks (.xlsm) are inspect-only in v1.".to_owned(),
+                reason: "Macro-enabled Excel workbooks (.xlsm) can be inspected but not changed in this version.".to_owned(),
             },
         )
     } else if ct.eq_ignore_ascii_case(CT_PPTM) || ct.eq_ignore_ascii_case(CT_PPSM) {
@@ -241,7 +241,7 @@ pub fn classify_main_part(
             OoxmlKind::MacroEnabledDeck,
             OoxmlSupport::InspectOnly {
                 reason:
-                    "Macro-enabled PowerPoint presentations (.pptm/.ppsm) are inspect-only in v1."
+                    "Macro-enabled PowerPoint presentations (.pptm, .ppsm) can be inspected but not changed in this version."
                         .to_owned(),
             },
         )
@@ -256,7 +256,7 @@ pub fn classify_main_part(
         (
             OoxmlKind::Template,
             OoxmlSupport::InspectOnly {
-                reason: "Office template and slideshow packages (.dotx/.xltx/.potx/.ppsx) are inspect-only in v1."
+                reason: "Office templates and slide shows (.dotx, .xltx, .potx, .ppsx) can be inspected but not changed in this version."
                     .to_owned(),
             },
         )
@@ -264,14 +264,16 @@ pub fn classify_main_part(
         (
             OoxmlKind::BinaryWorkbook,
             OoxmlSupport::InspectOnly {
-                reason: "Binary Excel workbooks (.xlsb) are inspect-only in v1.".to_owned(),
+                reason: "Binary Excel workbooks (.xlsb) can be inspected but not changed in this version.".to_owned(),
             },
         )
     } else {
         (
             OoxmlKind::UnknownOoxml,
             OoxmlSupport::InspectOnly {
-                reason: "Unsupported Office package type; inspect-only in v1.".to_owned(),
+                reason:
+                    "This kind of Office file can be inspected but not changed in this version."
+                        .to_owned(),
             },
         )
     }
@@ -324,6 +326,9 @@ pub fn rels_path_for(part: &str) -> String {
 /// Resolves a relative or root-relative OPC relationship `Target` against `source_part`
 /// (e.g. `source = "xl/worksheets/sheet1.xml"`, `target = "../comments1.xml"` -> `"xl/comments1.xml"`).
 /// Returns `None` if resolution escapes above package root (`..` past root).
+///
+/// Targets are URIs, so after `.`/`..` resolution each target segment is percent-decoded into the
+/// UTF-8 text a ZIP item name stores (`../comments/%D0%BA.xml` resolves to `ppt/comments/к.xml`).
 pub fn resolve_target(source_part: &str, target: &str) -> Option<String> {
     let target = target.trim();
     if target.is_empty() {
@@ -331,7 +336,7 @@ pub fn resolve_target(source_part: &str, target: &str) -> Option<String> {
     }
     // Strip fragment if any (`#...`).
     let target = target.split('#').next().unwrap_or(target);
-    let mut stack: Vec<&str> = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
     if let Some(abs) = target.strip_prefix('/') {
         for seg in abs.split('/') {
             apply_segment(&mut stack, seg)?;
@@ -340,7 +345,7 @@ pub fn resolve_target(source_part: &str, target: &str) -> Option<String> {
         if let Some((dir, _)) = source_part.rsplit_once('/') {
             for seg in dir.split('/') {
                 if !seg.is_empty() {
-                    stack.push(seg);
+                    stack.push(seg.to_owned());
                 }
             }
         }
@@ -355,7 +360,7 @@ pub fn resolve_target(source_part: &str, target: &str) -> Option<String> {
     }
 }
 
-fn apply_segment<'a>(stack: &mut Vec<&'a str>, seg: &'a str) -> Option<()> {
+fn apply_segment(stack: &mut Vec<String>, seg: &str) -> Option<()> {
     match seg {
         "" | "." => Some(()),
         ".." => {
@@ -363,10 +368,57 @@ fn apply_segment<'a>(stack: &mut Vec<&'a str>, seg: &'a str) -> Option<()> {
             Some(())
         }
         other => {
-            stack.push(other);
+            stack.push(percent_decode_segment(other));
             Some(())
         }
     }
+}
+
+/// Percent-decodes an OPC part name such as a `[Content_Types].xml` `PartName`
+/// (`/ppt/comments/%D0%BA.xml` -> `/ppt/comments/к.xml`), one segment at a time.
+pub fn percent_decode_path(path: &str) -> String {
+    if !path.contains('%') {
+        return path.to_owned();
+    }
+    path.split('/')
+        .map(percent_decode_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Decodes `%XX` escapes in one path segment. A malformed escape, an escaped `/` or `\`, or bytes
+/// that do not form UTF-8 leave the segment exactly as written (it then simply matches no entry).
+fn percent_decode_segment(seg: &str) -> String {
+    if !seg.contains('%') {
+        return seg.to_owned();
+    }
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let decoded = match (bytes.get(i + 1), bytes.get(i + 2)) {
+                (Some(h), Some(l)) if h.is_ascii_hexdigit() && l.is_ascii_hexdigit() => {
+                    let hex = [*h, *l];
+                    std::str::from_utf8(&hex)
+                        .ok()
+                        .and_then(|s| u8::from_str_radix(s, 16).ok())
+                }
+                _ => None,
+            };
+            match decoded {
+                Some(b) if b != b'/' && b != b'\\' => {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+                _ => return seg.to_owned(),
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| seg.to_owned())
 }
 
 #[cfg(test)]
@@ -391,6 +443,31 @@ mod tests {
         assert_eq!(
             resolve_target("word/document.xml", "../../escape.xml"),
             None
+        );
+    }
+
+    #[test]
+    fn percent_decodes_targets_and_part_names() {
+        assert_eq!(
+            resolve_target("ppt/slides/slide1.xml", "../comments/%D0%BA.xml").as_deref(),
+            Some("ppt/comments/\u{43a}.xml")
+        );
+        assert_eq!(
+            resolve_target("word/document.xml", "media/a%20b.png").as_deref(),
+            Some("word/media/a b.png")
+        );
+        // Escaped separators and malformed escapes are left alone.
+        assert_eq!(
+            resolve_target("word/document.xml", "a%2Fb.xml").as_deref(),
+            Some("word/a%2Fb.xml")
+        );
+        assert_eq!(
+            resolve_target("word/document.xml", "a%zz.xml").as_deref(),
+            Some("word/a%zz.xml")
+        );
+        assert_eq!(
+            percent_decode_path("/ppt/comments/%D0%BA.xml"),
+            "/ppt/comments/\u{43a}.xml"
         );
     }
 

@@ -1,7 +1,7 @@
 //! Minimal read-only OLE2 Compound File Binary Format (CFBF) classifier (O12).
 //!
 //! Distinguishes password-encrypted OOXML (`EncryptionInfo`), Rights Management / IRM protected packages
-//! (`\x06DataSpaces` / `DRMEncryptedDataSpace`), and legacy binary Office formats (`WordDocument`,
+//! (`DRMEncryptedDataSpace` / `DRMEncryptedTransform`), and legacy binary Office formats (`WordDocument`,
 //! `Workbook`, `PowerPoint Document`) without trusting file extensions or invoking external parsers.
 
 use std::collections::HashSet;
@@ -74,9 +74,12 @@ pub fn classify_ole2<R: Read + Seek>(reader: &mut R) -> Ole2Kind {
         names.iter().any(|n| n.to_ascii_lowercase().contains(&low))
     };
 
-    // RMS/IRM files often also contain EncryptionInfo, so check DataSpaces/DRM markers first.
-    if has("\u{0006}DataSpaces")
-        || has_contains("DRMEncryptedDataSpace")
+    // Password-encrypted OOXML (MS-OFFCRYPTO) also carries a `\x06DataSpaces` storage (with a
+    // `StrongEncryptionDataSpace`), so that storage alone does not mean Rights Management. Only the
+    // DRM-specific data-space and transform names identify an RMS/IRM-protected file, and they are
+    // checked first because such files also contain `EncryptedPackage`.
+    if has_contains("DRMEncryptedDataSpace")
+        || has_contains("DRMEncryptedTransform")
         || has_contains("DRMContent")
         || has_contains("RMDataSpace")
     {
@@ -255,7 +258,19 @@ mod tests {
             Ole2Kind::EncryptedOoxml
         );
 
-        let rms = build_synthetic_ole2(&["\u{0006}DataSpaces", "EncryptionInfo"]);
+        // A password-encrypted file also has a DataSpaces storage; it must not be called RMS.
+        let enc_with_dataspaces =
+            build_synthetic_ole2(&["\x06DataSpaces", "EncryptionInfo", "EncryptedPackage"]);
+        assert_eq!(
+            classify_ole2(&mut Cursor::new(enc_with_dataspaces)),
+            Ole2Kind::EncryptedOoxml
+        );
+
+        let rms = build_synthetic_ole2(&[
+            "\x06DataSpaces",
+            "\x09DRMEncryptedDataSpace",
+            "EncryptedPackage",
+        ]);
         assert_eq!(
             classify_ole2(&mut Cursor::new(rms)),
             Ole2Kind::RightsManaged

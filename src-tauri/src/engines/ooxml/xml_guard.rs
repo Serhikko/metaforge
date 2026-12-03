@@ -1,14 +1,18 @@
 //! XML security pre-check for untrusted OOXML parts (T2 #3, O6).
 //!
 //! Enforces:
-//! - Only UTF-8 or UTF-16 (LE/BE) encodings are accepted; UTF-16 is decoded to UTF-8.
+//! - Only UTF-8 or UTF-16 (LE/BE) encodings are accepted. UTF-16 is decoded to UTF-8 and its XML
+//!   declaration is rewritten to `encoding="UTF-8"`, so every consumer (and every rewritten part)
+//!   sees bytes whose declaration matches their actual encoding.
+//! - UTF-8 bytes that declare a UTF-16 encoding are rejected, as Office and .NET refuse them.
 //! - Any `<!DOCTYPE ...>` declaration is rejected (`AppError::MalformedPackage`).
 //! - Nesting depth is strictly capped (`MAX_XML_DEPTH = 256`).
 
 use std::borrow::Cow;
 
-use quick_xml::Reader;
 use quick_xml::events::Event;
+use quick_xml::name::ResolveResult;
+use quick_xml::{NsReader, Reader};
 
 use crate::error::AppError;
 
@@ -21,6 +25,39 @@ pub fn validate_and_decode_xml(raw: &[u8]) -> Result<Cow<'_, [u8]>, AppError> {
     let utf8 = decode_utf8_or_utf16(raw)?;
     scan_xml_safety(utf8.as_ref())?;
     Ok(utf8)
+}
+
+/// Stricter check used on rewritten parts before a save is committed (F2): the part must pass
+/// [`validate_and_decode_xml`] and every element and attribute prefix must be bound to a declared
+/// namespace (an undeclared prefix makes .NET, and therefore Office tooling, reject the part).
+pub fn validate_xml_namespaces(raw: &[u8]) -> Result<(), AppError> {
+    let xml = validate_and_decode_xml(raw)?;
+    let mut reader = NsReader::from_reader(xml.as_ref());
+    reader.config_mut().check_end_names = true;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let (ns, event) = reader
+            .read_resolved_event_into(&mut buf)
+            .map_err(|_| AppError::MalformedPackage)?;
+        match event {
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                if matches!(ns, ResolveResult::Unknown(_)) {
+                    return Err(AppError::MalformedPackage);
+                }
+                for attr in e.attributes() {
+                    let attr = attr.map_err(|_| AppError::MalformedPackage)?;
+                    let (attr_ns, _) = reader.resolver().resolve_attribute(attr.key);
+                    if matches!(attr_ns, ResolveResult::Unknown(_)) {
+                        return Err(AppError::MalformedPackage);
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn decode_utf8_or_utf16(raw: &[u8]) -> Result<Cow<'_, [u8]>, AppError> {
@@ -66,7 +103,45 @@ fn decode_utf16(body: &[u8], little_endian: bool) -> Result<Vec<u8>, AppError> {
         let ch = decoded.map_err(|_| AppError::MalformedPackage)?;
         s.push(ch);
     }
-    Ok(s.into_bytes())
+    Ok(rewrite_declared_encoding_to_utf8(s).into_bytes())
+}
+
+/// The bytes handed to callers are UTF-8 after decoding, so an `encoding="UTF-16"` pseudo-attribute
+/// in the XML declaration is rewritten to `UTF-8`. Otherwise a rewritten part would be BOM-less UTF-8
+/// that claims to be UTF-16, which XML parsers must reject.
+fn rewrite_declared_encoding_to_utf8(s: String) -> String {
+    if !s.starts_with("<?xml") {
+        return s;
+    }
+    let Some(decl_end) = s.find("?>") else {
+        return s;
+    };
+    let decl = &s[..decl_end];
+    let Some(enc_pos) = decl.find("encoding") else {
+        return s;
+    };
+    let after_key = &decl[enc_pos + "encoding".len()..];
+    let trimmed = after_key.trim_start();
+    let Some(after_eq) = trimmed.strip_prefix('=') else {
+        return s;
+    };
+    let value_part = after_eq.trim_start();
+    let Some(quote) = value_part
+        .chars()
+        .next()
+        .filter(|c| *c == '"' || *c == '\'')
+    else {
+        return s;
+    };
+    let value_start_in_decl = decl.len() - value_part.len() + 1;
+    let Some(value_len) = decl[value_start_in_decl..].find(quote) else {
+        return s;
+    };
+    let mut out = String::with_capacity(s.len());
+    out.push_str(&s[..value_start_in_decl]);
+    out.push_str("UTF-8");
+    out.push_str(&s[value_start_in_decl + value_len..]);
+    out
 }
 
 fn scan_xml_safety(utf8_bytes: &[u8]) -> Result<(), AppError> {
@@ -107,10 +182,13 @@ fn scan_xml_safety(utf8_bytes: &[u8]) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Encodings accepted in the declaration of the (already UTF-8) bytes being scanned. UTF-16 input
+/// had its declaration rewritten during decoding, so a remaining UTF-16 declaration means UTF-8 bytes
+/// that claim to be UTF-16, which .NET refuses ("There is no Unicode byte order mark").
 fn is_allowed_encoding(enc: &str) -> bool {
     matches!(
         enc.trim().to_ascii_uppercase().as_str(),
-        "UTF-8" | "UTF8" | "UTF-16" | "UTF-16LE" | "UTF-16BE" | "US-ASCII" | "ASCII"
+        "UTF-8" | "UTF8" | "US-ASCII" | "ASCII"
     )
 }
 
@@ -156,10 +234,48 @@ mod tests {
             utf16.extend_from_slice(&u.to_le_bytes());
         }
         let decoded = validate_and_decode_xml(&utf16).unwrap();
-        assert!(
-            std::str::from_utf8(&decoded)
-                .unwrap()
-                .contains("<root>ok</root>")
+        let text = std::str::from_utf8(&decoded).unwrap();
+        assert!(text.contains("<root>ok</root>"));
+        // The declaration now matches the UTF-8 bytes it is attached to.
+        assert!(text.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+
+        // Big-endian, single-quoted, with a standalone pseudo-attribute after the encoding.
+        let be_str = "<?xml version='1.0' encoding='utf-16' standalone='yes'?><r/>";
+        let mut be = vec![0xFEu8, 0xFFu8];
+        for u in be_str.encode_utf16() {
+            be.extend_from_slice(&u.to_be_bytes());
+        }
+        let decoded_be = validate_and_decode_xml(&be).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&decoded_be).unwrap(),
+            "<?xml version='1.0' encoding='UTF-8' standalone='yes'?><r/>"
+        );
+    }
+
+    #[test]
+    fn rejects_utf8_bytes_that_declare_utf16() {
+        let lying = b"<?xml version=\"1.0\" encoding=\"UTF-16\"?><root/>";
+        assert_eq!(
+            validate_and_decode_xml(lying),
+            Err(AppError::MalformedPackage)
+        );
+    }
+
+    #[test]
+    fn namespace_check_rejects_undeclared_prefixes() {
+        let ok = br#"<a:root xmlns:a="urn:a" xml:lang="en"><a:child a:x="1"/></a:root>"#;
+        assert_eq!(validate_xml_namespaces(ok), Ok(()));
+
+        let undeclared_element = br#"<root xmlns="urn:r"><ns0:Pages>1</ns0:Pages></root>"#;
+        assert_eq!(
+            validate_xml_namespaces(undeclared_element),
+            Err(AppError::MalformedPackage)
+        );
+
+        let undeclared_attr = br#"<root xmlns="urn:r"><child ns1:x="1"/></root>"#;
+        assert_eq!(
+            validate_xml_namespaces(undeclared_attr),
+            Err(AppError::MalformedPackage)
         );
     }
 }

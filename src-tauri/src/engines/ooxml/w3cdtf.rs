@@ -42,6 +42,12 @@ impl OoxmlDate {
     /// Parses a W3CDTF string (`YYYY-MM-DD`, minute-precision, second-precision, or sub-second).
     pub fn parse(text: &str) -> Result<Self, AppError> {
         let trimmed = text.trim();
+        // Every W3CDTF form is plain ASCII. Rejecting anything else up front also keeps the
+        // fixed-position slicing below on character boundaries (a non-ASCII byte at a field
+        // position would otherwise panic when the `&str` is sliced).
+        if !trimmed.is_ascii() {
+            return Err(AppError::InvalidTimestamp);
+        }
         let bytes = trimmed.as_bytes();
         if bytes.len() < 10 || bytes.len() > 64 {
             return Err(AppError::InvalidTimestamp);
@@ -204,6 +210,10 @@ mod tests {
             "2023-02-29",
             "2020-13-01",
             "2020-01-01T25:00Z",
+            // Non-ASCII characters in fixed positions must be rejected without panicking.
+            "2020-01-01T10:0\u{e9}",
+            "2020-01-01T1\u{e9}:00Z",
+            "2020-01-\u{e9}1",
         ] {
             assert_eq!(
                 OoxmlDate::parse(bad),
