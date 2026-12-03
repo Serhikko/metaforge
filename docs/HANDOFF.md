@@ -1,7 +1,7 @@
 # Session Handoff
 
 - **Last updated:** 2026-12-03
-- **Current Milestone:** M2 — complete locally, after two review passes that found and fixed defects. Next: **M3 — Native OOXML Engine (`.docx`, `.xlsx`, `.pptx`) + Real Office Gate**.
+- **Current Milestone:** M2 — complete, CI green, after two review passes that found and fixed defects. Next: **M3 — Native OOXML Engine (`.docx`, `.xlsx`, `.pptx`) + Real Office Gate**.
 - **Branch:** `main`. Code state: commit `0d839a3` (`fix(m2): word cloud, online-only and time-zone findings as what was observed`), on top of `2fb1eb8` (second review pass), `2d891b2` (first review pass) and `76bb772` (first M2 commit).
 - **Pushed:** `main` is on GitHub. CI passed on `1295078` (the code of `0d839a3` plus its handoff), run `47097503655` on `windows-latest`, 2026-12-03: fmt, clippy, 102 unit + 28 NTFS integration tests, `cargo deny`.
 
