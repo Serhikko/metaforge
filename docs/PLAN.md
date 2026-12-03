@@ -297,12 +297,18 @@ metaforge/
   - [x] **M2 Exit Gate:** Automated NTFS tests covering the `F1` replace matrix, tunnelling, 100 ns round-trip, and table-tested timestamp explanation rules (102 unit + 28 integration tests, run locally).
     - [x] CI green on GitHub for the M2 commits (2026-12-03, `windows-latest`, 102 unit + 28 NTFS integration tests)
     - [ ] Not yet verified on real volumes or services: FAT32/exFAT and network shares (the fallback path is tested on NTFS through an injected `ReplaceFileW` failure), a real Controlled Folder Access denial, a real OneDrive online-only file
-- [ ] **M3 — Native OOXML Engine (`.docx`, `.xlsx`, `.pptx`) + Real Office Gate**
-  - [ ] Implement strict ZIP pre-validator, counting-reader caps, `raw_copy_file` + 1980 stamps, relationship-type discovery
-  - [ ] Implement typed `core.xml`/`app.xml`/`custom.xml`/`*.rels`/`[Content_Types].xml` + streaming `quick-xml` story filter
-  - [ ] Implement broad detectors + narrow 4-layer cleanups (Word/Excel/PowerPoint comments, Excel 4-piece notes, rsids, docIds, `absPath`, SharePoint `customXml`, tracked-change block/anonymize) + `Corporate Clean` & `Fresh Document` presets
+- [ ] **M3 — Native OOXML Engine (`.docx`, `.xlsx`, `.pptx`) + Real Office Gate** (engine, tests, and real Microsoft 365 open-check complete 2026-12-03; Open XML SDK validation and LibreOffice fixtures remain open)
+  - [x] Implement strict ZIP pre-validator, counting-reader caps, `raw_copy_file` + 1980 stamps, relationship-type discovery
+  - [x] Implement typed `core.xml`/`app.xml`/`custom.xml`/`*.rels`/`[Content_Types].xml` + streaming `quick-xml` story filter
+  - [x] Implement broad detectors + narrow 4-layer cleanups (Word/Excel/PowerPoint comments, Excel 4-piece notes, rsids, docIds, `absPath`, SharePoint `customXml`, tracked-change block/anonymize) + `Corporate Clean` & `Fresh Document` presets
   - [ ] Commit sanitized Office-authored & LibreOffice fixtures + CI PII-leak grep check
+    - [x] Sanitized Microsoft 365 (build `16.0.20625`) `.docx`, `.xlsx`, and `.pptx` fixtures + `scripts/check-fixture-pii.ps1` in CI + Rust PII hygiene test
+    - [ ] LibreOffice-authored OOXML fixtures (LibreOffice was not installed in the local environment)
   - [ ] **M3 Exit Gate:** No-op byte-identity property tests pass; malformed/duplicate-entry/zip-bomb tests pass; real Microsoft 365 automation open-check (Word/Excel/PowerPoint) + Open XML SDK validation pass on every cleaned fixture.
+    - [x] No-op byte-identity property test passes on every part of all four checked-in Office fixtures; malformed/duplicate-entry/Unicode-extra/DOCTYPE/bad-encoding/polyglot/zip-bomb tests pass (22 OOXML unit + 1 router unit + 19 M3 integration tests)
+    - [x] Real Microsoft 365 automation open-check (`scripts/labs/check-ooxml-office.ps1`) passed 9/9 on Office build `16.0.20625` (5 Word opens with `OpenAndRepair := False`, 2 Excel opens, 2 PowerPoint opens)
+    - [ ] Open XML SDK validation (no `.NET SDK` installed in the local environment)
+    - [ ] CI green on GitHub for the M3 commits (not yet pushed)
 - [ ] **M4 — PDF Corpus Spike & PDF Engine**
   - [ ] Run time-boxed `lopdf` corpus spike (100–300 real-world PDFs) against `qpdf --check`, `catch_unwind`, raster equality, and memory budget; lock `lopdf` vs `qpdf` fallback decision
   - [ ] Implement `PdfEngine` (`/Info` + XMP sync edit, full-rewrite strip with `prune_objects()` & `/ID` regen, Cyrillic/CJK encoding, encrypted/signed/PDF-A handling)
