@@ -17,7 +17,7 @@ mod windows;
 pub use windows::{
     CREATE_NO_WINDOW, KillOnCloseJob, ascii_path, attributes_indicate_online_only,
     available_disk_space, classify_replace_error, controlled_folder_access, decode_path,
-    encode_path, is_in_use, is_protected_user_folder, list_alternate_streams,
+    encode_path, is_in_use, is_open_elsewhere, is_protected_user_folder, list_alternate_streams,
     local_to_utc_historical, move_file_ex_replace, move_file_no_replace, open_attributes_only,
     open_for_attribute_update, open_read_no_atime, read_attributes_info, read_basic_times,
     read_change_time, read_dacl_descriptor, read_file_attributes, read_identity,
@@ -33,7 +33,7 @@ mod unix;
 pub use unix::{
     KillOnCloseJob, ascii_path, attributes_indicate_online_only, available_disk_space,
     classify_replace_error, controlled_folder_access, decode_path, encode_path, is_in_use,
-    is_protected_user_folder, list_alternate_streams, local_to_utc_historical,
+    is_open_elsewhere, is_protected_user_folder, list_alternate_streams, local_to_utc_historical,
     move_file_ex_replace, move_file_no_replace, open_attributes_only, open_for_attribute_update,
     open_read_no_atime, read_attributes_info, read_basic_times, read_change_time,
     read_dacl_descriptor, read_file_attributes, read_identity, read_zone_identifier,
@@ -124,19 +124,25 @@ pub enum ReplaceFailure {
 }
 
 /// The result of resolving a zone-less local date and time with the time-zone rules for that date.
+///
+/// This is what the operating system's time-zone data says, which is not always what happened. Windows
+/// keeps one set of rules per calendar year, so for a zone whose rules changed between two years it can
+/// call a local time within hours of 1 January repeated or skipped although it happened exactly once.
+/// Messages built on this say what Windows reports and do not assert a clock change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalTimeResolution {
-    /// The local time happened exactly once.
+    /// The local time maps to exactly one instant.
     Unique {
         utc: CivilDateTime,
         offset_minutes: i16,
     },
-    /// The clocks were set back over this local time, so it happened twice; this is the instant Windows picks.
+    /// The local time maps to two instants, normally because the clocks were set back over it; this is
+    /// the instant Windows picks.
     Ambiguous {
         utc: CivilDateTime,
         offset_minutes: i16,
     },
-    /// The clocks were set forward over this local time, so it never happened.
+    /// No instant maps to this local time, normally because the clocks were set forward over it.
     Nonexistent,
     /// The time-zone rules could not be read.
     Unavailable,

@@ -229,6 +229,33 @@ fn no_free_name() -> AppError {
     AppError::SaveFailed("no free file name was found for the copy".to_owned())
 }
 
+/// A save that did not happen: what to tell the user, and what the attempt left behind.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{error}")]
+pub struct SaveError {
+    pub error: AppError,
+    /// The original as the failed attempt left it, when the attempt had to touch it.
+    ///
+    /// An in-place overwrite clears a Read-only attribute before the replacement, and Windows may move the
+    /// original aside for an instant. When the save then fails both are put back: content, size and
+    /// modified time are as they were, but the file system's change time has moved, so the snapshot
+    /// recorded when the file was added no longer matches. This is the snapshot that does. Pass it to
+    /// `FileRegistry::refresh_after_save` so the user can try again without adding the file anew.
+    ///
+    /// `None` when the original was not touched (its recorded snapshot is still valid) or when it is no
+    /// longer under its name.
+    pub original_after: Option<Snapshot>,
+}
+
+impl From<AppError> for SaveError {
+    fn from(error: AppError) -> Self {
+        Self {
+            error,
+            original_after: None,
+        }
+    }
+}
+
 /// Commits a verified staged file according to `mode`.
 ///
 /// `original` is re-checked against `expected_snapshot` immediately before anything is modified, and
@@ -239,7 +266,7 @@ pub fn commit_staged_file(
     expected_snapshot: Snapshot,
     mode: SaveMode,
     final_os_times: TargetOsTimestamps,
-) -> Result<ReplaceOutcome, AppError> {
+) -> Result<ReplaceOutcome, SaveError> {
     // Refuse what can be refused while nothing has changed yet.
     platform::validate_os_timestamps(final_os_times.created, final_os_times.modified)?;
     match &mode {
@@ -247,7 +274,7 @@ pub fn commit_staged_file(
         SaveMode::OverwriteInPlace {
             confirmed_irreversible: false,
             ..
-        } => return Err(AppError::OverwriteNotConfirmed),
+        } => return Err(AppError::OverwriteNotConfirmed.into()),
         SaveMode::CopyToPath(_) | SaveMode::OverwriteInPlace { .. } => {}
     }
     // Re-verify the original immediately before commit (ADR-009).
@@ -258,14 +285,14 @@ pub fn commit_staged_file(
         .map_err(|error| staged_file_error(error, staged.path()))?;
 
     match mode {
-        SaveMode::Copy { suffix } => commit_as_copy(staged, original, &suffix, final_os_times),
-        SaveMode::CopyToPath(destination) => commit_to_path(
+        SaveMode::Copy { suffix } => Ok(commit_as_copy(staged, original, &suffix, final_os_times)?),
+        SaveMode::CopyToPath(destination) => Ok(commit_to_path(
             staged,
             original,
             expected_snapshot.identity,
             &destination,
             final_os_times,
-        ),
+        )?),
         SaveMode::OverwriteInPlace { allow_readonly, .. } => commit_in_place_with(
             &platform::replace_file_w,
             staged,
@@ -634,18 +661,37 @@ struct CapturedOriginal {
 
 /// Puts the Read-only attribute back on the original when the overwrite does not go through.
 ///
-/// It works through a handle, which keeps pointing at the original file even if Windows renamed it aside
-/// or another hard link is the only name it has left.
+/// While `ReplaceFileW` may run it works through an open handle, which keeps pointing at the original
+/// even if Windows renames it aside or another hard link is the only name it has left. `MoveFileExW`
+/// cannot replace a file while any handle to it is open, so the handle is released before the fallback;
+/// the attribute is then put back through the path, and only if the path still leads to the same file.
 struct ReadOnlyGuard {
-    old_file: File,
+    old_file: Option<File>,
+    path: PathBuf,
+    identity: FileIdentity,
     attributes: u32,
     restore_old: bool,
 }
 
+impl ReadOnlyGuard {
+    fn release_handle(&mut self) {
+        self.old_file = None;
+    }
+}
+
 impl Drop for ReadOnlyGuard {
     fn drop(&mut self) {
-        if self.restore_old {
-            let _ = platform::write_file_attributes_by_handle(&self.old_file, self.attributes);
+        if !self.restore_old {
+            return;
+        }
+        let file = self.old_file.take().or_else(|| {
+            let file = platform::open_for_attribute_update(&self.path).ok()?;
+            let same_file =
+                platform::read_identity(&file).is_ok_and(|identity| identity == self.identity);
+            same_file.then_some(file)
+        });
+        if let Some(file) = file {
+            let _ = platform::write_file_attributes_by_handle(&file, self.attributes);
         }
     }
 }
@@ -654,6 +700,16 @@ impl Drop for ReadOnlyGuard {
 /// `(target, replacement)`.
 type ReplaceFn<'a> = &'a dyn Fn(&Path, &Path) -> io::Result<()>;
 
+/// The original after a failed attempt that had to touch it: still the same file with the same size and
+/// modified time, so only the file system's change time can have moved.
+fn vouch_for_original(original: &Path, expected: Snapshot) -> Option<Snapshot> {
+    let now = platform::snapshot(original).ok()?;
+    (now.identity == expected.identity
+        && now.size == expected.size
+        && now.modified == expected.modified)
+        .then_some(now)
+}
+
 fn commit_in_place_with(
     replace: ReplaceFn<'_>,
     staged: VerifiedStagedFile,
@@ -661,6 +717,36 @@ fn commit_in_place_with(
     expected: Snapshot,
     allow_readonly: bool,
     final_os_times: TargetOsTimestamps,
+) -> Result<ReplaceOutcome, SaveError> {
+    let mut touched = false;
+    let result = overwrite_in_place(
+        replace,
+        staged,
+        original,
+        expected,
+        allow_readonly,
+        final_os_times,
+        &mut touched,
+    );
+    // Every guard has run by now, so the original is as this attempt leaves it.
+    result.map_err(|error| SaveError {
+        original_after: if touched {
+            vouch_for_original(original, expected)
+        } else {
+            None
+        },
+        error,
+    })
+}
+
+fn overwrite_in_place(
+    replace: ReplaceFn<'_>,
+    staged: VerifiedStagedFile,
+    original: &Path,
+    expected: Snapshot,
+    allow_readonly: bool,
+    final_os_times: TargetOsTimestamps,
+    touched: &mut bool,
 ) -> Result<ReplaceOutcome, AppError> {
     let mut warnings = Vec::new();
 
@@ -689,12 +775,21 @@ fn commit_in_place_with(
     };
     drop(handle);
 
+    // Found out before anything is touched, so a document that is open elsewhere stays exactly as it was.
+    if platform::is_in_use(original) {
+        return Err(AppError::FileInUse);
+    }
+
     if attrs.hard_link_count > 1 {
         warnings.push(format!(
             "This file has {} hard links. Replacing this name leaves the other link(s) pointing to the old content.",
             attrs.hard_link_count
         ));
     }
+
+    // From here on a failed attempt can leave a trace on the original (an attribute cleared and put back,
+    // a move aside and back), which moves its change time. The caller is then handed the new snapshot.
+    *touched = true;
 
     let mut read_only_guard = None;
     if attrs.read_only {
@@ -706,7 +801,9 @@ fn commit_in_place_with(
         )
         .map_err(|error| map_place_error(error, original))?;
         read_only_guard = Some(ReadOnlyGuard {
-            old_file,
+            old_file: Some(old_file),
+            path: original.to_path_buf(),
+            identity: expected.identity,
             attributes: attrs.raw_attributes,
             restore_old: true,
         });
@@ -717,6 +814,11 @@ fn commit_in_place_with(
         Ok(()) => staged.mark_placed(),
         Err(error) => match platform::classify_replace_error(&error) {
             ReplaceFailure::Unsupported => {
+                // Nothing has moved. `MoveFileExW` cannot replace a file that has an open handle, the
+                // guard's own included.
+                if let Some(guard) = read_only_guard.as_mut() {
+                    guard.release_handle();
+                }
                 with_busy_retry(original, || {
                     platform::move_file_ex_replace(staged.path(), original)
                 })
@@ -731,7 +833,7 @@ fn commit_in_place_with(
                 ));
             }
             ReplaceFailure::PartiallyDone => {
-                recover_partial_replace(staged, original, expected.identity)?;
+                recover_partial_replace(staged, original, expected, attrs.hard_link_count > 1)?;
                 used_fallback = true;
                 warnings.push(reapply_captured(
                     original,
@@ -742,15 +844,32 @@ fn commit_in_place_with(
             }
             // Nothing was changed: the original is intact and the staged file is deleted on return.
             ReplaceFailure::Busy | ReplaceFailure::Other => {
-                return Err(place_error(error, original));
+                let original_gone = std::fs::symlink_metadata(original)
+                    .is_err_and(|gone| gone.kind() == io::ErrorKind::NotFound);
+                return Err(if original_gone {
+                    AppError::FileMissing
+                } else {
+                    place_error(error, original)
+                });
             }
         },
     }
 
-    // The new file now has the name; the guard's handle still points at the old file. That one lives on
-    // only if other hard links point at it, and then it gets its Read-only attribute back.
+    // The new file now has the name. The old one lives on only if other hard links point at it, and then
+    // it gets its Read-only attribute back through the guard's handle.
     if let Some(mut guard) = read_only_guard.take() {
-        guard.restore_old = attrs.hard_link_count > 1;
+        let old_file_lives_on = attrs.hard_link_count > 1;
+        if old_file_lives_on && guard.old_file.is_none() {
+            // The fallback had to give the handle up, and the old file's other names are not known.
+            guard.restore_old = false;
+            warnings.push(
+                "The original's other hard link(s) are no longer marked Read-only; on this drive that \
+                 could not be put back."
+                    .to_owned(),
+            );
+        } else {
+            guard.restore_old = old_file_lives_on;
+        }
         drop(guard);
         if platform::write_file_attributes(original, attrs.raw_attributes).is_err() {
             warnings.push(
@@ -841,21 +960,40 @@ fn reapply_captured(
     message
 }
 
+/// Whether `path` is the original. Where a file keeps its id for its whole life (NTFS, ReFS) the id
+/// decides. Elsewhere it cannot: FAT and exFAT derive the id from the file's place in its folder, and some
+/// network and virtual drives report none. There the size and modified time recorded for the original
+/// are compared instead.
+fn is_original_file(path: &Path, expected: &Snapshot, stable_ids: bool) -> bool {
+    let Ok(file) = platform::open_attributes_only(path) else {
+        return false;
+    };
+    if stable_ids {
+        return platform::read_identity(&file).is_ok_and(|identity| identity == expected.identity);
+    }
+    platform::snapshot_handle(&file)
+        .is_ok_and(|now| now.size == expected.size && now.modified == expected.modified)
+}
+
 /// Finds the original after Windows renamed it aside during a replacement that then failed. `ReplaceFileW`
-/// uses a name beginning with the original's own name followed by `~RF`; those are looked at first, then
-/// the rest of the folder, always matching on file identity and never on the name alone.
-fn find_original_aside(original: &Path, identity: FileIdentity) -> Option<PathBuf> {
+/// uses a name beginning with the original's own name followed by `~RF`; every such name is looked at.
+///
+/// With `rf_names_only` nothing else is. That is required when the original has other hard links (each
+/// of them is the same file, and none of them is the one Windows moved) and when files cannot be told
+/// apart by id. Otherwise the rest of the folder is searched by file id as well, in case Windows used a
+/// name that is not the expected one.
+fn find_original_aside(
+    original: &Path,
+    is_original: &dyn Fn(&Path) -> bool,
+    rf_names_only: bool,
+) -> Option<PathBuf> {
     let parent = original.parent()?;
     let prefix = format!(
         "{}~rf",
         original.file_name()?.to_string_lossy().to_lowercase()
     );
     let mut others = Vec::new();
-    for entry in std::fs::read_dir(parent)
-        .ok()?
-        .flatten()
-        .take(MAX_RECOVERY_SCAN)
-    {
+    for entry in std::fs::read_dir(parent).ok()?.flatten() {
         let path = entry.path();
         if entry
             .file_name()
@@ -863,16 +1001,17 @@ fn find_original_aside(original: &Path, identity: FileIdentity) -> Option<PathBu
             .to_lowercase()
             .starts_with(&prefix)
         {
-            if identity_at(&path) == Some(identity) {
+            if is_original(&path) {
                 return Some(path);
             }
-        } else if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        } else if !rf_names_only
+            && others.len() < MAX_RECOVERY_SCAN
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
             others.push(path);
         }
     }
-    others
-        .into_iter()
-        .find(|path| identity_at(path) == Some(identity))
+    others.into_iter().find(|path| is_original(path))
 }
 
 /// Sorts out the state after `ReplaceFileW` reported that it stopped part-way.
@@ -882,31 +1021,37 @@ fn find_original_aside(original: &Path, identity: FileIdentity) -> Option<PathBu
 fn recover_partial_replace(
     staged: VerifiedStagedFile,
     original: &Path,
-    identity: FileIdentity,
+    expected: Snapshot,
+    has_other_links: bool,
 ) -> Result<(), AppError> {
     let not_completed =
         || AppError::SaveFailed("Windows could not complete the replacement".to_owned());
+    let stable_ids = expected.identity.is_known()
+        && matches!(
+            platform::volume_filesystem(original),
+            VolumeFs::Ntfs | VolumeFs::ReFs
+        );
+    let is_original = |path: &Path| is_original_file(path, &expected, stable_ids);
 
-    if identity.is_known() {
-        // The original is under its own name: nothing moved, or Windows rolled the replacement back by
-        // itself (error 1176; its roll-back was observed to put the original back even over a file that
-        // another program created under the name in between). The staged file is intact and is deleted.
-        if identity_at(original) == Some(identity) {
-            return Err(not_completed());
-        }
-        // Windows renamed the original aside. Put it back unless the name has been taken meanwhile.
-        if let Some(aside) = find_original_aside(original, identity) {
-            return match platform::move_file_no_replace(&aside, original) {
-                Ok(()) => Err(not_completed()),
-                Err(_) => Err(AppError::OriginalRenamedAside {
-                    name: display_file_name(&aside),
-                }),
-            };
-        }
+    // The original is under its own name: nothing moved, or Windows rolled the replacement back by
+    // itself (error 1176; its roll-back was observed to put the original back even over a file that
+    // another program created under the name in between). The staged file is intact and is deleted.
+    if is_original(original) {
+        return Err(not_completed());
+    }
+    // Windows renamed the original aside. Put it back unless the name has been taken meanwhile.
+    if let Some(aside) = find_original_aside(original, &is_original, has_other_links || !stable_ids)
+    {
+        return match platform::move_file_no_replace(&aside, original) {
+            Ok(()) => Err(not_completed()),
+            Err(_) => Err(AppError::OriginalRenamedAside {
+                name: display_file_name(&aside),
+            }),
+        };
     }
 
-    // The original cannot be found (or cannot be identified on this file system), so the staged file may
-    // be the only copy of the document left. It is moved into place if the name is free and kept otherwise.
+    // The original is not under its name and was not found beside it, so the staged file may be the only
+    // copy of the document left. It is moved into place if the name is free and kept otherwise.
     match platform::move_file_no_replace(staged.path(), original) {
         Ok(()) => {
             staged.mark_placed();
@@ -1048,6 +1193,9 @@ mod tests {
 
         const HIDDEN: u32 = 0x2;
         const READ_ONLY: u32 = 0x1;
+        const SHARE_READ: u32 = 0x1;
+        const SHARE_WRITE: u32 = 0x2;
+        const SHARE_EVERYTHING: u32 = 0x7;
         const MARKER: &[u8] =
             b"[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.invalid/f.docx\r\n";
         /// S-1-5-32-546 (BUILTIN\Guests).
@@ -1109,6 +1257,7 @@ mod tests {
                     true,
                     TargetOsTimestamps::default(),
                 )
+                .map_err(|failure| failure.error)
             }
 
             fn names(&self) -> Vec<String> {
@@ -1379,37 +1528,296 @@ mod tests {
             assert_eq!(scene.names(), ["doc.docx"]);
         }
 
-        #[test]
-        fn other_failures_leave_a_read_only_original_exactly_as_it_was() {
-            let scene = Scene::new("denied");
-            let attrs = platform::read_file_attributes(&scene.original).unwrap();
-            platform::write_file_attributes(&scene.original, attrs | READ_ONLY).unwrap();
-            let snapshot = platform::snapshot(&scene.original).unwrap();
-            let seen_read_only = Cell::new(true);
-            let result = commit_in_place_with(
-                &|target, _| {
-                    let now = platform::read_file_attributes(target).unwrap();
-                    seen_read_only.set(now & READ_ONLY != 0);
-                    Err(os_error(5))
-                },
+        /// Marks the scene's document Read-only. Returns its attributes and the snapshot to save against.
+        fn make_read_only(scene: &Scene) -> (u32, Snapshot) {
+            let attrs = platform::read_file_attributes(&scene.original).unwrap() | READ_ONLY;
+            platform::write_file_attributes(&scene.original, attrs).unwrap();
+            (attrs, platform::snapshot(&scene.original).unwrap())
+        }
+
+        /// Opens a file for reading the way another program might, with the given sharing.
+        fn open_sharing(path: &Path, share: u32) -> fs::File {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(share)
+                .open(path)
+                .unwrap()
+        }
+
+        fn overwrite_against(
+            scene: &Scene,
+            snapshot: Snapshot,
+            replace: ReplaceFn<'_>,
+        ) -> Result<ReplaceOutcome, SaveError> {
+            commit_in_place_with(
+                replace,
                 scene.stage(),
                 &scene.original,
                 snapshot,
                 true,
                 TargetOsTimestamps::default(),
-            );
-            assert_eq!(result, Err(AppError::AccessDenied));
+            )
+        }
+
+        #[test]
+        fn other_failures_leave_a_read_only_original_as_it_was_and_hand_back_its_new_snapshot() {
+            let scene = Scene::new("denied");
+            let (attrs, snapshot) = make_read_only(&scene);
+            let seen_read_only = Cell::new(true);
+            let failure = overwrite_against(&scene, snapshot, &|target, _| {
+                let now = platform::read_file_attributes(target).unwrap();
+                seen_read_only.set(now & READ_ONLY != 0);
+                Err(os_error(5))
+            })
+            .unwrap_err();
+            assert_eq!(failure.error, AppError::AccessDenied);
             assert!(
                 !seen_read_only.get(),
                 "Read-only is cleared for the replacement"
             );
             assert_eq!(
                 platform::read_file_attributes(&scene.original).unwrap(),
-                attrs | READ_ONLY,
+                attrs,
                 "and restored when the replacement fails"
             );
             assert_eq!(fs::read(&scene.original).unwrap(), b"ORIGINAL");
             assert_eq!(scene.names(), ["doc.docx"]);
+
+            // Clearing the attribute and putting it back moved the file's change time, so the snapshot
+            // from before the attempt no longer matches. The one handed back does, and saving against it
+            // goes through.
+            let after = failure
+                .original_after
+                .expect("the attempt touched the original");
+            assert_eq!(after, platform::snapshot(&scene.original).unwrap());
+            assert_eq!(
+                (after.identity, after.size, after.modified),
+                (snapshot.identity, snapshot.size, snapshot.modified)
+            );
+            overwrite_against(&scene, after, &platform::replace_file_w).unwrap();
+            assert_eq!(fs::read(&scene.original).unwrap(), b"CLEANED");
+            assert_eq!(
+                platform::read_file_attributes(&scene.original).unwrap() & READ_ONLY,
+                READ_ONLY
+            );
+        }
+
+        #[test]
+        fn a_read_only_original_is_replaced_through_the_fallback() {
+            for code in [1, 50] {
+                let scene = Scene::new("fallback-readonly");
+                let (_, snapshot) = make_read_only(&scene);
+                let outcome = overwrite_against(&scene, snapshot, &|_, _| Err(os_error(code)))
+                    .unwrap_or_else(|failure| panic!("code {code}: {failure:?}"));
+                assert!(outcome.used_fallback);
+                assert_eq!(fs::read(&scene.original).unwrap(), b"CLEANED");
+                assert_eq!(
+                    platform::read_file_attributes(&scene.original).unwrap() & (READ_ONLY | HIDDEN),
+                    READ_ONLY | HIDDEN,
+                    "the saved file is Read-only and Hidden like the original"
+                );
+                assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+                assert!(outcome.warnings[0].starts_with(FALLBACK_INTRO));
+                assert_eq!(created_time(&scene.original), Some(scene.created));
+                assert_eq!(scene.names(), ["doc.docx"]);
+                assert_eq!(scene.journal_entries(), 0);
+            }
+        }
+
+        #[test]
+        fn a_fallback_blocked_by_another_program_is_reported_as_in_use_and_can_be_retried() {
+            let scene = Scene::new("fallback-open");
+            let (attrs, snapshot) = make_read_only(&scene);
+            // A viewer that shares everything: `ReplaceFileW` would not mind it, `MoveFileExW` does.
+            let reader = open_sharing(&scene.original, SHARE_EVERYTHING);
+            let failure =
+                overwrite_against(&scene, snapshot, &|_, _| Err(os_error(1))).unwrap_err();
+            assert_eq!(failure.error, AppError::FileInUse);
+            assert_eq!(
+                platform::read_file_attributes(&scene.original).unwrap(),
+                attrs,
+                "Read-only is put back even though the handle had to be given up"
+            );
+            assert_eq!(fs::read(&scene.original).unwrap(), b"ORIGINAL");
+            assert_eq!(scene.names(), ["doc.docx"]);
+            assert_eq!(scene.journal_entries(), 0);
+            let after = failure
+                .original_after
+                .expect("the attempt touched the original");
+            assert_eq!(after, platform::snapshot(&scene.original).unwrap());
+
+            drop(reader);
+            let outcome = overwrite_against(&scene, after, &|_, _| Err(os_error(1))).unwrap();
+            assert!(outcome.used_fallback);
+            assert_eq!(fs::read(&scene.original).unwrap(), b"CLEANED");
+        }
+
+        #[test]
+        fn a_document_held_open_is_refused_before_anything_about_it_changes() {
+            let scene = Scene::new("held");
+            let (attrs, snapshot) = make_read_only(&scene);
+            let holder = open_sharing(&scene.original, SHARE_READ | SHARE_WRITE);
+            let calls = Cell::new(0);
+            let failure = overwrite_against(&scene, snapshot, &|_, _| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(failure.error, AppError::FileInUse);
+            assert_eq!(
+                failure.original_after, None,
+                "the recorded snapshot is still good"
+            );
+            assert_eq!(calls.get(), 0, "the replacement is never attempted");
+            assert_eq!(
+                platform::snapshot(&scene.original).unwrap(),
+                snapshot,
+                "not even the change time moved"
+            );
+            assert_eq!(
+                platform::read_file_attributes(&scene.original).unwrap(),
+                attrs
+            );
+            assert_eq!(scene.names(), ["doc.docx"]);
+            drop(holder);
+        }
+
+        #[test]
+        fn another_hard_link_is_never_mistaken_for_the_original_moved_aside() {
+            // Windows took the name away and stopped. The old file lives on through its other link, which
+            // must keep its own name; the cleaned file takes the freed one.
+            let scene = Scene::new("links-gone");
+            let alias = scene.docs().join("alias.docx");
+            fs::hard_link(&scene.original, &alias).unwrap();
+            let snapshot = platform::snapshot(&scene.original).unwrap();
+            let outcome = overwrite_against(&scene, snapshot, &|target, _| {
+                fs::remove_file(target).unwrap();
+                Err(os_error(1176))
+            })
+            .unwrap();
+            assert!(outcome.used_fallback);
+            assert_eq!(fs::read(&scene.original).unwrap(), b"CLEANED");
+            assert_eq!(fs::read(&alias).unwrap(), b"ORIGINAL");
+            assert_eq!(identity_at(&alias), Some(snapshot.identity));
+            assert_eq!(scene.names(), ["alias.docx", "doc.docx"]);
+
+            // Moved aside under the name Windows uses: that one is found and put back.
+            let scene = Scene::new("links-aside");
+            let alias = scene.docs().join("alias.docx");
+            fs::hard_link(&scene.original, &alias).unwrap();
+            let snapshot = platform::snapshot(&scene.original).unwrap();
+            let failure = overwrite_against(&scene, snapshot, &|target, _| {
+                fs::rename(target, aside_name(target)).unwrap();
+                Err(os_error(1177))
+            })
+            .unwrap_err();
+            assert!(matches!(failure.error, AppError::SaveFailed(_)));
+            assert_eq!(identity_at(&scene.original), Some(snapshot.identity));
+            assert_eq!(fs::read(&alias).unwrap(), b"ORIGINAL");
+            assert_eq!(scene.names(), ["alias.docx", "doc.docx"]);
+            assert_eq!(
+                failure.original_after,
+                Some(platform::snapshot(&scene.original).unwrap())
+            );
+        }
+
+        #[test]
+        fn the_fallback_says_when_another_hard_link_loses_its_read_only_mark() {
+            let scene = Scene::new("fallback-links");
+            let alias = scene.docs().join("alias.docx");
+            fs::hard_link(&scene.original, &alias).unwrap();
+            let (_, snapshot) = make_read_only(&scene);
+            let outcome = overwrite_against(&scene, snapshot, &|_, _| Err(os_error(50))).unwrap();
+            assert!(outcome.used_fallback);
+            assert!(
+                outcome
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("no longer marked Read-only")),
+                "{:?}",
+                outcome.warnings
+            );
+            assert_eq!(fs::read(&scene.original).unwrap(), b"CLEANED");
+            assert_eq!(
+                platform::read_file_attributes(&scene.original).unwrap() & READ_ONLY,
+                READ_ONLY
+            );
+            assert_eq!(fs::read(&alias).unwrap(), b"ORIGINAL");
+            assert_eq!(
+                platform::read_file_attributes(&alias).unwrap() & READ_ONLY,
+                0
+            );
+        }
+
+        #[test]
+        fn without_file_ids_the_original_is_recognised_by_size_and_date() {
+            // What a drive that reports no file id gives MetaForge to go on.
+            let unknown = |snapshot: Snapshot| Snapshot {
+                identity: FileIdentity {
+                    volume: 0,
+                    file: [0; 16],
+                },
+                ..snapshot
+            };
+            let recover = |scene: &Scene| {
+                recover_partial_replace(
+                    scene.stage(),
+                    &scene.original,
+                    unknown(scene.snapshot),
+                    false,
+                )
+            };
+
+            // Nothing moved: the original is still under its name and the temporary file is removed.
+            let scene = Scene::new("noid-still");
+            assert!(matches!(recover(&scene), Err(AppError::SaveFailed(_))));
+            assert_eq!(fs::read(&scene.original).unwrap(), b"ORIGINAL");
+            assert_eq!(scene.names(), ["doc.docx"]);
+
+            // Moved aside under the name Windows uses: put back.
+            let scene = Scene::new("noid-aside");
+            fs::rename(&scene.original, aside_name(&scene.original)).unwrap();
+            assert!(matches!(recover(&scene), Err(AppError::SaveFailed(_))));
+            assert_eq!(fs::read(&scene.original).unwrap(), b"ORIGINAL");
+            assert_eq!(scene.names(), ["doc.docx"]);
+
+            // Moved aside, and another program's file now has the name.
+            let scene = Scene::new("noid-taken");
+            fs::rename(&scene.original, aside_name(&scene.original)).unwrap();
+            fs::write(&scene.original, b"SOMEONE ELSE").unwrap();
+            assert_eq!(
+                recover(&scene),
+                Err(AppError::OriginalRenamedAside {
+                    name: "doc.docx~RF1a2b3c.TMP".to_owned()
+                })
+            );
+            assert_eq!(fs::read(aside_name(&scene.original)).unwrap(), b"ORIGINAL");
+            assert_eq!(fs::read(&scene.original).unwrap(), b"SOMEONE ELSE");
+            assert_eq!(scene.names(), ["doc.docx", "doc.docx~RF1a2b3c.TMP"]);
+
+            // Size and date are too weak to go looking through the rest of the folder with, so a file
+            // elsewhere is left alone and the cleaned file takes the free name. Nothing is lost.
+            let scene = Scene::new("noid-elsewhere");
+            let elsewhere = scene.docs().join("kept.bak");
+            fs::rename(&scene.original, &elsewhere).unwrap();
+            assert_eq!(recover(&scene), Ok(()));
+            assert_eq!(fs::read(&scene.original).unwrap(), b"CLEANED");
+            assert_eq!(fs::read(&elsewhere).unwrap(), b"ORIGINAL");
+            assert_eq!(scene.names(), ["doc.docx", "kept.bak"]);
+            assert_eq!(scene.journal_entries(), 0);
+        }
+
+        #[test]
+        fn an_original_that_disappeared_is_reported_as_missing() {
+            let scene = Scene::new("vanished");
+            let result = scene.overwrite(&|target, _| {
+                fs::remove_file(target).unwrap();
+                Err(os_error(2))
+            });
+            assert_eq!(result, Err(AppError::FileMissing));
+            assert!(scene.names().is_empty(), "{:?}", scene.names());
+            assert_eq!(scene.journal_entries(), 0);
         }
     }
 }

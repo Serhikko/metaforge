@@ -44,6 +44,10 @@ pub enum AppError {
         "The requested timestamp is invalid or outside the range supported by this file system."
     )]
     InvalidTimestamp,
+    #[error(
+        "That local date and time does not exist on this computer: Windows' time-zone data skips it, usually because the clocks were moved forward. Choose a different time."
+    )]
+    LocalTimeSkipped,
     #[error("The filename suffix contains characters that Windows does not allow.")]
     InvalidSuffix,
     #[error(
@@ -93,6 +97,7 @@ impl AppError {
             Self::OverwriteNotConfirmed => "overwrite_not_confirmed",
             Self::InsufficientDiskSpace => "insufficient_disk_space",
             Self::InvalidTimestamp => "invalid_timestamp",
+            Self::LocalTimeSkipped => "local_time_skipped",
             Self::InvalidSuffix => "invalid_suffix",
             Self::VerificationFailed => "verification_failed",
             Self::CloudPlaceholder => "cloud_placeholder",

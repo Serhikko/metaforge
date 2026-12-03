@@ -83,9 +83,9 @@ pub struct AppliedOsTimestamps {
 /// Applies OS Created and/or Modified timestamps to `path` (N7).
 ///
 /// Converts `WithOffset` to UTC and resolves `Local` using historical OS DST rules (N11). A local time
-/// that never happened on this computer (skipped by a clock change) is rejected; one that happened twice
-/// is applied and noted. Must be called strictly AFTER final file placement so the OS does not overwrite
-/// `LastWriteTime`.
+/// that Windows' time-zone data maps to no moment (normally one skipped by a clock change) is rejected
+/// with [`AppError::LocalTimeSkipped`]; one it maps to two moments is applied and noted. Must be called
+/// strictly AFTER final file placement so the OS does not overwrite `LastWriteTime`.
 pub fn apply_os_timestamps(
     path: &Path,
     created: Option<TypedTime>,
@@ -99,7 +99,7 @@ pub fn apply_os_timestamps(
         let resolved = value.resolve_to_instant()?;
         if resolved.ambiguous_local {
             notes.push(format!(
-                "The {label} time {value} happened twice on this computer because the clocks were set back. It was stored as {}.",
+                "Windows' time-zone data gives two possible moments for the {label} time {value} on this computer, usually because the clocks were set back. It was stored as {}.",
                 resolved.instant
             ));
         }
@@ -231,38 +231,42 @@ fn provider_named_in_folders(path: &Path) -> Option<&'static str> {
     })
 }
 
-/// Decides from `hints` whether a cloud provider manages `path`, trying the strongest evidence first.
-/// A folder name alone is the weakest and is reported as such, so the wording can stay honest.
+/// Decides from `hints` whether a cloud provider manages `path`, and on what evidence, so the wording
+/// can stay honest. Windows' own mark on the file is the only thing reported as a fact; where the file
+/// lies (a configured sync folder, a labelled drive, a folder name) then only serves to name the provider.
 pub fn detect_cloud_sync_with(path: &Path, hints: &CloudHints) -> Option<CloudSyncInfo> {
-    for (provider, root) in &hints.sync_roots {
-        if is_usable_sync_root(root) && platform::path_is_within(path, root) {
-            return Some(CloudSyncInfo {
-                provider: provider.clone(),
-                evidence: CloudEvidence::SyncRoot,
-            });
-        }
-    }
-    if hints
+    let in_sync_root = hints
+        .sync_roots
+        .iter()
+        .find(|(_, root)| is_usable_sync_root(root) && platform::path_is_within(path, root))
+        .map(|(provider, _)| provider.as_str());
+    let on_labelled_drive = hints
         .volume_label
         .as_deref()
         .is_some_and(|label| label.trim().eq_ignore_ascii_case("Google Drive"))
-    {
-        return Some(CloudSyncInfo {
-            provider: "Google Drive".to_owned(),
-            evidence: CloudEvidence::VolumeLabel,
-        });
-    }
-    let named = provider_named_in_folders(path);
+        .then_some("Google Drive");
+    let in_named_folder = provider_named_in_folders(path);
+
+    let found = |provider: &str, evidence| {
+        Some(CloudSyncInfo {
+            provider: provider.to_owned(),
+            evidence,
+        })
+    };
     if hints.cloud_managed {
-        return Some(CloudSyncInfo {
-            provider: named.unwrap_or(UNNAMED_CLOUD_PROVIDER).to_owned(),
-            evidence: CloudEvidence::FileAttributes,
-        });
+        let provider = in_sync_root
+            .or(on_labelled_drive)
+            .or(in_named_folder)
+            .unwrap_or(UNNAMED_CLOUD_PROVIDER);
+        return found(provider, CloudEvidence::FileAttributes);
     }
-    named.map(|provider| CloudSyncInfo {
-        provider: provider.to_owned(),
-        evidence: CloudEvidence::FolderName,
-    })
+    if let Some(provider) = in_sync_root {
+        return found(provider, CloudEvidence::SyncRoot);
+    }
+    if let Some(provider) = on_labelled_drive {
+        return found(provider, CloudEvidence::VolumeLabel);
+    }
+    in_named_folder.and_then(|provider| found(provider, CloudEvidence::FolderName))
 }
 
 #[cfg(all(test, windows))]
@@ -284,7 +288,38 @@ mod tests {
     }
 
     #[test]
-    fn a_reported_sync_folder_is_the_strongest_evidence() {
+    fn windows_marking_the_file_outranks_where_the_file_lies() {
+        let hints = CloudHints {
+            cloud_managed: true,
+            volume_label: Some("Google Drive".to_owned()),
+            ..roots(&[("Dropbox", r"C:\Users\student\Synced")])
+        };
+        // The configured sync folder names the provider; the mark on the file is what makes it certain.
+        assert_eq!(
+            detect(r"C:\Users\student\Synced\OneDrive\essay.docx", &hints),
+            Some(("Dropbox".to_owned(), CloudEvidence::FileAttributes))
+        );
+        assert_eq!(
+            detect(r"G:\My Drive\essay.docx", &hints),
+            Some(("Google Drive".to_owned(), CloudEvidence::FileAttributes))
+        );
+        // Without the mark the same locations are reported as what they are.
+        let unmarked = CloudHints {
+            cloud_managed: false,
+            ..hints
+        };
+        assert_eq!(
+            detect(r"C:\Users\student\Synced\OneDrive\essay.docx", &unmarked),
+            Some(("Dropbox".to_owned(), CloudEvidence::SyncRoot))
+        );
+        assert_eq!(
+            detect(r"G:\OneDrive\essay.docx", &unmarked),
+            Some(("Google Drive".to_owned(), CloudEvidence::VolumeLabel))
+        );
+    }
+
+    #[test]
+    fn a_reported_sync_folder_counts_for_everything_inside_it_and_nothing_beside_it() {
         let hints = roots(&[("OneDrive", r"C:\Users\student\SyncedDocs")]);
         assert_eq!(
             detect(r"C:\Users\student\SyncedDocs\essay.docx", &hints),

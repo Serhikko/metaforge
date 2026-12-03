@@ -6,7 +6,8 @@
 //! Two kinds of value need care so that a finding is never a guess (ADR-013):
 //! - A date without a time zone (most EXIF dates, ZIP entry dates) can be up to 14 hours earlier or 12
 //!   hours later than it reads. Such a value is compared as that whole range, and a difference is reported
-//!   only if it holds wherever in the range the real moment lies.
+//!   as a fact only if it holds wherever in the range the real moment lies. Two such dates in one file
+//!   that merely read the wrong way round are reported as worth a look, in words that say why.
 //! - A placeholder "zero" date (1601, 1904, 1970, 1980) is not a moment at all. It is reported once as a
 //!   placeholder and kept out of the earlier/later comparisons.
 
@@ -67,11 +68,13 @@ pub struct ArchiveTimestampSummary {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CloudEvidence {
-    /// The file is inside a folder the sync program itself reports as its sync folder.
-    SyncRoot,
-    /// Windows marks the file itself as managed by a cloud provider.
+    /// Windows marks the file itself as managed by a cloud provider. The only evidence about the file
+    /// as it is now; everything below is about where it lies.
     FileAttributes,
-    /// The drive's own label names the provider (a virtual cloud drive).
+    /// The file is inside the folder a sync program's settings name as its sync folder. Those settings
+    /// can outlive the syncing (signed out, paused, uninstalled).
+    SyncRoot,
+    /// The drive's own label names the provider (a virtual cloud drive). A label is free text.
     VolumeLabel,
     /// Only a folder name in the location looks like a provider's default folder name.
     FolderName,
@@ -141,21 +144,26 @@ fn instant_range(value: TypedTime) -> Option<((i64, u32), (i64, u32))> {
     ))
 }
 
-/// True only if `a` is later than `b` at `precision` whatever time zones the two were written in.
-/// Two zone-less values from the same file are taken to share their unknown zone and compared as written.
+/// True only if `a` is later than `b` at `precision` whatever time zones the two were written in. For two
+/// zone-less values that takes a difference of more than 26 hours: nothing says they share a zone.
 fn certainly_later(a: TypedTime, b: TypedTime, precision: TimePrecision) -> bool {
-    if a.is_zoneless() && b.is_zoneless() {
-        return match (a.civil_as_utc_secs(), b.civil_as_utc_secs()) {
-            (Some(a), Some(b)) => {
-                compare_at_precision((a, 0), (b, 0), precision) == Ordering::Greater
-            }
-            _ => false,
-        };
-    }
     match (instant_range(a), instant_range(b)) {
         (Some((a_earliest, _)), Some((_, b_latest))) => {
             compare_at_precision(a_earliest, b_latest, precision) == Ordering::Greater
         }
+        _ => false,
+    }
+}
+
+/// True if two zone-less values read with `a` later than `b` at `precision`. That is a fact about how they
+/// are written, not about which moment came first: a camera and an editing program set to different
+/// time zones write such a pair for a photo that was edited after it was taken.
+fn reads_later(a: TypedTime, b: TypedTime, precision: TimePrecision) -> bool {
+    if !(a.is_zoneless() && b.is_zoneless()) {
+        return false;
+    }
+    match (a.civil_as_utc_secs(), b.civil_as_utc_secs()) {
+        (Some(a), Some(b)) => compare_at_precision((a, 0), (b, 0), precision) == Ordering::Greater,
         _ => false,
     }
 }
@@ -186,6 +194,20 @@ fn primary_entry(
     candidates()
         .find(|entry| !entry.value.is_zoneless())
         .or_else(|| candidates().next())
+}
+
+/// A provider name as the first word of a sentence. A generic description ("cloud storage") gets a
+/// capital; a name that carries its own capitals ("iCloud Drive", "OneDrive") is left exactly as it is.
+fn sentence_start(provider: &str) -> String {
+    let mut letters = provider.chars();
+    match (letters.next(), letters.next()) {
+        (Some(first), Some(second)) if first.is_lowercase() && !second.is_uppercase() => first
+            .to_uppercase()
+            .chain([second])
+            .chain(letters)
+            .collect(),
+        _ => provider.to_owned(),
+    }
 }
 
 fn entry_label(entry: &InternalTimestampEntry) -> String {
@@ -227,12 +249,12 @@ pub fn analyze_timestamps(
         });
     }
 
-    // Rule 2: Internal Created > Internal Modified (Anomaly — inconsistent inside the file itself).
+    // Rule 2: Internal Created > Internal Modified. An anomaly (inconsistent inside the file itself) when
+    // it holds whatever time zones the two were written in. When neither records a zone and they only
+    // read that way round, it is worth a look and no more.
     if let (Some(created), Some(modified)) = (internal_created, internal_modified) {
-        if created.value.is_zoneless() != modified.value.is_zoneless() {
-            note_zoneless(created);
-            note_zoneless(modified);
-        }
+        note_zoneless(created);
+        note_zoneless(modified);
         let precision = coarser(created.producer.precision(), modified.producer.precision());
         if certainly_later(created.value, modified.value, precision) {
             findings.push(TimestampFinding {
@@ -241,6 +263,16 @@ pub fn analyze_timestamps(
                 title: "Internal Created date is later than Internal Modified".to_owned(),
                 explanation: format!(
                     "{} ({}) is later than {} ({}). In an unedited document, Created is normally earlier than or equal to Modified.",
+                    created.tag, created.value, modified.tag, modified.value
+                ),
+            });
+        } else if reads_later(created.value, modified.value, precision) {
+            findings.push(TimestampFinding {
+                id: "internal_created_reads_after_modified",
+                severity: FindingSeverity::Notable,
+                title: "Internal Created date reads later than Internal Modified".to_owned(),
+                explanation: format!(
+                    "{} ({}) reads later than {} ({}). Neither records its time zone, so this is an inconsistency only if both were written in the same time zone. A camera and an editing program set to different time zones can produce it.",
                     created.tag, created.value, modified.tag, modified.value
                 ),
             });
@@ -369,26 +401,32 @@ pub fn analyze_timestamps(
 
     // Rule 9: Cloud-synced folder (N10, F5). The wording claims only what the evidence supports.
     if let Some(cloud) = &os.cloud_sync {
-        let mut subject = cloud.provider.clone();
-        if let Some(first) = subject.get_mut(0..1) {
-            first.make_ascii_uppercase();
-        }
+        let provider = &cloud.provider;
         let consequence = format!(
-            "{subject} may keep earlier versions of this file in the cloud and may change its file-system dates while syncing."
+            "{} may keep earlier versions of this file in the cloud and may change its file-system dates while syncing.",
+            sentence_start(provider)
         );
         let (title, explanation) = match cloud.evidence {
-            CloudEvidence::FolderName => (
-                format!("May be in a {} synced folder", cloud.provider),
+            CloudEvidence::FileAttributes => {
+                (format!("Stored in a {provider} synced folder"), consequence)
+            }
+            CloudEvidence::SyncRoot => (
+                format!("In the folder {provider} is set up to sync"),
                 format!(
-                    "A folder in this file's location is named like a {} folder. If it is synced, {consequence}",
-                    cloud.provider
+                    "This file is inside the folder that {provider}'s settings on this computer name as its sync folder. If it is still being synced, {consequence}"
                 ),
             ),
-            CloudEvidence::SyncRoot
-            | CloudEvidence::FileAttributes
-            | CloudEvidence::VolumeLabel => (
-                format!("Stored in a {} synced folder", cloud.provider),
-                consequence,
+            CloudEvidence::VolumeLabel => (
+                format!("On a drive labelled {provider}"),
+                format!(
+                    "The drive this file is on is labelled {provider}. If it is {provider}'s cloud drive, {consequence}"
+                ),
+            ),
+            CloudEvidence::FolderName => (
+                format!("May be in a {provider} synced folder"),
+                format!(
+                    "A folder in this file's location is named like a {provider} folder. If it is synced, {consequence}"
+                ),
             ),
         };
         findings.push(TimestampFinding {
@@ -416,7 +454,7 @@ pub fn analyze_timestamps(
             severity: FindingSeverity::Info,
             title: "Some dates inside the file have no time zone".to_owned(),
             explanation: format!(
-                "{} record a date and time but not the time zone they were written in. Such a value can be up to 14 hours earlier or 12 hours later than it reads, so a difference from another date is reported only when it holds in every time zone.",
+                "{} record a date and time but not the time zone they were written in. Such a value can be up to 14 hours earlier or 12 hours later than it reads, so a difference from another date is reported as certain only when it holds in every time zone.",
                 zoneless_compared.join(", ")
             ),
         });
@@ -674,18 +712,111 @@ mod tests {
     }
 
     #[test]
-    fn two_zone_less_dates_from_one_file_are_compared_as_written() {
-        let os = base_os("2026-12-01T10:00:00Z", "2026-12-01T10:00:00Z");
-        let internal = vec![
+    fn two_zone_less_dates_that_read_the_wrong_way_round_are_an_anomaly_only_when_certain() {
+        let os = base_os("2026-06-02T12:00:00Z", "2026-06-02T12:00:00Z");
+        let findings_for = |created: &str, modified: &str| {
+            let pair = vec![
+                exif(TimestampKind::Created, "DateTimeOriginal", created),
+                exif(TimestampKind::Modified, "ModifyDate", modified),
+            ];
+            analyze_timestamps(&pair, None, &os, now())
+        };
+
+        // Taken at 20:00 in Tokyo and edited three hours later on a laptop still set to London time: the
+        // edit reads five hours before the photo. Nothing is wrong with this file.
+        let travelled = findings_for("2026-06-01T20:00:00", "2026-06-01T15:00:00");
+        assert_eq!(
+            ids(&travelled),
+            [
+                "internal_created_reads_after_modified",
+                "internal_time_zone_unknown"
+            ]
+        );
+        assert_eq!(travelled[0].severity, FindingSeverity::Notable);
+        assert_eq!(
+            travelled[0].explanation,
+            "DateTimeOriginal (2026-06-01T20:00:00) reads later than ModifyDate (2026-06-01T15:00:00). Neither records its time zone, so this is an inconsistency only if both were written in the same time zone. A camera and an editing program set to different time zones can produce it."
+        );
+        assert!(
+            travelled[1]
+                .explanation
+                .starts_with("EXIF:DateTimeOriginal, EXIF:ModifyDate record")
+        );
+
+        // Exactly 26 hours apart can still be one moment (14 hours ahead of UTC against 12 behind).
+        assert_eq!(
+            ids(&findings_for("2026-06-02T17:00:00", "2026-06-01T15:00:00")),
+            [
+                "internal_created_reads_after_modified",
+                "internal_time_zone_unknown"
+            ]
+        );
+
+        // A second more than that is later whatever zones the two were written in.
+        let certain = findings_for("2026-06-02T17:00:01", "2026-06-01T15:00:00");
+        assert_eq!(
+            ids(&certain),
+            [
+                "internal_created_after_modified",
+                "internal_time_zone_unknown"
+            ]
+        );
+        assert_eq!(certain[0].severity, FindingSeverity::Anomaly);
+
+        // The right way round, or equal: nothing to say about the pair.
+        for (created, modified) in [
+            ("2026-06-01T15:00:00", "2026-06-01T20:00:00"),
+            ("2026-06-01T15:00:00", "2026-06-01T15:00:00"),
+        ] {
+            assert_eq!(
+                ids(&findings_for(created, modified)),
+                ["internal_time_zone_unknown"],
+                "{created} / {modified}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zone_less_date_against_one_with_a_zone_is_never_compared_as_written() {
+        let os = base_os("2026-06-02T12:00:00Z", "2026-06-02T12:00:00Z");
+        let modified = InternalTimestampEntry {
+            group: "XMP".to_owned(),
+            tag: "ModifyDate".to_owned(),
+            kind: TimestampKind::Modified,
+            producer: TimestampProducer::Exif,
+            value: time("2026-06-01T15:00:00+01:00"),
+            writable: true,
+        };
+        // Reads five hours later than the zoned value; in a zone nine hours ahead it is the earlier moment.
+        let near = vec![
             exif(
                 TimestampKind::Created,
                 "DateTimeOriginal",
-                "2026-11-20T10:00:05",
+                "2026-06-01T20:00:00",
             ),
-            exif(TimestampKind::Modified, "ModifyDate", "2026-11-20T10:00:00"),
+            modified.clone(),
         ];
-        let findings = analyze_timestamps(&internal, None, &os, now());
-        assert!(ids(&findings).contains(&"internal_created_after_modified"));
+        assert_eq!(
+            ids(&analyze_timestamps(&near, None, &os, now())),
+            ["internal_time_zone_unknown"]
+        );
+        // 14:00 UTC is the zoned moment; the zone-less one is later than that in every zone only when it
+        // reads after 04:00 the next day.
+        let far = vec![
+            exif(
+                TimestampKind::Created,
+                "DateTimeOriginal",
+                "2026-06-02T04:00:01",
+            ),
+            modified,
+        ];
+        assert_eq!(
+            ids(&analyze_timestamps(&far, None, &os, now())),
+            [
+                "internal_created_after_modified",
+                "internal_time_zone_unknown"
+            ]
+        );
     }
 
     #[test]
@@ -773,22 +904,56 @@ mod tests {
 
     #[test]
     fn cloud_wording_follows_the_evidence() {
-        let finding_for = |evidence| {
+        let finding_for = |provider: &str, evidence| {
             let os = OsTimestampReport {
                 cloud_sync: Some(CloudSyncInfo {
-                    provider: "Dropbox".to_owned(),
+                    provider: provider.to_owned(),
                     evidence,
                 }),
                 ..base_os("2026-11-20T10:00:00Z", "2026-11-20T10:00:00Z")
             };
-            analyze_timestamps(&[], None, &os, now()).remove(0)
+            let mut findings = analyze_timestamps(&[], None, &os, now());
+            assert_eq!(ids(&findings), ["cloud_synced_folder"]);
+            findings.remove(0)
         };
-        let certain = finding_for(CloudEvidence::SyncRoot);
-        assert_eq!(certain.title, "Stored in a Dropbox synced folder");
-        let guess = finding_for(CloudEvidence::FolderName);
-        assert_eq!(guess.title, "May be in a Dropbox synced folder");
-        assert!(guess.explanation.starts_with(
-            "A folder in this file's location is named like a Dropbox folder. If it is synced,"
+        let consequence = "Dropbox may keep earlier versions of this file in the cloud and may change its file-system dates while syncing.";
+
+        // Only Windows' own mark on the file is stated as a fact.
+        let marked = finding_for("Dropbox", CloudEvidence::FileAttributes);
+        assert_eq!(marked.title, "Stored in a Dropbox synced folder");
+        assert_eq!(marked.explanation, consequence);
+
+        // A sync program's settings can outlive the syncing.
+        let configured = finding_for("Dropbox", CloudEvidence::SyncRoot);
+        assert_eq!(configured.title, "In the folder Dropbox is set up to sync");
+        assert_eq!(
+            configured.explanation,
+            format!(
+                "This file is inside the folder that Dropbox's settings on this computer name as its sync folder. If it is still being synced, {consequence}"
+            )
+        );
+
+        let labelled = finding_for("Google Drive", CloudEvidence::VolumeLabel);
+        assert_eq!(labelled.title, "On a drive labelled Google Drive");
+        assert!(labelled.explanation.starts_with(
+            "The drive this file is on is labelled Google Drive. If it is Google Drive's cloud drive, Google Drive may keep"
         ));
+
+        let guess = finding_for("Dropbox", CloudEvidence::FolderName);
+        assert_eq!(guess.title, "May be in a Dropbox synced folder");
+        assert_eq!(
+            guess.explanation,
+            format!(
+                "A folder in this file's location is named like a Dropbox folder. If it is synced, {consequence}"
+            )
+        );
+
+        // A generic description starts its sentence with a capital; a brand keeps its own spelling.
+        let unnamed = finding_for("cloud storage", CloudEvidence::FileAttributes);
+        assert!(unnamed.explanation.starts_with("Cloud storage may keep"));
+        let branded = finding_for("iCloud Drive", CloudEvidence::FileAttributes);
+        assert!(branded.explanation.starts_with("iCloud Drive may keep"));
+        assert_eq!(sentence_start("OneDrive"), "OneDrive");
+        assert_eq!(sentence_start(""), "");
     }
 }

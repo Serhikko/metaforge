@@ -250,8 +250,9 @@ impl FileRegistry {
         })
     }
 
-    /// Accepts the result of a save MetaForge itself just made in place: `placed` is the file as the save
-    /// left it (`ReplaceOutcome::placed`).
+    /// Accepts the state a save by MetaForge itself left the file in: `placed` is the file as a save in
+    /// place left it (`ReplaceOutcome::placed`), or the untouched original as a failed attempt left it
+    /// (`SaveError::original_after`, where only the file system's change time has moved).
     ///
     /// The entry is updated only if the file on disk is still exactly that. If another program changed or
     /// replaced it in the meantime, the entry is left alone and the change is reported, so an outside edit

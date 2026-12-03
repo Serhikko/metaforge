@@ -200,14 +200,34 @@ pub fn open_read_no_atime(path: &Path) -> io::Result<(File, bool)> {
     }
 }
 
-/// True when another program holds the file open in a way that blocks renaming or replacing it.
+/// True when another program holds the file open without allowing others to delete or rename it. That is
+/// what makes `ReplaceFileW` fail with a sharing violation.
 ///
 /// Asks for delete access (which changes nothing by itself) while sharing everything: that open fails
-/// with a sharing violation exactly when some other handle does not allow delete or rename.
+/// with a sharing violation exactly when some other handle does not share delete.
 pub fn is_in_use(path: &Path) -> bool {
     match OpenOptions::new()
         .access_mode(DELETE)
         .share_mode(SHARE_ALL)
+        .open(path)
+    {
+        Ok(_) => false,
+        Err(error) => error
+            .raw_os_error()
+            .is_some_and(|code| is_sharing_code(code as u32)),
+    }
+}
+
+/// True when some other handle has the file open for reading, writing or deleting, however generously it
+/// shares. `MoveFileExW` cannot replace such a file and reports plain "access denied", so this is how
+/// that case is told apart from a real permission problem.
+///
+/// Asks to read while sharing nothing, which fails with a sharing violation if any such handle exists.
+/// A handle that was opened only for attributes is not seen. Nothing is read through the probe.
+pub fn is_open_elsewhere(path: &Path) -> bool {
+    match OpenOptions::new()
+        .access_mode(FILE_READ_DATA)
+        .share_mode(0)
         .open(path)
     {
         Ok(_) => false,
@@ -899,7 +919,8 @@ pub fn utc_to_local_historical(utc: CivilDateTime) -> Option<(CivilDateTime, i16
 }
 
 /// Resolves a zone-less local date and time to UTC with the OS's historical DST rules, saying whether
-/// that local time happened once, twice (clocks set back) or never (clocks set forward).
+/// that local time maps to one instant, two (normally clocks set back) or none (normally clocks set
+/// forward). See [`LocalTimeResolution`] for where Windows' answer can differ from what happened.
 pub fn local_to_utc_historical(local: CivilDateTime) -> LocalTimeResolution {
     match current_dynamic_tz() {
         Some(tz) => resolve_local_in_dynamic_tz(&tz, local),

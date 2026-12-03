@@ -57,9 +57,14 @@ struct JournalEntry {
 }
 
 impl JournalEntry {
-    /// Releases the lock and removes the entry: its temporary file no longer needs cleaning up.
+    /// Makes the entry harmless and removes it: its temporary file no longer needs cleaning up.
+    ///
+    /// The entry is emptied while it is still locked. If deleting it then fails, or another running copy
+    /// of the app looks at it in between, there is no path left in it for a sweep to act on.
     fn clear(&mut self) {
-        self.lock = None;
+        if let Some(file) = self.lock.take() {
+            let _ = file.set_len(0).and_then(|()| file.sync_all());
+        }
         let _ = std::fs::remove_file(&self.path);
     }
 }
@@ -390,7 +395,8 @@ impl VerifiedStagedFile {
     }
 
     /// Leaves the file where it is under its staging name, on purpose, because it is the only remaining
-    /// copy of the document. Returns its path; the start-up sweep will not touch it.
+    /// copy of the document. Returns its path. Its journal entry is emptied before it is deleted, so the
+    /// start-up sweep cannot be led to this file even if the entry itself could not be removed.
     pub(crate) fn keep_in_place(mut self) -> PathBuf {
         self.0.armed = false;
         self.0.entry.clear();
@@ -427,19 +433,31 @@ pub fn map_place_error(error: io::Error, target: &Path) -> AppError {
         return AppError::FileInUse;
     }
     match error.kind() {
+        // Windows refuses to replace a file that any other program has open, and reports that as
+        // "access denied" rather than as a sharing problem; both ways of being open are looked for.
         io::ErrorKind::PermissionDenied => decide_denied(
-            platform::is_in_use(target),
+            platform::is_in_use(target) || platform::is_open_elsewhere(target),
             platform::is_protected_user_folder(target),
             platform::controlled_folder_access(),
         ),
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
             AppError::InsufficientDiskSpace
         }
-        io::ErrorKind::NotFound => {
-            AppError::SaveFailed("the folder is no longer available".to_owned())
-        }
+        io::ErrorKind::NotFound => AppError::SaveFailed(
+            if folder_is_there(target) {
+                "a file needed for the save is no longer there"
+            } else {
+                "the folder is no longer available"
+            }
+            .to_owned(),
+        ),
         _ => AppError::SaveFailed(describe_io_error(&error)),
     }
+}
+
+/// Whether the folder a save targets still exists; `target` is that folder or a file in it.
+fn folder_is_there(target: &Path) -> bool {
+    target.is_dir() || target.parent().is_some_and(Path::is_dir)
 }
 
 /// The decision table behind an "access denied" while saving.
@@ -721,5 +739,78 @@ mod tests {
             }
         );
         assert!(other.exists());
+    }
+    #[test]
+    fn a_missing_file_is_not_reported_as_a_missing_folder() {
+        let dir = TestDir::new("notfound");
+        let not_found = || io::Error::from(io::ErrorKind::NotFound);
+        assert_eq!(
+            map_place_error(not_found(), &dir.docs().join("gone.docx")),
+            AppError::SaveFailed("a file needed for the save is no longer there".to_owned())
+        );
+        assert_eq!(
+            map_place_error(not_found(), &dir.0.join("no-such-folder").join("doc.docx")),
+            AppError::SaveFailed("the folder is no longer available".to_owned())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn access_denied_on_a_file_another_program_has_open_is_reported_as_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = TestDir::new("open-elsewhere");
+        let target = dir.docs().join("report.docx");
+        fs::write(&target, b"content").unwrap();
+        let denied = || io::Error::from_raw_os_error(5);
+
+        // A viewer that shares everything still stops Windows from replacing the file.
+        let viewer = OpenOptions::new()
+            .read(true)
+            .share_mode(0x7)
+            .open(&target)
+            .unwrap();
+        assert!(!platform::is_in_use(&target));
+        assert!(platform::is_open_elsewhere(&target));
+        assert_eq!(map_place_error(denied(), &target), AppError::FileInUse);
+
+        drop(viewer);
+        assert!(!platform::is_open_elsewhere(&target));
+        assert_eq!(map_place_error(denied(), &target), AppError::AccessDenied);
+        assert_eq!(fs::read(&target).unwrap(), b"content");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_kept_file_is_safe_from_the_sweep_even_if_its_entry_could_not_be_deleted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = TestDir::new("kept");
+        let journal = dir.journal();
+        let mut staged = StagedFile::create_in(&journal, &dir.docs(), "doc", 7).unwrap();
+        staged.writer().unwrap().write_all(b"CLEANED").unwrap();
+        let verified = staged.verify_with(|_| Ok::<(), ()>(())).unwrap();
+        let entry_path = fs::read_dir(journal.dir())
+            .unwrap()
+            .flatten()
+            .next()
+            .unwrap()
+            .path();
+
+        // Something (a scanner, a backup tool) has the entry open and does not allow it to be deleted.
+        let holder = OpenOptions::new()
+            .read(true)
+            .share_mode(0x3)
+            .open(&entry_path)
+            .unwrap();
+        let kept = verified.keep_in_place();
+        drop(holder);
+
+        assert!(entry_path.exists(), "the entry could not be deleted");
+        assert_eq!(
+            fs::metadata(&entry_path).unwrap().len(),
+            0,
+            "but it no longer names the kept file"
+        );
+        assert_eq!(journal.sweep(), SweepReport::default());
+        assert_eq!(fs::read(&kept).unwrap(), b"CLEANED");
     }
 }

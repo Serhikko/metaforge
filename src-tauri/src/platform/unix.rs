@@ -33,6 +33,10 @@ pub fn is_in_use(_path: &Path) -> bool {
     false
 }
 
+pub fn is_open_elsewhere(_path: &Path) -> bool {
+    false
+}
+
 pub fn read_identity(file: &File) -> io::Result<FileIdentity> {
     let metadata = file.metadata()?;
     let mut id = [0u8; 16];

@@ -139,9 +139,10 @@ impl TypedTime {
     /// Turns any form into a UTC `Instant`. A zone-less `Local` value is read as local time on this
     /// computer and resolved with the OS's historical DST rules for that date (N11).
     ///
-    /// A local time that a clock change skipped never happened and is rejected. One that a clock change
-    /// repeated happened twice: the instant Windows picks is returned with `ambiguous_local` set, so the
-    /// caller can tell the user instead of silently choosing.
+    /// A local time that Windows' time-zone data maps to no instant (normally one a clock change
+    /// skipped) is rejected with [`AppError::LocalTimeSkipped`]. One it maps to two instants (normally
+    /// one a clock change repeated) is resolved to the instant Windows picks, with `ambiguous_local` set
+    /// so the caller can tell the user instead of silently choosing.
     pub fn resolve_to_instant(self) -> Result<ResolvedInstant, AppError> {
         let Self::Local {
             year,
@@ -168,13 +169,7 @@ impl TypedTime {
             second,
             nanos,
         };
-        let (utc, ambiguous_local) = match platform::local_to_utc_historical(local) {
-            LocalTimeResolution::Unique { utc, .. } => (utc, false),
-            LocalTimeResolution::Ambiguous { utc, .. } => (utc, true),
-            LocalTimeResolution::Nonexistent | LocalTimeResolution::Unavailable => {
-                return Err(AppError::InvalidTimestamp);
-            }
-        };
+        let (utc, ambiguous_local) = utc_from_resolution(platform::local_to_utc_historical(local))?;
         let secs = civil_to_unix_secs(
             utc.year, utc.month, utc.day, utc.hour, utc.minute, utc.second,
         )
@@ -564,8 +559,19 @@ impl EpochSentinel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedInstant {
     pub instant: TypedTime,
-    /// The value was a local time that happened twice (clocks set back); `instant` is one of the two.
+    /// The value was a local time that Windows' time-zone data maps to two instants (normally because
+    /// the clocks were set back over it); `instant` is the one Windows picks.
     pub ambiguous_local: bool,
+}
+
+/// What a resolved local time means for the caller: the UTC value and whether a second one was possible.
+fn utc_from_resolution(resolution: LocalTimeResolution) -> Result<(CivilDateTime, bool), AppError> {
+    match resolution {
+        LocalTimeResolution::Unique { utc, .. } => Ok((utc, false)),
+        LocalTimeResolution::Ambiguous { utc, .. } => Ok((utc, true)),
+        LocalTimeResolution::Nonexistent => Err(AppError::LocalTimeSkipped),
+        LocalTimeResolution::Unavailable => Err(AppError::InvalidTimestamp),
+    }
 }
 
 impl fmt::Display for TypedTime {
@@ -745,6 +751,48 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn a_skipped_local_time_gets_its_own_error_and_a_repeated_one_is_flagged() {
+        let utc = CivilDateTime {
+            year: 2024,
+            month: 10,
+            day: 27,
+            hour: 0,
+            minute: 30,
+            second: 0,
+            nanos: 0,
+        };
+        assert_eq!(
+            utc_from_resolution(LocalTimeResolution::Unique {
+                utc,
+                offset_minutes: 60
+            }),
+            Ok((utc, false))
+        );
+        assert_eq!(
+            utc_from_resolution(LocalTimeResolution::Ambiguous {
+                utc,
+                offset_minutes: 60
+            }),
+            Ok((utc, true))
+        );
+        // "Invalid or out of range" would be untrue for a well-formed time the zone's rules skip.
+        assert_eq!(
+            utc_from_resolution(LocalTimeResolution::Nonexistent),
+            Err(AppError::LocalTimeSkipped)
+        );
+        assert_eq!(
+            utc_from_resolution(LocalTimeResolution::Unavailable),
+            Err(AppError::InvalidTimestamp)
+        );
+        let message = AppError::LocalTimeSkipped.to_string();
+        assert!(
+            message.contains("Windows' time-zone data") && message.contains("usually"),
+            "{message}"
+        );
+        assert_eq!(AppError::LocalTimeSkipped.code(), "local_time_skipped");
     }
 
     #[test]

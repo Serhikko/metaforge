@@ -43,6 +43,8 @@ const READ_ONLY: u32 = 0x1; // FILE_ATTRIBUTE_READONLY
 const HIDDEN: u32 = 0x2; // FILE_ATTRIBUTE_HIDDEN
 const OFFLINE: u32 = 0x1000; // FILE_ATTRIBUTE_OFFLINE
 const SHARE_READ_ONLY: u32 = 0x1; // FILE_SHARE_READ: other programs may read, not write, rename or delete
+const SHARE_READ_WRITE: u32 = 0x3; // other programs may read and write, not rename or delete
+const SHARE_EVERYTHING: u32 = 0x7; // read, write and delete: as generous as a program can be
 
 const MARKER: &str =
     "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.invalid/thesis.docx\r\n";
@@ -186,6 +188,7 @@ fn save(
         mode,
         TargetOsTimestamps::default(),
     )
+    .map_err(|failure| failure.error)
 }
 
 fn typed(iso: &str) -> TypedTime {
@@ -579,6 +582,11 @@ fn a_document_open_in_another_program_is_reported_as_in_use_and_left_alone() {
     );
     assert_eq!(result, Err(AppError::FileInUse));
     assert_eq!(fs::read(&target).expect("read"), b"ORIGINAL");
+    assert_eq!(
+        platform::snapshot(&target).expect("snapshot"),
+        snapshot,
+        "found out before anything about the document was touched"
+    );
     assert_eq!(dir.names(), ["open-in-editor.docx"]);
     assert_eq!(dir.journal_entry_count(), 0);
 
@@ -655,7 +663,8 @@ fn an_unstorable_date_or_a_bad_suffix_is_refused_before_anything_changes() {
             snapshot,
             mode.clone(),
             unstorable,
-        );
+        )
+        .map_err(|failure| failure.error);
         assert_eq!(result, Err(AppError::InvalidTimestamp), "{mode:?}");
         unchanged(&format!("{mode:?}"));
     }
@@ -852,6 +861,106 @@ fn save_as_writes_a_new_file_replaces_the_chosen_file_and_refuses_the_original()
             "submitted.docx"
         ]
     );
+    assert_eq!(dir.journal_entry_count(), 0);
+}
+
+#[test]
+fn save_as_onto_a_file_open_in_another_program_is_reported_as_in_use() {
+    let dir = IsolatedDir::new("save-as-open");
+    let original = dir.write_file("essay.docx", b"ORIGINAL");
+    let registry = FileRegistry::default();
+    let (_, snapshot) = registered(&registry, &original);
+    let chosen = dir.write_file("older-draft.docx", b"OLDER DRAFT");
+
+    // A viewer that shares everything. Windows still does not replace a file that is open, and calls
+    // that "access denied"; the user must not be sent looking for a permission or security setting.
+    let viewer = OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_EVERYTHING)
+        .open(&chosen)
+        .expect("open the chosen file in a viewer");
+    let result = save(
+        dir.stage("older-draft", b"CLEANED"),
+        &original,
+        snapshot,
+        SaveMode::CopyToPath(chosen.clone()),
+    );
+    assert_eq!(result, Err(AppError::FileInUse));
+    assert_eq!(fs::read(&chosen).expect("read"), b"OLDER DRAFT");
+    assert_eq!(fs::read(&original).expect("read"), b"ORIGINAL");
+    assert_eq!(dir.names(), ["essay.docx", "older-draft.docx"]);
+    assert_eq!(dir.journal_entry_count(), 0);
+
+    drop(viewer);
+    save(
+        dir.stage("older-draft", b"CLEANED"),
+        &original,
+        snapshot,
+        SaveMode::CopyToPath(chosen.clone()),
+    )
+    .expect("save once the viewer is closed");
+    assert_eq!(fs::read(&chosen).expect("read"), b"CLEANED");
+}
+
+#[test]
+fn a_failed_overwrite_of_a_read_only_file_can_be_retried_without_adding_the_file_again() {
+    let dir = IsolatedDir::new("readonly-retry");
+    let target = dir.write_file("locked.docx", b"ORIGINAL");
+    add_attributes(&target, READ_ONLY);
+    let registry = FileRegistry::default();
+    let (id, snapshot) = registered(&registry, &target);
+
+    // A scanner pins MetaForge's temporary file: others may read and write it, not rename or delete it.
+    let staged = dir.stage("locked", b"UPDATED");
+    let pinned = staged.path().to_path_buf();
+    let scanner = OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ_WRITE)
+        .open(&pinned)
+        .expect("pin the temporary file");
+
+    let failure = commit_staged_file(
+        staged,
+        &target,
+        snapshot,
+        in_place(true),
+        TargetOsTimestamps::default(),
+    )
+    .expect_err("the temporary file cannot be moved while it is pinned");
+    assert_eq!(failure.error, AppError::StagedFileBusy);
+    assert_eq!(fs::read(&target).expect("read"), b"ORIGINAL");
+    assert_ne!(attributes(&target) & READ_ONLY, 0, "Read-only is back on");
+
+    // Read-only had to be cleared for the attempt and was put back. Content, size and Modified time are
+    // as they were, but the file system's change time moved, so the entry made when the file was added
+    // no longer matches it.
+    assert_eq!(registry.check(id), Ok(FileCheckStatus::Changed));
+    // The failure carries the file as the attempt left it, and the registry accepts exactly that.
+    let after = failure
+        .original_after
+        .expect("the attempt touched the original");
+    registry
+        .refresh_after_save(id, after)
+        .expect("the registry accepts the file as the failed attempt left it");
+    assert_eq!(registry.check(id), Ok(FileCheckStatus::Unchanged));
+
+    drop(scanner);
+    let (_, current) = registry.lookup(id).expect("lookup");
+    save(
+        dir.stage("locked", b"UPDATED"),
+        &target,
+        current,
+        in_place(true),
+    )
+    .expect("the retry goes through");
+    assert_eq!(fs::read(&target).expect("read"), b"UPDATED");
+    assert_ne!(attributes(&target) & READ_ONLY, 0);
+
+    // The pinned temporary file could not be deleted at the time. It stayed in the crash journal, so
+    // the next start-up sweep removes it.
+    assert!(pinned.exists());
+    assert_eq!(dir.journal().sweep().deleted, 1);
+    assert_eq!(dir.names(), ["locked.docx"]);
     assert_eq!(dir.journal_entry_count(), 0);
 }
 
@@ -1522,7 +1631,7 @@ fn timestamp_explanation_rule_table_cases() {
             os: make_os(
                 "2026-12-01T10:00:00Z",
                 "2025-01-10T10:00:15Z",
-                Some(CloudEvidence::SyncRoot),
+                Some(CloudEvidence::FileAttributes),
                 true,
             ),
             expected_ids: &[
@@ -1592,6 +1701,34 @@ fn timestamp_explanation_rule_table_cases() {
             max_severity: Some(FindingSeverity::Info),
         },
         Case {
+            // Taken at 20:00 where the camera was, edited later on a computer set to another zone that
+            // wrote 15:00. The pair reads the wrong way round, which is worth a look and not an anomaly.
+            name: "photo edited in a different time zone from the one it was taken in",
+            internal: vec![
+                entry(
+                    "EXIF",
+                    "DateTimeOriginal",
+                    TimestampKind::Created,
+                    exif,
+                    "2026-11-20T20:00:00",
+                ),
+                entry(
+                    "EXIF",
+                    "ModifyDate",
+                    TimestampKind::Modified,
+                    exif,
+                    "2026-11-20T15:00:00",
+                ),
+            ],
+            archive: None,
+            os: make_os("2026-11-20T12:00:00Z", "2026-11-20T12:00:00Z", None, false),
+            expected_ids: &[
+                "internal_created_reads_after_modified",
+                "internal_time_zone_unknown",
+            ],
+            max_severity: Some(FindingSeverity::Notable),
+        },
+        Case {
             // "Zero" dates are reported once as placeholders and take no part in earlier/later findings.
             name: "placeholder dates in the file system and inside the file",
             internal: vec![entry(
@@ -1643,8 +1780,16 @@ fn timestamp_explanation_rule_table_cases() {
             .title
     };
     assert_eq!(
-        title_for(CloudEvidence::SyncRoot),
+        title_for(CloudEvidence::FileAttributes),
         "Stored in a OneDrive synced folder"
+    );
+    assert_eq!(
+        title_for(CloudEvidence::SyncRoot),
+        "In the folder OneDrive is set up to sync"
+    );
+    assert_eq!(
+        title_for(CloudEvidence::VolumeLabel),
+        "On a drive labelled OneDrive"
     );
     assert_eq!(
         title_for(CloudEvidence::FolderName),
