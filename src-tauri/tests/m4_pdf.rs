@@ -185,9 +185,8 @@ fn build_pdf(version: &str, objects: &[String], trailer: &str) -> Vec<u8> {
 /// A one-page document that carries every kind of metadata Strip removes, plus content it keeps.
 fn rich_objects() -> Vec<String> {
     vec![
-        // 1: catalog with an XMP packet, application data, a PDF/A output intent and a form.
-        "<< /Type /Catalog /Pages 2 0 R /Metadata 5 0 R \
-           /PieceInfo << /FictionalApp << /LastModified (D:20200101120000Z) /Private (catalog data) >> >> \
+        // 1: catalog with an XMP packet, application data (object 12), a PDF/A output intent and a form.
+        "<< /Type /Catalog /Pages 2 0 R /Metadata 5 0 R /PieceInfo 12 0 R \
            /OutputIntents [ << /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier (sRGB) >> ] \
            /AcroForm << /Fields [10 0 R] >> >>"
             .to_owned(),
@@ -223,6 +222,9 @@ fn rich_objects() -> Vec<String> {
             .to_owned(),
         "<< /Type /Annot /Subtype /Text /Rect [20 20 30 30] /T (Note Author) /Contents (A note) >>"
             .to_owned(),
+        // 12: the catalog's application data, with its own modification date.
+        "<< /FictionalApp << /LastModified (D:20200101120000Z) /Private (catalog data) >> >>"
+            .to_owned(),
     ]
 }
 
@@ -256,7 +258,7 @@ fn info_text(report: &PdfReport, key: &str) -> Option<String> {
         .iter()
         .find(|entry| entry.key == key)
         .map(|entry| match &entry.value {
-            InfoValue::Text { text } => text.clone(),
+            InfoValue::Text { text, .. } => text.clone(),
             other => format!("{other:?}"),
         })
 }
@@ -294,6 +296,7 @@ fn inspect_reports_metadata_and_kept_content() {
     assert_eq!(report.form_value_count, 1);
     assert!(report.has_pdfa_output_intent);
     assert!(!report.is_signed && !report.has_embedded_files && !report.has_javascript);
+    assert_eq!((report.info_omitted, report.unused_object_count), (0, 0));
     scratch.assert_private_folder_empty();
 }
 
@@ -319,6 +322,8 @@ fn strip_removes_metadata_and_keeps_content_exactly() {
     assert!(!contains(&output, "Jane Example"));
     assert!(!contains(&output, "Fictional Writer"));
     assert!(!contains(&output, "/PieceInfo") && !contains(&output, "/Thumb"));
+    assert!(!contains(&output, "catalog data") && !contains(&output, "page data"));
+    assert!(!contains(&output, "/LastModified"));
     // Content is byte for byte the same, numbers keep their text.
     assert!(contains(
         &output,
@@ -407,13 +412,13 @@ fn strip_merges_incremental_updates_into_one_revision() {
         .and_then(|(_, rest)| rest.lines().next())
         .and_then(|line| line.parse().ok())
         .unwrap();
-    // The update replaces /Info with object 12; object 9 stays in the file's older revision.
+    // The update replaces /Info with object 13; object 9 stays in the file, unused.
     let object_offset = bytes.len();
-    bytes.extend_from_slice(b"12 0 obj\n<< /Author (New Author Name) >>\nendobj\n");
+    bytes.extend_from_slice(b"13 0 obj\n<< /Author (New Author Name) >>\nendobj\n");
     let xref = bytes.len();
     bytes.extend_from_slice(
         format!(
-            "xref\n12 1\n{object_offset:010} 00000 n \ntrailer\n<< /Size 13 /Root 1 0 R /Info 12 0 R /Prev {previous_xref} >>\nstartxref\n{xref}\n%%EOF\n"
+            "xref\n13 1\n{object_offset:010} 00000 n \ntrailer\n<< /Size 14 /Root 1 0 R /Info 13 0 R /Prev {previous_xref} >>\nstartxref\n{xref}\n%%EOF\n"
         )
         .as_bytes(),
     );
@@ -423,6 +428,7 @@ fn strip_merges_incremental_updates_into_one_revision() {
         info_text(&report, "Author").as_deref(),
         Some("New Author Name")
     );
+    assert_eq!(report.unused_object_count, 1);
 
     let id = scratch.add(&path);
     let outcome = scratch.strip(id, false).unwrap();
@@ -558,9 +564,9 @@ fn signed_files_need_confirmation() {
         return;
     };
     let mut objects = rich_objects();
-    objects[0] = objects[0].replace("/Fields [10 0 R]", "/Fields [10 0 R 12 0 R] /SigFlags 3");
+    objects[0] = objects[0].replace("/Fields [10 0 R]", "/Fields [10 0 R 13 0 R] /SigFlags 3");
     objects.push(
-        "<< /FT /Sig /T (Signature1) /V 13 0 R /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R >>"
+        "<< /FT /Sig /T (Signature1) /V 14 0 R /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R >>"
             .to_owned(),
     );
     objects.push(format!(
@@ -627,4 +633,233 @@ fn a_missing_qpdf_is_reported_plainly() {
         Err(AppError::PdfToolUnavailable)
     );
     scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn strip_empties_metadata_objects_that_other_parts_still_point_to() {
+    let Some(scratch) = Scratch::new("shared") else {
+        return;
+    };
+    let mut objects = rich_objects();
+    // The catalog also points to the /Info dictionary and to the XMP stream under other names.
+    objects[0] = objects[0].replacen(
+        "<< /Type /Catalog",
+        "<< /Type /Catalog /CopyOfInfo 9 0 R /Packets [5 0 R]",
+        1,
+    );
+    // A hostile entry: the picture's /Metadata points to the page's content stream instead of XMP.
+    objects[6] = objects[6].replace("/Metadata 8 0 R", "/Metadata 4 0 R");
+    let path = scratch.write(
+        "shared.pdf",
+        &build_pdf(
+            "1.7",
+            &objects,
+            &format!("/Root 1 0 R /Info 9 0 R /ID [<{ORIGINAL_ID}><{ORIGINAL_ID}>]"),
+        ),
+    );
+    let id = scratch.add(&path);
+    let outcome = scratch.strip(id, false).unwrap();
+    let output = fs::read(&outcome.output_path).unwrap();
+    assert!(!contains(&output, "Jane Example"));
+    assert!(!contains(&output, "Fictional Writer"));
+    // The page content the hostile entry pointed to is still there, byte for byte.
+    assert!(contains(
+        &output,
+        "0.10 0 0 0.25 0 0 cm 1 0 0 RG 0 0 m 100.125 100 l S"
+    ));
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+}
+
+#[test]
+fn strip_refuses_text_it_cannot_rewrite_exactly() {
+    let Some(scratch) = Scratch::new("inexact") else {
+        return;
+    };
+    let mut objects = rich_objects();
+    // The page must be rewritten (it holds its private data directly), and it also holds a comment whose
+    // text is UTF-16, which qpdf would write back in a different encoding.
+    objects[2] = objects[2].replace(
+        "/Annots [10 0 R 11 0 R]",
+        "/Annots [10 0 R 11 0 R << /Type /Annot /Subtype /Square /Rect [0 0 5 5] /Contents <FEFF0041> >>]",
+    );
+    assert!(objects[2].contains("<FEFF0041>"));
+    let original = build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R");
+    let path = scratch.write("inexact.pdf", &original);
+    let id = scratch.add(&path);
+    let error = scratch.strip(id, false).unwrap_err().error;
+    assert!(
+        matches!(&error, AppError::UnsupportedFormat(message) if message.contains("stores some text")),
+        "{error:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(scratch.docs_entries(), ["inexact.pdf"]);
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn strip_keeps_binary_strings_that_look_like_text() {
+    let Some(scratch) = Scratch::new("palette") else {
+        return;
+    };
+    let mut objects = rich_objects();
+    // A two-colour palette whose bytes begin like a UTF-16 byte-order mark.
+    objects[6] = objects[6].replace(
+        "/ColorSpace /DeviceGray",
+        "/ColorSpace [/Indexed /DeviceRGB 1 <FFFE0AFEFF09>]",
+    );
+    assert!(objects[6].contains("<FFFE0AFEFF09>"));
+    let path = scratch.write(
+        "palette.pdf",
+        &build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R"),
+    );
+    let id = scratch.add(&path);
+    let outcome = scratch.strip(id, false).unwrap();
+    let output = fs::read(&outcome.output_path).unwrap();
+    assert!(contains(&output, "fffe0afeff09"));
+    assert!(!contains(&output, "Jane Example"));
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+}
+
+#[test]
+fn unused_signatures_do_not_need_confirmation() {
+    let Some(scratch) = Scratch::new("unused-signature") else {
+        return;
+    };
+    let mut objects = rich_objects();
+    // 13: a signature left over from an earlier edit, which nothing in the file points to.
+    objects.push(format!(
+        "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 0 0 0] /Contents <{}> >>",
+        "00".repeat(64)
+    ));
+    let path = scratch.write(
+        "leftover.pdf",
+        &build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R"),
+    );
+    let report = scratch.inspect(&path).unwrap();
+    assert!(!report.is_signed);
+    assert_eq!(report.unused_object_count, 1);
+
+    let id = scratch.add(&path);
+    let outcome = scratch.strip(id, false).unwrap();
+    let output = fs::read(&outcome.output_path).unwrap();
+    assert!(!contains(&output, "adbe.pkcs7"));
+    assert!(
+        !outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains("digital signature"))
+    );
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+}
+
+#[test]
+fn fields_inherit_their_type_from_parent_fields() {
+    let Some(scratch) = Scratch::new("inherited") else {
+        return;
+    };
+    // 13: a text field whose value is on its child (14), which inherits the field type.
+    let mut objects = rich_objects();
+    objects[0] = objects[0].replace("/Fields [10 0 R]", "/Fields [10 0 R 13 0 R]");
+    objects.push("<< /FT /Tx /T (Parent) /Kids [14 0 R] >>".to_owned());
+    objects.push(
+        "<< /Parent 13 0 R /T (Child) /V (Inherited Value) /Subtype /Widget /Rect [0 0 1 1] /P 3 0 R >>"
+            .to_owned(),
+    );
+    let path = scratch.write(
+        "form.pdf",
+        &build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R"),
+    );
+    let report = scratch.inspect(&path).unwrap();
+    assert_eq!(report.form_value_count, 2);
+    assert!(!report.is_signed);
+    let id = scratch.add(&path);
+    let outcome = scratch.strip(id, false).unwrap();
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("2 form field(s)")),
+        "{:?}",
+        outcome.warnings
+    );
+
+    // The same tree as a signature field, whose value (15) does not say it is a signature.
+    let mut objects = rich_objects();
+    objects[0] = objects[0].replace("/Fields [10 0 R]", "/Fields [10 0 R 13 0 R] /SigFlags 3");
+    objects.push("<< /FT /Sig /T (Signatures) /Kids [14 0 R] >>".to_owned());
+    objects.push(
+        "<< /Parent 13 0 R /T (Signature1) /V 15 0 R /Subtype /Widget /Rect [0 0 0 0] /P 3 0 R >>"
+            .to_owned(),
+    );
+    objects.push(format!(
+        "<< /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 0 0 0] /Contents <{}> >>",
+        "00".repeat(64)
+    ));
+    let path = scratch.write(
+        "signed-child.pdf",
+        &build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R"),
+    );
+    assert!(scratch.inspect(&path).unwrap().is_signed);
+    let id = scratch.add(&path);
+    assert_eq!(
+        scratch.strip(id, false).unwrap_err().error,
+        AppError::PdfSigned
+    );
+}
+
+#[test]
+fn strip_refuses_an_adobe_extension_older_than_the_file() {
+    let Some(scratch) = Scratch::new("adbe-older") else {
+        return;
+    };
+    let mut objects = rich_objects();
+    objects[0] = objects[0].replacen(
+        "<< /Type /Catalog",
+        "<< /Type /Catalog /Extensions << /ADBE << /BaseVersion /1.6 /ExtensionLevel 3 >> >>",
+        1,
+    );
+    let original = build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R");
+    let path = scratch.write("older.pdf", &original);
+    let id = scratch.add(&path);
+    assert!(matches!(
+        scratch.strip(id, false).unwrap_err().error,
+        AppError::UnsupportedFormat(_)
+    ));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(scratch.docs_entries(), ["older.pdf"]);
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn long_document_information_is_cut_short_in_reports() {
+    let Some(scratch) = Scratch::new("long-info") else {
+        return;
+    };
+    let mut objects = rich_objects();
+    // 100 entries; the first (in name order) is 5,000 characters long.
+    let mut info = format!("<< /A000 ({})", "x".repeat(5000));
+    for n in 1..100 {
+        info.push_str(&format!(" /K{n:03} (Value {n})"));
+    }
+    info.push_str(" >>");
+    objects[8] = info;
+    let path = scratch.write(
+        "long.pdf",
+        &build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R"),
+    );
+    let report = scratch.inspect(&path).unwrap();
+    assert_eq!(report.info.len(), 64);
+    assert_eq!(report.info_omitted, 36);
+    assert_eq!(report.info[0].key, "A000");
+    let InfoValue::Text { text, truncated } = &report.info[0].value else {
+        panic!("expected text: {:?}", report.info[0].value);
+    };
+    assert!(*truncated);
+    assert_eq!(text.chars().count(), 4096);
+
+    // Strip still removes all of it.
+    let id = scratch.add(&path);
+    let outcome = scratch.strip(id, false).unwrap();
+    let output = fs::read(&outcome.output_path).unwrap();
+    assert!(!contains(&output, "Value 99") && !contains(&output, "xxxxxxxx"));
 }

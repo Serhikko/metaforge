@@ -7,9 +7,13 @@
 //! 1. The original is read through the verified handle into a private copy (never by path), after the
 //!    size cap and the magic-byte router (which also refuses ZIP+PDF polyglots).
 //! 2. qpdf's JSON of the copy is read. Encrypted files, and files qpdf had to repair or guess at
-//!    (see [`qpdf::judge`]), are refused.
-//! 3. The edit is an `--update-from-json` document built from that JSON: every changed object is replaced
-//!    whole, with all other values' text kept exactly.
+//!    (see [`qpdf::judge`]), are refused. Only the objects the file uses (those the trailer leads to)
+//!    are scanned; qpdf does not write the others.
+//! 3. The edit is an `--update-from-json` document built from that JSON. Where it can, it empties the
+//!    object a metadata entry points to (qpdf then leaves the entry out); otherwise it replaces the object
+//!    holding the entry whole, with all other values' text kept exactly. qpdf's JSON shows text strings
+//!    decoded (`u:`) and would write them back in its own encoding, so a file whose rewritten objects
+//!    still hold such text is refused rather than changed.
 //! 4. qpdf rewrites the file with `--stream-data=preserve` (stream bytes copied unchanged, only objects
 //!    reachable from the trailer, one revision) into a private output, and both `/ID` strings are made
 //!    random.
@@ -19,7 +23,7 @@
 pub mod json;
 pub mod qpdf;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -34,7 +38,7 @@ use crate::safety::replace::{
     ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps, commit_staged_file,
 };
 use crate::safety::staging::{PrivateTempFile, StagedFile, StagingJournal, check_free_space};
-use json::{JsonError, Node, PdfJson, PdfObject, update_document};
+use json::{JsonError, Node, PdfJson, PdfObject, is_reference, update_document};
 pub use qpdf::Qpdf;
 use qpdf::{Judgement, judge};
 
@@ -48,9 +52,26 @@ const SMALL_OUTPUT_BYTES: usize = 1024 * 1024;
 /// Length in bytes of each `/ID` string MetaForge writes (the length PDF writers commonly use).
 const ID_BYTES: usize = 16;
 
+/// Most `/Info` entries a report lists, and most characters shown of each entry's name and text. Real
+/// files stay far below these; a crafted file cannot make a report huge.
+const MAX_INFO_ENTRIES: usize = 64;
+const MAX_INFO_KEY_CHARS: usize = 128;
+const MAX_INFO_TEXT_CHARS: usize = 4096;
+/// Most form fields a scan reads, and how deeply they may nest. Real forms stay far below both; a file
+/// beyond them is refused rather than read for a long time.
+const MAX_FORM_FIELDS: usize = 100_000;
+const MAX_FIELD_DEPTH: usize = 32;
+
 /// Dictionary entries Strip removes wherever they appear: XMP packets, application private data with
 /// its modification date, and page thumbnails.
 pub const STRIPPED_KEYS: [&str; 4] = ["/Metadata", "/PieceInfo", "/LastModified", "/Thumb"];
+/// [`STRIPPED_KEYS`] as qpdf's JSON writes them (quoted).
+const STRIPPED_TOKENS: [&str; 4] = [
+    "\"/Metadata\"",
+    "\"/PieceInfo\"",
+    "\"/LastModified\"",
+    "\"/Thumb\"",
+];
 
 /// Text that marks an object as worth opening up during a scan (quoted, as qpdf's JSON writes names).
 const SCANNED_TOKENS: [&str; 14] = [
@@ -70,6 +91,13 @@ const SCANNED_TOKENS: [&str; 14] = [
     "\"/FT\"",
 ];
 
+/// Why Strip refuses a file whose rewritten objects hold text qpdf would not write back byte for byte.
+const INEXACT_TEXT: &str =
+    "This PDF stores some text in a way MetaForge cannot rewrite exactly, so it was not changed.";
+/// Why Strip refuses a file whose Adobe extension names an older PDF version than the file's own:
+/// qpdf would rewrite the extension to the newer version.
+const INCONSISTENT_VERSION: &str = "This PDF's version details contradict each other in a way MetaForge cannot keep exactly, so it was not changed.";
+
 /// What a PDF carries, for display and for deciding how Strip may proceed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,8 +108,11 @@ pub struct PdfReport {
     /// qpdf had to repair or guess at part of the file while reading it. Such files are shown but not
     /// saved: the copy would hold qpdf's reading of the damage, not what the file says.
     pub needs_repair: bool,
-    /// The document information dictionary (`/Info`): author, title, producer, dates...
+    /// The document information dictionary (`/Info`): author, title, producer, dates... At most
+    /// 64 entries are listed.
     pub info: Vec<InfoEntry>,
+    /// How many `/Info` entries were not listed.
+    pub info_omitted: usize,
     /// The file carries a file identifier (`/ID`), which can link copies of a document.
     pub has_document_id: bool,
     /// The document-level XMP metadata packet.
@@ -101,12 +132,15 @@ pub struct PdfReport {
     pub has_hidden_layers: bool,
     /// The file declares a PDF/A (archival) output intent.
     pub has_pdfa_output_intent: bool,
+    /// Objects the file holds but nothing in it uses (often left over from earlier edits). They are not
+    /// scanned above, and a saved copy does not keep them.
+    pub unused_object_count: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InfoEntry {
-    /// The entry's name without the leading slash, e.g. `Author`.
+    /// The entry's name without the leading slash, e.g. `Author` (at most 128 characters).
     pub key: String,
     pub value: InfoValue,
 }
@@ -114,17 +148,12 @@ pub struct InfoEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum InfoValue {
-    Text {
-        text: String,
-    },
+    /// Text, at most 4,096 characters of it; `truncated` says whether there was more.
+    Text { text: String, truncated: bool },
     /// A string qpdf could not decode as text.
-    Binary {
-        bytes: usize,
-    },
+    Binary { bytes: usize },
     /// Anything else (a name, number or date in an unusual form), as qpdf wrote it.
-    Other {
-        raw: String,
-    },
+    Other { raw: String },
 }
 
 /// Options for [`save_pdf_strip`].
@@ -251,10 +280,11 @@ fn strip_private(
     if findings.signed && !request.allow_breaking_signature {
         return Err(AppError::PdfSigned);
     }
+    let min_version = min_version_arg(&doc)?;
 
-    let first_id = random_hex(ID_BYTES)?;
-    let placeholder_id = random_hex(ID_BYTES)?;
-    let update = strip_update(&doc, [&first_id, &placeholder_id]).map_err(json_error)?;
+    let first_id = random_id()?;
+    let placeholder_id = random_id()?;
+    let update = strip_update(&doc, [&first_id, &placeholder_id])?;
     let (update_file, mut writer) = PrivateTempFile::create(qpdf.private_dir(), "pdf-update")?;
     writer.write_all(&update).map_err(AppError::from)?;
     drop(writer);
@@ -267,7 +297,6 @@ fn strip_private(
         "--stream-data=preserve",
         "--deterministic-id",
     ];
-    let min_version = min_version_arg(&doc).map_err(json_error)?;
     if let Some(arg) = &min_version {
         args.push(arg);
     }
@@ -280,26 +309,25 @@ fn strip_private(
 
     // qpdf keeps the first /ID string it is given and, with --deterministic-id, derives the second from
     // the written bytes; it is replaced with random bytes of the same length, which moves no offset.
-    let second_id = random_hex(ID_BYTES)?;
+    let second_id = random_id()?;
     replace_second_id(output.path(), &first_id, &second_id)?;
 
-    verify_output(qpdf, &output, &doc, &findings, [&first_id, &second_id])?;
+    let kept = verify_output(qpdf, &output, &doc, [&first_id, &second_id])?;
     Ok(Stripped {
         output,
-        notes: strip_notes(&findings),
+        notes: strip_notes(&findings, &kept),
     })
 }
 
 /// Checks a Strip output before anything is written beside the original: qpdf finds no problem in it, it
-/// has the same number of pages, no `/Info`, the new `/ID`, none of [`STRIPPED_KEYS`], and an Adobe
-/// extension level as it was.
+/// has the same number of pages, no `/Info`, exactly the new `/ID`, none of [`STRIPPED_KEYS`], and an
+/// Adobe extension level as it was. Returns what the output still carries.
 fn verify_output(
     qpdf: &Qpdf,
     output: &PrivateTempFile,
     input_doc: &PdfJson,
-    input_findings: &Findings,
     ids: [&str; 2],
-) -> Result<(), AppError> {
+) -> Result<Findings, AppError> {
     let failed = |_| AppError::VerificationFailed;
     let checked = qpdf.run(&["--check", output.name()], SMALL_OUTPUT_BYTES)?;
     if judge(&checked, &[output.name()])
@@ -315,18 +343,24 @@ fn verify_output(
     let findings = scan(&doc).map_err(|_| AppError::VerificationFailed)?;
     if findings.metadata_keys + findings.piece_info + findings.last_modified + findings.thumbnails
         != 0
-        || findings.signed != input_findings.signed
     {
         return Err(AppError::VerificationFailed);
     }
     let trailer = doc.trailer().map_err(|_| AppError::VerificationFailed)?;
     let trailer = trailer.dict().ok_or(AppError::VerificationFailed)?;
-    let expected_id: Vec<String> = ids.iter().map(|id| format!("b:{id}")).collect();
-    let written_id: Option<Vec<String>> = trailer
+    let id_strings = trailer
         .get("/ID")
         .and_then(Node::as_array)
-        .map(|items| items.iter().filter_map(Node::as_text).collect());
-    if trailer.contains_key("/Info") || written_id != Some(expected_id) {
+        .map(<[Node]>::len);
+    if trailer.contains_key("/Info") || id_strings != Some(2) {
+        return Err(AppError::VerificationFailed);
+    }
+    // The /ID is checked on the bytes, as qpdf writes it: its JSON may show random bytes as text.
+    let written_id = format!("<{}><{}>", ids[0], ids[1]);
+    let mut written = File::open(output.path()).map_err(AppError::from)?;
+    let found =
+        find_all(&mut written, written_id.as_bytes()).map_err(|_| AppError::VerificationFailed)?;
+    if found.len() != 1 {
         return Err(AppError::VerificationFailed);
     }
     let adbe_before = adbe_extension(input_doc).map_err(|_| AppError::VerificationFailed)?;
@@ -334,44 +368,45 @@ fn verify_output(
     if adbe_before.map(|(version, _)| version) != adbe_after.map(|(version, _)| version) {
         return Err(AppError::VerificationFailed);
     }
-    Ok(())
+    Ok(findings)
 }
 
-/// Sentences for the user about what Strip left in place or changed beyond metadata.
-fn strip_notes(findings: &Findings) -> Vec<String> {
+/// Sentences for the user about what Strip left in place or changed beyond metadata: `input` is what the
+/// original carried, `kept` what the cleaned copy still carries.
+fn strip_notes(input: &Findings, kept: &Findings) -> Vec<String> {
     let mut notes = Vec::new();
-    if findings.signed {
+    if kept.signed {
         notes
             .push("The digital signature in this PDF is not valid in the cleaned copy.".to_owned());
     }
-    if findings.pdfa_intent && findings.catalog_xmp {
+    if input.pdfa_intent && input.catalog_xmp {
         notes.push(
             "This PDF was marked as an archival PDF (PDF/A) in the metadata that was removed, so the cleaned copy no longer claims to be one."
                 .to_owned(),
         );
     }
-    if findings.annotation_authors > 0 {
+    if kept.annotation_authors > 0 {
         notes.push(format!(
             "{} comment(s) in this PDF still carry their author's name. Strip does not change comments.",
-            findings.annotation_authors
+            kept.annotation_authors
         ));
     }
-    if findings.form_values > 0 {
+    if kept.form_values > 0 {
         notes.push(format!(
             "{} form field(s) in this PDF still hold the values filled in.",
-            findings.form_values
+            kept.form_values
         ));
     }
-    if findings.embedded_files {
+    if kept.embedded_files {
         notes.push(
             "Files attached to this PDF were kept unchanged, including any metadata inside them."
                 .to_owned(),
         );
     }
-    if findings.javascript {
+    if kept.javascript {
         notes.push("Scripts in this PDF were kept unchanged.".to_owned());
     }
-    if findings.hidden_layers {
+    if kept.hidden_layers {
         notes.push(
             "This PDF has hidden layers, which were kept unchanged and may hold content that is not shown."
                 .to_owned(),
@@ -441,7 +476,34 @@ fn json_error(error: JsonError) -> AppError {
     }
 }
 
-/// What a scan of every object found.
+/// The keys (`"obj:N G R"`) of every object the trailer leads to: the objects qpdf writes. The others are
+/// left over from earlier edits or never used; a scan ignores them and a save drops them.
+fn reachable(doc: &PdfJson) -> BTreeSet<&str> {
+    let mut queued = BTreeSet::new();
+    let mut pending = Vec::new();
+    if let Some(trailer) = doc.objects.get("trailer") {
+        for reference in json::references(trailer.get()) {
+            if queued.insert(reference) {
+                pending.push(reference);
+            }
+        }
+    }
+    let mut found = BTreeSet::new();
+    while let Some(reference) = pending.pop() {
+        let Some((key, raw)) = doc.objects.get_key_value(&format!("obj:{reference}")) else {
+            continue;
+        };
+        found.insert(key.as_str());
+        for next in json::references(raw.get()) {
+            if queued.insert(next) {
+                pending.push(next);
+            }
+        }
+    }
+    found
+}
+
+/// What a scan of every used object found.
 #[derive(Clone, Debug, Default)]
 struct Findings {
     catalog_xmp: bool,
@@ -456,12 +518,21 @@ struct Findings {
     annotation_authors: usize,
     form_values: usize,
     hidden_layers: bool,
+    unused_objects: usize,
 }
 
 fn scan(doc: &PdfJson) -> Result<Findings, JsonError> {
-    let mut findings = Findings::default();
-    for (key, raw) in &doc.objects {
-        if key == "trailer" || !SCANNED_TOKENS.iter().any(|token| raw.get().contains(token)) {
+    let reachable = reachable(doc);
+    let mut findings = Findings {
+        // Every object but the trailer that the trailer does not lead to.
+        unused_objects: doc.objects.len().saturating_sub(reachable.len() + 1),
+        ..Findings::default()
+    };
+    for key in &reachable {
+        let Some(raw) = doc.objects.get(*key) else {
+            continue;
+        };
+        if !SCANNED_TOKENS.iter().any(|token| raw.get().contains(token)) {
             continue;
         }
         let object = PdfObject::parse(raw)?;
@@ -469,28 +540,36 @@ fn scan(doc: &PdfJson) -> Result<Findings, JsonError> {
             .node()
             .for_each_dict(&mut |dict| visit(dict, &mut findings));
     }
-    if let Some(catalog) = doc.catalog()? {
-        let Some(catalog) = catalog.dict() else {
-            return Ok(findings);
-        };
-        findings.catalog_xmp = catalog.contains_key("/Metadata");
-        if let Some(properties) = catalog.get("/OCProperties") {
-            let config = doc
-                .resolve(properties)?
-                .and_then(|p| p.as_dict().and_then(|d| d.get("/D")).cloned());
-            if let Some(config) = config {
-                let off = doc
-                    .resolve(&config)?
-                    .and_then(|c| c.as_dict().and_then(|d| d.get("/OFF")).cloned());
-                if let Some(off) = off {
-                    findings.hidden_layers = doc
-                        .resolve(&off)?
-                        .and_then(|o| o.as_array().map(|a| !a.is_empty()))
-                        == Some(true);
-                }
+    let Some(catalog) = doc.catalog()? else {
+        return Ok(findings);
+    };
+    let Some(catalog) = catalog.dict() else {
+        return Ok(findings);
+    };
+    findings.catalog_xmp = catalog.contains_key("/Metadata");
+    // Signatures that certify the document or enable features in Adobe Reader (/DocMDP, /UR3).
+    if let Some(permissions) = catalog.get("/Perms")
+        && let Some(Node::Dict(permissions)) = doc.resolve(permissions)?
+    {
+        findings.signed |= !permissions.is_empty();
+    }
+    if let Some(properties) = catalog.get("/OCProperties") {
+        let config = doc
+            .resolve(properties)?
+            .and_then(|p| p.as_dict().and_then(|d| d.get("/D")).cloned());
+        if let Some(config) = config {
+            let off = doc
+                .resolve(&config)?
+                .and_then(|c| c.as_dict().and_then(|d| d.get("/OFF")).cloned());
+            if let Some(off) = off {
+                findings.hidden_layers = doc
+                    .resolve(&off)?
+                    .and_then(|o| o.as_array().map(|a| !a.is_empty()))
+                    == Some(true);
             }
         }
     }
+    walk_fields(doc, catalog, &mut findings)?;
     Ok(findings)
 }
 
@@ -502,7 +581,11 @@ fn visit(dict: &BTreeMap<String, Node>, findings: &mut Findings) {
     findings.thumbnails += usize::from(dict.contains_key("/Thumb"));
     let signature_dict = (name_is("/Type", "/Sig") || name_is("/Type", "/DocTimeStamp"))
         && dict.contains_key("/Contents");
-    let signed_field = name_is("/FT", "/Sig") && dict.contains_key("/V");
+    // A signature field with a value. Fields that inherit their type are found by `walk_fields`.
+    let signed_field = name_is("/FT", "/Sig")
+        && dict
+            .get("/V")
+            .is_some_and(|value| value.raw_text() != Some("null"));
     findings.signed |= signature_dict || signed_field;
     findings.javascript |= name_is("/S", "/JavaScript")
         || dict.contains_key("/JS")
@@ -516,9 +599,79 @@ fn visit(dict: &BTreeMap<String, Node>, findings: &mut Findings) {
     if dict.contains_key("/T") && annotation.is_some_and(|s| s.starts_with('/') && s != "/Widget") {
         findings.annotation_authors += 1;
     }
-    if dict.contains_key("/FT") && !name_is("/FT", "/Sig") && dict.contains_key("/V") {
-        findings.form_values += 1;
+}
+
+/// Walks the form's field tree (`/AcroForm /Fields`, then each field's `/Kids`). A field's type (`/FT`)
+/// may be set on a parent field and inherited, so it is carried down. Counts fields that hold a value;
+/// a signature field that holds one means the document is signed.
+fn walk_fields(
+    doc: &PdfJson,
+    catalog: &BTreeMap<String, Node>,
+    findings: &mut Findings,
+) -> Result<(), JsonError> {
+    let Some(form) = catalog.get("/AcroForm") else {
+        return Ok(());
+    };
+    let Some(Node::Dict(form)) = doc.resolve(form)? else {
+        return Ok(());
+    };
+    let Some(fields) = form.get("/Fields") else {
+        return Ok(());
+    };
+    let Some(Node::Array(fields)) = doc.resolve(fields)? else {
+        return Ok(());
+    };
+    let mut pending: Vec<(Node, Option<String>, usize)> = fields
+        .into_iter()
+        .rev()
+        .map(|field| (field, None, 0))
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut read = 0usize;
+    while let Some((field, inherited_type, depth)) = pending.pop() {
+        read += 1;
+        if read > MAX_FORM_FIELDS || depth > MAX_FIELD_DEPTH {
+            return Err(JsonError::TooDeep);
+        }
+        // A field reached twice (a loop in a crafted file) is read once.
+        if let Some(reference) = field.as_text().filter(|text| is_reference(text))
+            && !seen.insert(reference)
+        {
+            continue;
+        }
+        let Some(Node::Dict(dict)) = doc.resolve(&field)? else {
+            continue;
+        };
+        let field_type = dict.get("/FT").and_then(Node::as_text).or(inherited_type);
+        if let Some(value) = dict.get("/V")
+            && has_value(doc, value)?
+        {
+            match field_type.as_deref() {
+                Some("/Sig") => findings.signed = true,
+                Some(_) => findings.form_values += 1,
+                None => {}
+            }
+        }
+        if let Some(kids) = dict.get("/Kids")
+            && let Some(Node::Array(kids)) = doc.resolve(kids)?
+        {
+            for kid in kids.into_iter().rev() {
+                pending.push((kid, field_type.clone(), depth + 1));
+            }
+        }
     }
+    Ok(())
+}
+
+/// Whether a field value holds something: not null, not an empty string or list, and not a reference to
+/// an object the file does not have.
+fn has_value(doc: &PdfJson, value: &Node) -> Result<bool, JsonError> {
+    Ok(match doc.resolve(value)? {
+        None => false,
+        Some(Node::Leaf(raw)) => !matches!(raw.get(), "null" | "\"u:\"" | "\"b:\""),
+        Some(Node::Array(items)) => !items.is_empty(),
+        Some(Node::Dict(_)) => true,
+    })
 }
 
 fn report(
@@ -528,27 +681,22 @@ fn report(
 ) -> Result<PdfReport, JsonError> {
     let trailer = doc.trailer()?;
     let trailer = trailer.dict();
-    let mut info = Vec::new();
-    if let Some(value) = trailer.and_then(|t| t.get("/Info"))
-        && let Some(Node::Dict(entries)) = doc.resolve(value)?
-    {
-        for (key, value) in &entries {
-            let value = doc.resolve(value)?.unwrap_or_else(|| value.clone());
-            info.push(InfoEntry {
-                key: key.strip_prefix('/').unwrap_or(key).to_owned(),
-                value: info_value(&value),
-            });
-        }
-    }
+    let (info, info_omitted) = match trailer.and_then(|t| t.get("/Info")) {
+        Some(info) => info_entries(doc, info)?,
+        None => (Vec::new(), 0),
+    };
     Ok(PdfReport {
         pdf_version: doc.pdf_version.clone(),
         page_count: doc.page_count,
         encrypted: doc.encrypted,
         needs_repair: judgement.needs_repair(),
         info,
+        info_omitted,
         has_document_id: trailer.is_some_and(|t| t.contains_key("/ID")),
         has_xmp: findings.catalog_xmp,
-        object_metadata_count: findings.metadata_keys - usize::from(findings.catalog_xmp),
+        object_metadata_count: findings
+            .metadata_keys
+            .saturating_sub(usize::from(findings.catalog_xmp)),
         piece_info_count: findings.piece_info,
         thumbnail_count: findings.thumbnails,
         annotation_author_count: findings.annotation_authors,
@@ -558,14 +706,55 @@ fn report(
         has_javascript: findings.javascript,
         has_hidden_layers: findings.hidden_layers,
         has_pdfa_output_intent: findings.pdfa_intent,
+        unused_object_count: findings.unused_objects,
     })
+}
+
+/// The first [`MAX_INFO_ENTRIES`] entries of the `/Info` dictionary, and how many more it has.
+fn info_entries(doc: &PdfJson, info: &Node) -> Result<(Vec<InfoEntry>, usize), JsonError> {
+    let Some(Node::Dict(entries)) = doc.resolve(info)? else {
+        return Ok((Vec::new(), 0));
+    };
+    // Several entries may point to one (possibly large) object; it is read once.
+    let mut decoded: BTreeMap<String, InfoValue> = BTreeMap::new();
+    let mut listed = Vec::new();
+    for (key, value) in entries.iter().take(MAX_INFO_ENTRIES) {
+        let value = match value.as_text().filter(|text| is_reference(text)) {
+            Some(reference) => {
+                if let Some(known) = decoded.get(&reference) {
+                    known.clone()
+                } else {
+                    let resolved = doc.resolve(value)?.unwrap_or_else(|| value.clone());
+                    let fresh = info_value(&resolved);
+                    decoded.insert(reference, fresh.clone());
+                    fresh
+                }
+            }
+            None => info_value(value),
+        };
+        listed.push(InfoEntry {
+            key: key
+                .strip_prefix('/')
+                .unwrap_or(key)
+                .chars()
+                .take(MAX_INFO_KEY_CHARS)
+                .collect(),
+            value,
+        });
+    }
+    Ok((listed, entries.len().saturating_sub(MAX_INFO_ENTRIES)))
 }
 
 fn info_value(value: &Node) -> InfoValue {
     match value.as_text() {
-        Some(text) if text.starts_with("u:") => InfoValue::Text {
-            text: text[2..].to_owned(),
-        },
+        Some(text) if text.starts_with("u:") => {
+            let mut chars = text[2..].chars();
+            let shown: String = chars.by_ref().take(MAX_INFO_TEXT_CHARS).collect();
+            InfoValue::Text {
+                text: shown,
+                truncated: chars.next().is_some(),
+            }
+        }
         Some(text) if text.starts_with("b:") => InfoValue::Binary {
             bytes: (text.len() - 2) / 2,
         },
@@ -579,50 +768,188 @@ fn info_value(value: &Node) -> InfoValue {
     }
 }
 
-/// The update for Strip: the trailer without `/Info` and with `ids` as its `/ID` (as `b:` hex), and every
-/// object that holds one of [`STRIPPED_KEYS`] without them. Objects only those entries pointed to (the
-/// XMP streams, the `/Info` dictionary, thumbnails) are then unreachable, so qpdf does not write them.
-fn strip_update(doc: &PdfJson, ids: [&str; 2]) -> Result<Vec<u8>, JsonError> {
-    let mut replacements = BTreeMap::new();
-    for (key, raw) in &doc.objects {
-        if key == "trailer" {
-            continue;
+/// The update for Strip.
+///
+/// For each [`STRIPPED_KEYS`] entry in an object the file uses, the object the entry points to is emptied
+/// (replaced with null; qpdf then leaves out every entry that points to it) when it is what the entry says
+/// ([`may_empty`]). Otherwise, or when the entry holds its value directly, the object holding the entry is
+/// replaced whole without the entries. The trailer loses `/Info` (whose dictionary is also emptied when it
+/// is plainly one, [`is_info_dict`]) and gets `ids` as its `/ID` (as `b:` hex).
+///
+/// Emptying rather than rewriting keeps most objects out of the update: qpdf's JSON shows text strings
+/// decoded (`u:`), and an object sent back with such text would be written in qpdf's encoding of it, not
+/// with the file's bytes. If a rewritten object still holds text, the file is refused ([`INEXACT_TEXT`]).
+fn strip_update(doc: &PdfJson, ids: [&str; 2]) -> Result<Vec<u8>, AppError> {
+    let reachable = reachable(doc);
+    // How often each object is pointed to from the objects qpdf will write...
+    let mut pointers: BTreeMap<&str, usize> = BTreeMap::new();
+    for key in reachable.iter().copied().chain(["trailer"]) {
+        if let Some(raw) = doc.objects.get(key) {
+            for reference in json::references(raw.get()) {
+                *pointers.entry(reference).or_default() += 1;
+            }
         }
-        if !STRIPPED_KEYS
+    }
+    // ...and how often by each stripped entry; with the entries each object holds.
+    let mut keyed: BTreeMap<(&str, String), usize> = BTreeMap::new();
+    let mut holders = Vec::new();
+    for key in &reachable {
+        let Some(raw) = doc.objects.get(*key) else {
+            continue;
+        };
+        if !STRIPPED_TOKENS
             .iter()
-            .any(|name| raw.get().contains(&format!("\"{name}\"")))
+            .any(|token| raw.get().contains(token))
         {
             continue;
         }
-        let mut object = PdfObject::parse(raw)?;
-        if object.node_mut().remove_keys(&STRIPPED_KEYS) > 0 {
-            replacements.insert(key.clone(), object);
+        let object = PdfObject::parse(raw).map_err(json_error)?;
+        let mut entries: Vec<(&str, Option<String>)> = Vec::new();
+        object.node().for_each_dict(&mut |dict| {
+            for name in STRIPPED_KEYS {
+                if let Some(value) = dict.get(name) {
+                    entries.push((name, value.as_text().filter(|text| is_reference(text))));
+                }
+            }
+        });
+        for (name, target) in &entries {
+            if let Some(target) = target {
+                *keyed.entry((*name, target.clone())).or_default() += 1;
+            }
+        }
+        if !entries.is_empty() {
+            holders.push((*key, object, entries));
         }
     }
 
-    let mut trailer = doc.trailer()?;
+    let mut emptied = BTreeSet::new();
+    let mut replacements = BTreeMap::new();
+    for (key, mut object, entries) in holders {
+        let mut rewrite = false;
+        for (name, target) in entries {
+            let Some(target) = target else {
+                rewrite = true;
+                continue;
+            };
+            // A reference to an object the file does not have reads as null: qpdf writes no entry for it.
+            let Some(found) = doc.object(&target).transpose().map_err(json_error)? else {
+                continue;
+            };
+            let only_this_entry =
+                keyed.get(&(name, target.clone())) == pointers.get(target.as_str());
+            if may_empty(name, &found, only_this_entry) {
+                emptied.insert(target);
+            } else {
+                rewrite = true;
+            }
+        }
+        if rewrite {
+            object.node_mut().remove_keys(&STRIPPED_KEYS);
+            replacements.insert(key.to_owned(), object);
+        }
+    }
+
+    let mut trailer = doc.trailer().map_err(json_error)?;
+    if let Some(target) = trailer
+        .dict()
+        .and_then(|d| d.get("/Info"))
+        .and_then(Node::as_text)
+        .filter(|text| is_reference(text))
+        && let Some(info) = doc.object(&target).transpose().map_err(json_error)?
+        && is_info_dict(&info)
+    {
+        emptied.insert(target);
+    }
+    // An emptied object replaces any rewrite of it.
+    for target in emptied {
+        replacements.insert(
+            format!("obj:{target}"),
+            PdfObject::Value(Node::null().map_err(json_error)?),
+        );
+    }
+
     trailer.node_mut().remove_keys(&STRIPPED_KEYS);
     let dict = trailer
         .node_mut()
         .as_dict_mut()
-        .ok_or(JsonError::Unexpected)?;
+        .ok_or(AppError::PdfToolFailed)?;
     dict.remove("/Info");
     dict.insert(
         "/ID".to_owned(),
         Node::Array(vec![
-            Node::string(&format!("b:{}", ids[0]))?,
-            Node::string(&format!("b:{}", ids[1]))?,
+            Node::string(&format!("b:{}", ids[0])).map_err(json_error)?,
+            Node::string(&format!("b:{}", ids[1])).map_err(json_error)?,
         ]),
     );
     // Without /Size the output would have none, and readers would have to rebuild its table.
     if !dict.contains_key("/Size") {
         dict.insert(
             "/Size".to_owned(),
-            Node::number(&doc.max_object_id.saturating_add(1).to_string())?,
+            Node::number(&doc.max_object_id.saturating_add(1).to_string()).map_err(json_error)?,
         );
     }
     replacements.insert("trailer".to_owned(), trailer);
-    update_document(&doc.header, &replacements)
+
+    if replacements
+        .values()
+        .any(|object| holds_text(object.node()))
+    {
+        return Err(AppError::UnsupportedFormat(INEXACT_TEXT.to_owned()));
+    }
+    update_document(&doc.header, &replacements).map_err(json_error)
+}
+
+/// Whether the object a stripped entry points to may be emptied instead of rewriting the object holding
+/// the entry. An XMP stream always may (it is metadata wherever else it is used). Thumbnails, private
+/// application data and modification dates may only when nothing but such entries points to them
+/// (`only_this_entry`) and they have the expected form, so a crafted entry cannot empty, say, a page.
+fn may_empty(name: &str, target: &PdfObject, only_this_entry: bool) -> bool {
+    match name {
+        "/Metadata" => is_xmp_stream(target),
+        "/Thumb" => only_this_entry && matches!(target, PdfObject::Stream { .. }),
+        "/PieceInfo" => only_this_entry && matches!(target, PdfObject::Value(Node::Dict(_))),
+        "/LastModified" => {
+            only_this_entry
+                && matches!(target, PdfObject::Value(leaf @ Node::Leaf(_))
+                    if leaf.as_text().is_some_and(|text| text.starts_with("u:") || text.starts_with("b:")))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a value holds a decoded text string (`u:`) anywhere inside it.
+fn holds_text(node: &Node) -> bool {
+    match node {
+        Node::Dict(dict) => dict.values().any(holds_text),
+        Node::Array(items) => items.iter().any(holds_text),
+        Node::Leaf(raw) => raw.get().starts_with("\"u:"),
+    }
+}
+
+/// A document information dictionary: a plain dictionary (not a stream), not typed as some other part of
+/// the document, whose values are all held directly (strings, names, numbers), as `/Info` values are.
+fn is_info_dict(object: &PdfObject) -> bool {
+    match object {
+        PdfObject::Value(Node::Dict(dict)) => {
+            dict.get("/Type").is_none_or(|t| t.is_name("/Info"))
+                && dict.values().all(|value| {
+                    matches!(value, Node::Leaf(_))
+                        && !value.as_text().is_some_and(|text| is_reference(&text))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// An XMP metadata stream: `/Type /Metadata` or `/Subtype /XML`.
+fn is_xmp_stream(object: &PdfObject) -> bool {
+    match object {
+        PdfObject::Stream { dict } => dict.as_dict().is_some_and(|d| {
+            d.get("/Type").is_some_and(|t| t.is_name("/Metadata"))
+                || d.get("/Subtype").is_some_and(|t| t.is_name("/XML"))
+        }),
+        PdfObject::Value(_) => false,
+    }
 }
 
 /// The catalog's Adobe extension (`/Extensions/ADBE`): its `/BaseVersion` (e.g. `1.7`) and
@@ -659,17 +986,22 @@ fn adbe_extension(doc: &PdfJson) -> Result<Option<(String, String)>, JsonError> 
     })
 }
 
-/// qpdf rewrites `/Extensions/ADBE/BaseVersion` to the version it writes in the header, so when the base
-/// version is newer than the header, the output must be raised to it (`docs/M4_PDF_SPIKE.md`).
-fn min_version_arg(doc: &PdfJson) -> Result<Option<String>, JsonError> {
-    let Some((version, level)) = adbe_extension(doc)? else {
+/// qpdf rewrites `/Extensions/ADBE/BaseVersion` to the version it writes in the header. When the base
+/// version is newer than the header, the output is raised to it (`docs/M4_PDF_SPIKE.md`); when it is
+/// older, qpdf would change it, so the file is refused.
+fn min_version_arg(doc: &PdfJson) -> Result<Option<String>, AppError> {
+    let Some((version, level)) = adbe_extension(doc).map_err(json_error)? else {
         return Ok(None);
     };
-    let newer = match (parse_version(&version), parse_version(&doc.pdf_version)) {
-        (Some(base), Some(header)) => base > header,
-        _ => false,
-    };
-    Ok(newer.then(|| format!("--min-version={version}.{level}")))
+    match (parse_version(&version), parse_version(&doc.pdf_version)) {
+        (Some(base), Some(header)) if base > header => {
+            Ok(Some(format!("--min-version={version}.{level}")))
+        }
+        (Some(base), Some(header)) if base < header => {
+            Err(AppError::UnsupportedFormat(INCONSISTENT_VERSION.to_owned()))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn parse_version(text: &str) -> Option<(u32, u32)> {
@@ -684,10 +1016,18 @@ fn is_digits(text: &str) -> bool {
     !text.is_empty() && text.len() <= 9 && text.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn random_hex(bytes: usize) -> Result<String, AppError> {
-    let mut buffer = vec![0u8; bytes];
-    getrandom::fill(&mut buffer).map_err(|_| AppError::Internal)?;
-    Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect())
+/// A random `/ID` string as lowercase hex. Its first byte is below `0xEF`, so it never begins like a text
+/// string's byte-order mark (`FE FF`, `FF FE`, `EF BB BF`) and no reader takes it for text.
+fn random_id() -> Result<String, AppError> {
+    let mut bytes = [0u8; ID_BYTES];
+    // Each draw passes with probability 239/256, so 64 draws all failing means the source is broken.
+    for _ in 0..64 {
+        getrandom::fill(&mut bytes).map_err(|_| AppError::Internal)?;
+        if bytes[0] < 0xEF {
+            return Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect());
+        }
+    }
+    Err(AppError::Internal)
 }
 
 /// Overwrites the second `/ID` string qpdf wrote with `second_hex`, in place.
@@ -831,46 +1171,170 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn random_ids_never_look_like_text() {
+        for _ in 0..2000 {
+            let id = random_id().unwrap();
+            assert_eq!(id.len(), ID_BYTES * 2);
+            assert!(u8::from_str_radix(&id[..2], 16).unwrap() < 0xEF, "{id}");
+            assert!(
+                id.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            );
+        }
+    }
+
     fn doc(objects: &str, pdf_version: &str) -> PdfJson {
         let text = format!(
             r#"{{"version":2,"pages":[{{}}],"encrypt":{{"encrypted":false}},
-               "qpdf":[{{"jsonversion":2,"pdfversion":"{pdf_version}","maxobjectid":9}},{{{objects}}}]}}"#
+               "qpdf":[{{"jsonversion":2,"pdfversion":"{pdf_version}","maxobjectid":10}},{{{objects}}}]}}"#
         );
         PdfJson::parse(text.as_bytes()).unwrap()
     }
 
+    /// A page with direct private data, a thumbnail only it uses, a picture whose /Thumb points to the
+    /// page's content, XMP packets, /Info, and an object nothing uses.
+    const STRIP_OBJECTS: &str = r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/Pages":"2 0 R","/Metadata":"5 0 R","/Lang":"u:en"}},
+        "obj:2 0 R":{"value":{"/Type":"/Pages","/Kids":["3 0 R"],"/Count":1}},
+        "obj:3 0 R":{"value":{"/Type":"/Page","/Parent":"2 0 R","/MediaBox":[0,0,612.50,792],"/Contents":"4 0 R","/Thumb":"6 0 R","/PieceInfo":{"/A":{"/LastModified":"b:443a"}},"/Resources":{"/XObject":{"/Im1":"7 0 R"}}}},
+        "obj:4 0 R":{"stream":{"dict":{"/Length":1}}},
+        "obj:5 0 R":{"stream":{"dict":{"/Type":"/Metadata","/Subtype":"/XML","/Length":1}}},
+        "obj:6 0 R":{"stream":{"dict":{"/Length":1}}},
+        "obj:7 0 R":{"stream":{"dict":{"/Subtype":"/Image","/Metadata":"8 0 R","/Thumb":"4 0 R","/Length":1}}},
+        "obj:8 0 R":{"stream":{"dict":{"/Type":"/Metadata","/Length":1}}},
+        "obj:9 0 R":{"value":{"/Author":"u:Jane Example","/Pages":3}},
+        "obj:10 0 R":{"value":{"/Metadata":"5 0 R","/Note":"u:unused"}},
+        "trailer":{"value":{"/Root":"1 0 R","/Info":"9 0 R","/ID":["b:00","b:11"]}}"#;
+
     #[test]
-    fn strip_update_replaces_only_objects_with_stripped_keys() {
-        let doc = doc(
-            r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/Pages":"2 0 R","/Metadata":"5 0 R"}},
-               "obj:2 0 R":{"value":{"/Type":"/Pages","/Kids":["3 0 R"],"/Count":1}},
-               "obj:3 0 R":{"value":{"/Type":"/Page","/MediaBox":[0,0,612.50,792],"/Thumb":"6 0 R","/PieceInfo":{"/A":{"/LastModified":"u:D:2020"}}}},
-               "obj:7 0 R":{"stream":{"dict":{"/Subtype":"/Image","/Metadata":"8 0 R","/Length":1}}},
-               "trailer":{"value":{"/Root":"1 0 R","/Info":"9 0 R","/ID":["b:00","b:11"]}}"#,
-            "1.7",
-        );
+    fn strip_update_empties_what_it_can_and_rewrites_the_rest() {
+        let doc = doc(STRIP_OBJECTS, "1.7");
         let ids = ["a".repeat(32), "b".repeat(32)];
         let update = strip_update(&doc, [&ids[0], &ids[1]]).unwrap();
+        // Number text survives exactly (checked on the bytes: serde_json::Value would round it).
+        assert!(
+            String::from_utf8(update.clone())
+                .unwrap()
+                .contains("612.50")
+        );
         let update: serde_json::Value = serde_json::from_slice(&update).unwrap();
         let objects = update["qpdf"][1].as_object().unwrap();
         let mut keys: Vec<&str> = objects.keys().map(String::as_str).collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["obj:1 0 R", "obj:3 0 R", "obj:7 0 R", "trailer"]);
-        assert!(objects["obj:1 0 R"]["value"].get("/Metadata").is_none());
-        assert!(objects["obj:3 0 R"]["value"].get("/Thumb").is_none());
-        assert!(objects["obj:3 0 R"]["value"].get("/PieceInfo").is_none());
-        assert!(
-            objects["obj:7 0 R"]["stream"]["dict"]
-                .get("/Metadata")
-                .is_none()
+        // Not the catalog (its XMP is emptied instead), the content stream, or the unused object 10.
+        assert_eq!(
+            keys,
+            [
+                "obj:3 0 R",
+                "obj:5 0 R",
+                "obj:6 0 R",
+                "obj:7 0 R",
+                "obj:8 0 R",
+                "obj:9 0 R",
+                "trailer"
+            ]
         );
+        for emptied in ["obj:5 0 R", "obj:6 0 R", "obj:8 0 R", "obj:9 0 R"] {
+            assert_eq!(
+                objects[emptied],
+                serde_json::json!({"value": null}),
+                "{emptied}"
+            );
+        }
+        // The page held its private data directly; the picture's /Thumb points to content other parts use.
+        let page = &objects["obj:3 0 R"]["value"];
+        assert!(page.get("/Thumb").is_none() && page.get("/PieceInfo").is_none());
+        assert_eq!(page["/Contents"], "4 0 R");
+        let picture = &objects["obj:7 0 R"]["stream"]["dict"];
+        assert!(picture.get("/Metadata").is_none() && picture.get("/Thumb").is_none());
         let trailer = &objects["trailer"]["value"];
         assert!(trailer.get("/Info").is_none());
-        assert_eq!(trailer["/Size"], 10);
+        assert_eq!(trailer["/Size"], 11);
         assert_eq!(trailer["/ID"][0], format!("b:{}", ids[0]));
-        // Number text survives exactly (checked on the bytes: serde_json::Value would round it).
-        let exact = strip_update(&doc, [&ids[0], &ids[1]]).unwrap();
-        assert!(String::from_utf8(exact).unwrap().contains("612.50"));
+        assert_eq!(trailer["/ID"][1], format!("b:{}", ids[1]));
+    }
+
+    #[test]
+    fn strip_update_refuses_to_rewrite_text() {
+        // The page must be rewritten (its private data is held directly), and it also holds a comment
+        // whose text qpdf shows decoded.
+        let doc = doc(
+            r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/Pages":"2 0 R"}},
+               "obj:2 0 R":{"value":{"/Type":"/Pages","/Kids":["3 0 R"],"/Count":1}},
+               "obj:3 0 R":{"value":{"/Type":"/Page","/PieceInfo":{"/A":{}},"/Annots":[{"/Subtype":"/Square","/Contents":"u:A"}]}},
+               "trailer":{"value":{"/Root":"1 0 R","/Size":4}}"#,
+            "1.7",
+        );
+        let ids = ["a".repeat(32), "b".repeat(32)];
+        assert_eq!(
+            strip_update(&doc, [&ids[0], &ids[1]]),
+            Err(AppError::UnsupportedFormat(INEXACT_TEXT.to_owned()))
+        );
+    }
+
+    #[test]
+    fn may_empty_only_what_the_entry_says() {
+        let parse = |text: &str| PdfObject::parse(&RawValue::from_string(text.to_owned()).unwrap());
+        let xmp = parse(r#"{"stream":{"dict":{"/Subtype":"/XML"}}}"#).unwrap();
+        let content = parse(r#"{"stream":{"dict":{"/Length":4}}}"#).unwrap();
+        let dict = parse(r#"{"value":{"/A":1}}"#).unwrap();
+        let date = parse(r#"{"value":"u:D:2020"}"#).unwrap();
+        let number = parse(r#"{"value":3}"#).unwrap();
+        assert!(may_empty("/Metadata", &xmp, false));
+        assert!(!may_empty("/Metadata", &content, true));
+        assert!(may_empty("/Thumb", &content, true));
+        assert!(!may_empty("/Thumb", &content, false));
+        assert!(!may_empty("/Thumb", &dict, true));
+        assert!(may_empty("/PieceInfo", &dict, true));
+        assert!(!may_empty("/PieceInfo", &dict, false));
+        assert!(may_empty("/LastModified", &date, true));
+        assert!(!may_empty("/LastModified", &number, true));
+        assert!(!may_empty("/Other", &dict, true));
+
+        let info = parse(r#"{"value":{"/Author":"u:A","/Count":2}}"#).unwrap();
+        let pointing = parse(r#"{"value":{"/Author":"5 0 R"}}"#).unwrap();
+        let typed = parse(r#"{"value":{"/Type":"/Font","/Name":"/F1"}}"#).unwrap();
+        let nested = parse(r#"{"value":{"/A":{"/B":1}}}"#).unwrap();
+        assert!(is_info_dict(&info));
+        assert!(!is_info_dict(&pointing) && !is_info_dict(&typed) && !is_info_dict(&nested));
+    }
+
+    #[test]
+    fn scans_only_used_objects_and_inherited_field_types() {
+        let form = doc(
+            r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/Pages":"2 0 R","/AcroForm":{"/Fields":["4 0 R","6 0 R"]}}},
+               "obj:2 0 R":{"value":{"/Type":"/Pages","/Kids":[],"/Count":0}},
+               "obj:3 0 R":{"value":{"/Type":"/Sig","/Contents":"b:00","/Author":"u:Unused"}},
+               "obj:4 0 R":{"value":{"/FT":"/Tx","/T":"u:Parent","/Kids":["5 0 R","4 0 R"]}},
+               "obj:5 0 R":{"value":{"/Parent":"4 0 R","/T":"u:Child","/V":"u:Filled"}},
+               "obj:6 0 R":{"value":{"/FT":"/Tx","/T":"u:Empty","/V":"u:"}},
+               "trailer":{"value":{"/Root":"1 0 R","/Size":7}}"#,
+            "1.7",
+        );
+        let findings = scan(&form).unwrap();
+        // Object 3 is a signature, but nothing uses it.
+        assert!(!findings.signed);
+        assert_eq!(findings.unused_objects, 1);
+        // The child inherits /FT /Tx; the loop back to the parent is read once; an empty value is none.
+        assert_eq!(findings.form_values, 1);
+
+        // A signature field whose type is set on its parent, with a signature value lacking /Type.
+        let signed = doc(
+            r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/AcroForm":{"/Fields":["2 0 R"]}}},
+               "obj:2 0 R":{"value":{"/FT":"/Sig","/Kids":["3 0 R"]}},
+               "obj:3 0 R":{"value":{"/Parent":"2 0 R","/V":"4 0 R"}},
+               "obj:4 0 R":{"value":{"/Filter":"/Adobe.PPKLite","/Contents":"b:00"}},
+               "trailer":{"value":{"/Root":"1 0 R","/Size":5}}"#,
+            "1.7",
+        );
+        assert!(scan(&signed).unwrap().signed);
+        let certified = doc(
+            r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/Perms":{"/DocMDP":"2 0 R"}}},
+               "obj:2 0 R":{"value":{"/Filter":"/Adobe.PPKLite"}},
+               "trailer":{"value":{"/Root":"1 0 R","/Size":3}}"#,
+            "1.7",
+        );
+        assert!(scan(&certified).unwrap().signed);
     }
 
     #[test]
@@ -889,8 +1353,12 @@ mod tests {
             Some("--min-version=1.7.3".to_owned())
         );
         assert_eq!(min_version_arg(&with_adbe("1.7", "1.7")).unwrap(), None);
-        assert_eq!(min_version_arg(&with_adbe("2.0", "1.7")).unwrap(), None);
         assert_eq!(min_version_arg(&with_adbe("1.6", "x.7")).unwrap(), None);
+        // qpdf would rewrite an older base version, so such a file is refused.
+        assert_eq!(
+            min_version_arg(&with_adbe("2.0", "1.7")),
+            Err(AppError::UnsupportedFormat(INCONSISTENT_VERSION.to_owned()))
+        );
     }
 
     #[test]
@@ -899,9 +1367,16 @@ mod tests {
         assert_eq!(
             info_value(&leaf(r#""u:Jane Example""#)),
             InfoValue::Text {
-                text: "Jane Example".to_owned()
+                text: "Jane Example".to_owned(),
+                truncated: false
             }
         );
+        let long = format!(r#""u:{}""#, "\u{0416}".repeat(MAX_INFO_TEXT_CHARS + 1));
+        let InfoValue::Text { text, truncated } = info_value(&leaf(&long)) else {
+            panic!("expected text");
+        };
+        assert!(truncated);
+        assert_eq!(text.chars().count(), MAX_INFO_TEXT_CHARS);
         assert_eq!(
             info_value(&leaf(r#""b:00ff10""#)),
             InfoValue::Binary { bytes: 3 }
@@ -912,5 +1387,29 @@ mod tests {
                 raw: r#""/True""#.to_owned()
             }
         );
+    }
+
+    #[test]
+    fn lists_at_most_the_first_info_entries() {
+        let entries: Vec<String> = (0..100).map(|n| format!(r#""/K{n:03}":"7 0 R""#)).collect();
+        let doc = doc(
+            &format!(
+                r#""obj:1 0 R":{{"value":{{"/Type":"/Catalog"}}}},
+                   "obj:6 0 R":{{"value":{{{}}}}},
+                   "obj:7 0 R":{{"value":"u:Shared"}},
+                   "trailer":{{"value":{{"/Root":"1 0 R","/Info":"6 0 R","/Size":8}}}}"#,
+                entries.join(",")
+            ),
+            "1.7",
+        );
+        let report = report(&doc, &Findings::default(), Judgement::default()).unwrap();
+        assert_eq!(report.info.len(), MAX_INFO_ENTRIES);
+        assert_eq!(report.info_omitted, 100 - MAX_INFO_ENTRIES);
+        assert_eq!(report.info[0].key, "K000");
+        assert!(report.info.iter().all(|entry| entry.value
+            == InfoValue::Text {
+                text: "Shared".to_owned(),
+                truncated: false
+            }));
     }
 }

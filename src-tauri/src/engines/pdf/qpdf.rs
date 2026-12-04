@@ -32,9 +32,12 @@ const PROCESS_MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
 /// qpdf's messages are short; anything beyond this is cut off.
 const STDERR_CAP: u64 = 256 * 1024;
 
-/// The message qpdf adds after warnings when it still finished the operation.
-const SUCCEEDED_WITH_WARNINGS: &str =
-    "qpdf: operation succeeded with warnings; resulting file may have some problems";
+/// The messages qpdf adds after warnings when it still finished: the long form after a write, the short
+/// form after a JSON read (both seen with qpdf 12.4.2).
+const SUCCEEDED_WITH_WARNINGS: [&str; 2] = [
+    "qpdf: operation succeeded with warnings; resulting file may have some problems",
+    "qpdf: operation succeeded with warnings",
+];
 /// qpdf's message when it has to rebuild a damaged cross-reference table.
 const RECONSTRUCTS: &str = "Attempting to reconstruct cross-reference table";
 
@@ -93,7 +96,8 @@ impl Qpdf {
             .unwrap_or(u64::MAX)
             .saturating_add(1);
         let stdout_reader = thread::spawn(move || read_capped(stdout, stdout_limit));
-        let stderr_reader = thread::spawn(move || read_capped(stderr, STDERR_CAP));
+        // One byte past the cap tells a cut-off message stream apart from one that ends exactly there.
+        let stderr_reader = thread::spawn(move || read_capped(stderr, STDERR_CAP + 1));
 
         let deadline = Instant::now() + RUN_TIMEOUT;
         let status = loop {
@@ -110,8 +114,10 @@ impl Qpdf {
         // Closing the job kills anything still running in it, which also ends the pipe readers.
         drop(job);
         let stdout = stdout_reader.join().unwrap_or_default();
-        let stderr =
-            String::from_utf8_lossy(&stderr_reader.join().unwrap_or_default()).into_owned();
+        let mut stderr = stderr_reader.join().unwrap_or_default();
+        let stderr_truncated = stderr.len() as u64 > STDERR_CAP;
+        stderr.truncate(usize::try_from(STDERR_CAP).unwrap_or(usize::MAX));
+        let stderr = String::from_utf8_lossy(&stderr).into_owned();
 
         let Some(code) = status.and_then(|status| status.code()) else {
             return Err(AppError::PdfToolFailed);
@@ -127,6 +133,7 @@ impl Qpdf {
             code,
             stdout,
             stderr,
+            stderr_truncated,
         })
     }
 }
@@ -137,6 +144,8 @@ pub(crate) struct Ran {
     pub code: i32,
     pub stdout: Vec<u8>,
     pub stderr: String,
+    /// qpdf wrote more messages than were read; the ones not read may be repairs.
+    pub stderr_truncated: bool,
 }
 
 fn read_capped<R: Read>(source: Option<R>, cap: u64) -> Vec<u8> {
@@ -191,8 +200,12 @@ pub(crate) fn judge(ran: &Ran, names: &[&str]) -> Result<Judgement, AppError> {
         _ => return Err(AppError::PdfToolFailed),
     }
     let mut judgement = Judgement::default();
+    // Messages that were cut off are not known to be harmless.
+    if ran.stderr_truncated {
+        judgement.refused_warnings += 1;
+    }
     for line in ran.stderr.lines().map(str::trim_end) {
-        if line.is_empty() || line == SUCCEEDED_WITH_WARNINGS {
+        if line.is_empty() || SUCCEEDED_WITH_WARNINGS.contains(&line) {
             continue;
         }
         if line.contains(RECONSTRUCTS) {
@@ -272,6 +285,7 @@ mod tests {
             code,
             stdout: Vec::new(),
             stderr: stderr.to_owned(),
+            stderr_truncated: false,
         }
     }
 
@@ -329,14 +343,25 @@ mod tests {
         );
         assert_eq!(judge(&ran(1, ""), &[NAME]), Err(AppError::PdfToolFailed));
 
-        let harmless = format!(
-            "WARNING: {NAME}: reported number of objects (2) is not one plus the highest object number (3)\n{SUCCEEDED_WITH_WARNINGS}\n"
+        // Both summary forms: after a write, and after a JSON read.
+        for summary in SUCCEEDED_WITH_WARNINGS {
+            let harmless = format!(
+                "WARNING: {NAME}: reported number of objects (2) is not one plus the highest object number (3)\n{summary}\n"
+            );
+            let judged = judge(&ran(3, &harmless), &[NAME]).unwrap();
+            assert!(!judged.needs_repair(), "{summary}");
+        }
+        // Messages cut off at the cap are not trusted, even if what was read is harmless.
+        let mut cut = ran(
+            3,
+            &format!("WARNING: {NAME}: stream keyword followed by carriage return only\n"),
         );
-        let judged = judge(&ran(3, &harmless), &[NAME]).unwrap();
-        assert!(!judged.needs_repair());
+        cut.stderr_truncated = true;
+        assert!(judge(&cut, &[NAME]).unwrap().needs_repair());
 
         let rebuilt = format!(
-            "WARNING: {NAME}: file is damaged\nWARNING: {NAME}: Attempting to reconstruct cross-reference table\n{SUCCEEDED_WITH_WARNINGS}\n"
+            "WARNING: {NAME}: file is damaged\nWARNING: {NAME}: Attempting to reconstruct cross-reference table\n{}\n",
+            SUCCEEDED_WITH_WARNINGS[0]
         );
         let judged = judge(&ran(3, &rebuilt), &[NAME]).unwrap();
         assert!(judged.reconstructed);

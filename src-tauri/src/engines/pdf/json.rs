@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 
 /// Deepest dictionary/array nesting the engine reads. Real documents stay far below this; a deeper one is
-/// refused rather than risk a stack overflow on a hostile file.
-const MAX_DEPTH: usize = 64;
+/// refused rather than risk a stack overflow, or time spent re-scanning nested text, on a hostile file.
+const MAX_DEPTH: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
 pub enum JsonError {
@@ -123,6 +123,34 @@ impl PdfJson {
     }
 }
 
+/// Every indirect reference in an object's JSON text, in order: each JSON string of the form `"N G R"`.
+/// qpdf writes PDF strings with a `u:` or `b:` prefix and names with a slash, so nothing else matches.
+/// This reads the text without parsing it, so it is cheap enough to run over every object.
+pub fn references(raw: &str) -> Vec<&str> {
+    let bytes = raw.as_bytes();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'"' {
+            at += 1;
+            continue;
+        }
+        let start = at + 1;
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != b'"' {
+            end += if bytes[end] == b'\\' { 2 } else { 1 };
+        }
+        let end = end.min(bytes.len());
+        if let Some(text) = raw.get(start..end)
+            && is_reference(text)
+        {
+            found.push(text);
+        }
+        at = end + 1;
+    }
+    found
+}
+
 /// Whether `text` has the form of an indirect reference: `N G R`.
 pub fn is_reference(text: &str) -> bool {
     let mut parts = text.split(' ');
@@ -150,23 +178,25 @@ impl Node {
         Self::parse_at(raw, 0)
     }
 
+    /// Each level borrows its children's text from the parent's (no copy per level); only leaves are
+    /// copied, so memory stays close to the object's own size however deep it nests.
     fn parse_at(raw: &RawValue, depth: usize) -> Result<Self, JsonError> {
         if depth > MAX_DEPTH {
             return Err(JsonError::TooDeep);
         }
         match raw.get().trim_start().as_bytes().first() {
             Some(b'{') => {
-                let entries: BTreeMap<String, Box<RawValue>> = serde_json::from_str(raw.get())?;
+                let entries: BTreeMap<String, &RawValue> = serde_json::from_str(raw.get())?;
                 let mut dict = BTreeMap::new();
                 for (key, value) in entries {
-                    dict.insert(key, Self::parse_at(&value, depth + 1)?);
+                    dict.insert(key, Self::parse_at(value, depth + 1)?);
                 }
                 Ok(Self::Dict(dict))
             }
             Some(b'[') => {
-                let items: Vec<Box<RawValue>> = serde_json::from_str(raw.get())?;
+                let items: Vec<&RawValue> = serde_json::from_str(raw.get())?;
                 items
-                    .iter()
+                    .into_iter()
                     .map(|item| Self::parse_at(item, depth + 1))
                     .collect::<Result<Vec<_>, _>>()
                     .map(Self::Array)
@@ -180,6 +210,11 @@ impl Node {
         Ok(Self::Leaf(RawValue::from_string(serde_json::to_string(
             text,
         )?)?))
+    }
+
+    /// The JSON `null` (an emptied object, when it replaces one in an update).
+    pub fn null() -> Result<Self, JsonError> {
+        Ok(Self::Leaf(RawValue::from_string("null".to_owned())?))
     }
 
     /// A number leaf from its exact text.
@@ -318,9 +353,7 @@ impl PdfObject {
                 dict: Node::parse(&stream.dict)?,
             }),
             (None, Some(value)) => Ok(Self::Value(Node::parse(&value)?)),
-            (None, None) => Ok(Self::Value(Node::Leaf(RawValue::from_string(
-                "null".to_owned(),
-            )?))),
+            (None, None) => Ok(Self::Value(Node::null()?)),
         }
     }
 
@@ -430,6 +463,16 @@ mod tests {
         assert_eq!(value.node().as_text().as_deref(), Some("u:text"));
         let null = PdfObject::parse(&raw(r#"{"value":null}"#)).unwrap();
         assert_eq!(null.node().raw_text(), Some("null"));
+    }
+
+    #[test]
+    fn finds_references_only_in_reference_strings() {
+        let text = r#"{"/A":"1 0 R","/B":["22 3 R","u:4 0 R","/5 0 R"],"/C":"b:6 0 R","/D":"a\"b 7 0 R","/E":{"/F":"8 0 R"}}"#;
+        assert_eq!(references(text), ["1 0 R", "22 3 R", "8 0 R"]);
+        assert!(references("").is_empty());
+        // Unterminated text (never produced by qpdf) is read to its end without panicking.
+        assert_eq!(references("\"1 0 R"), ["1 0 R"]);
+        assert!(references("\"\\").is_empty());
     }
 
     #[test]
