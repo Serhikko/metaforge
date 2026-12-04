@@ -40,6 +40,14 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_Shell",
 ] }
 
+# M4 corpus spike only (`examples/pdf_corpus_spike.rs`). lopdf is not a dependency of the app until
+# the spike decides between lopdf and the qpdf fallback (ADR-008).
+[dev-dependencies]
+lopdf = { version = "=0.47.0", default-features = false }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus"] }
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
