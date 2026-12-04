@@ -1,0 +1,107 @@
+files: 500
+tools: qpdf at C:/msys64/ucrt64/bin/qpdf.exe, pdftoppm at C:/msys64/ucrt64/bin/pdftoppm.exe, render 50 dpi
+
+lopdf load: ok 497, error 3, caught panic 0; worker crash 0, timeout 0
+cross-reference repaired on load: offset corrected 2, rebuilt by scanning 14
+encrypted (lopdf or qpdf): 28
+
+[1] clean lopdf load on valid unencrypted PDFs (qpdf --check exit 0): 365/367 = 99.5% (target >= 98%)
+    not clean: verapdf/Isartor test files/PDFA-1b/6.1 File structure/6.1.4 Cross reference trailer/isartor-6-1-4-t01-fail-a.pdf [ok] load=ok recovery=Some("Reconstructed") 
+    not clean: verapdf/Isartor test files/PDFA-1b/6.1 File structure/6.1.4 Cross reference trailer/isartor-6-1-4-t02-fail-a.pdf [ok] load=ok recovery=Some("Reconstructed") 
+    also: clean lopdf load on unencrypted PDFs that qpdf passes with warnings (exit 3): 92/98 = 93.9%
+    not clean: pdfjs/scan-bad.pdf [ok] load=ok recovery=Some("Reconstructed") 
+    not clean: pdfjs/xref_command_missing.pdf [ok] load=ok recovery=Some("Reconstructed") 
+    not clean: tika/testPDFFileEmbInAnnotation_noContents.pdf [ok] load=ok recovery=Some("Reconstructed") 
+    not clean: tika/testPDF_AdobeIllustrator.pdf [ok] load=ok recovery=Some("Reconstructed") 
+    not clean: tika/testPDF_bad_page_303226.pdf [ok] load=ok recovery=Some("Reconstructed") 
+    not clean: tika/testPDF_malformedXFA.pdf [ok] load=ok recovery=Some("Reconstructed") 
+    not counted: qpdf --check errors on input 7, qpdf did not finish 0
+    qpdf reports errors but lopdf loads it: pdfassoc-safedocs/Dialects/Dialect-DictIsStream.pdf WARNING: <input>, stream object 4 0: Pages tree includes non-dictionary object; ignoring | ERROR: vector::_M_range_check: __n (which is 0) >= this->size() (which is 0) | qpdf: errors detected
+[2] escaping panics or crashes (worker died without a report): 0 (target 0); panics caught by catch_unwind: 0
+saved: 458; save error 0; skipped encrypted 28, skipped rebuilt cross-reference 11
+[3] qpdf --check errors on outputs: 1 (target 0), of which the input had none: 0; outputs with warnings only: 12; outputs not checked (qpdf failed or timed out): 0
+    output error: pdfassoc-safedocs/Dialects/Dialect-DictIsStream.pdf (input exit Some(2)) WARNING: <output>, stream object 4 0: Pages tree includes non-dictionary object; ignoring | ERROR: vector::_M_range_check: __n (which is 0) >= this->size() (which is 0) | qpdf: errors detected
+    outputs with warnings whose input qpdf passed cleanly: 0
+outputs that lopdf cannot reload in strict mode: 0
+page count changed: 0
+[4] sampled pages rendered and compared: 723; identical 717; differing 6 (target 0); output failed to render where input rendered 0; other render failures 0
+    differs: cc-main-2021-31/0000117.pdf page 1 differs Some(1)/Some(242190) pixels
+    differs: cc-main-2021-31/0000117.pdf page 2 differs Some(1429)/Some(242190) pixels
+    differs: cc-main-2021-31/0000117.pdf page 4 differs Some(13212)/Some(242190) pixels
+    differs: cc-main-2021-31/0000398.pdf page 1 differs Some(19820)/Some(242190) pixels
+    differs: cc-main-2021-31/0000950.pdf page 1 differs Some(3)/Some(242190) pixels
+    differs: pdfjs/issue1293r.pdf page 1 differs Some(324)/Some(4865) pixels
+files with a stream that has no /Length: 2 (saved 1)
+    no /Length: pdfjs/issue1293r.pdf save=ok qpdf in Some(3) out Some(3) pages 1:differs
+    no /Length: tika/testPDF_malformedXFA.pdf save=skipped-reconstructed qpdf in Some(3) out None pages 
+files with cross-reference entries whose object lopdf did not load: 41 (saved 12)
+    not loaded: cc-main-2021-31/0000081.pdf 1 object(s), references to them after loading 2, save=skipped-encrypted qpdf in Some(3) out None
+    not loaded: cc-main-2021-31/0000120.pdf 1 object(s), references to them after loading 2, save=skipped-encrypted qpdf in Some(3) out None
+    not loaded: cc-main-2021-31/0000160.pdf 2 object(s), references to them after loading 0, save=ok qpdf in Some(3) out Some(0)
+    not loaded: cc-main-2021-31/0000259.pdf 1 object(s), references to them after loading 0, save=skipped-encrypted qpdf in Some(0) out None
+    not loaded: cc-main-2021-31/0000281.pdf 1 object(s), references to them after loading 0, save=skipped-encrypted qpdf in Some(0) out None
+    not loaded: cc-main-2021-31/0000300.pdf 1998 object(s), references to them after loading 2, save=skipped-encrypted qpdf in Some(2) out None
+    not loaded: cc-main-2021-31/0000350.pdf 1 object(s), references to them after loading 0, save=skipped-encrypted qpdf in Some(3) out None
+    not loaded: cc-main-2021-31/0000361.pdf 1 object(s), references to them after loading 0, save=skipped-encrypted qpdf in Some(0) out None
+    not loaded: cc-main-2021-31/0000397.pdf 1 object(s), references to them after loading 0, save=skipped-encrypted qpdf in Some(3) out None
+    not loaded: cc-main-2021-31/0000652.pdf 1 object(s), references to them after loading 0, save=skipped-encrypted qpdf in Some(0) out None
+    not loaded: cc-main-2021-31/0000665.pdf 2 object(s), references to them after loading 0, save=ok qpdf in Some(3) out Some(0)
+    not loaded: cc-main-2021-31/0000840.pdf 1 object(s), references to them after loading 1, save=ok qpdf in Some(3) out Some(0)
+    not loaded: cc-main-2021-31/0000900.pdf 1 object(s), references to them after loading 0, save=ok qpdf in Some(3) out Some(0)
+    not loaded: cc-main-2021-31/0000941.pdf 1 object(s), references to them after loading 0, save=skipped-encrypted qpdf in Some(0) out None
+    not loaded: cc-main-2021-31/0000995.pdf 1 object(s), references to them after loading 2, save=skipped-encrypted qpdf in Some(3) out None
+    not loaded: pdfassoc-pdf-differences/UnknownFilter/UnknownFilter-OutlineObjStm.pdf 4 object(s), references to them after loading 1, save=ok qpdf in Some(3) out Some(0)
+    not loaded: pdfassoc-pdf-differences/UnknownFilter/UnknownFilter-PageContentStream.pdf 1 object(s), references to them after loading 1, save=ok qpdf in Some(3) out Some(0)
+    not loaded: pdfassoc-pdf-differences/UnknownFilter/UnknownFilter-objstm.pdf 3 object(s), references to them after loading 1, save=ok qpdf in Some(3) out Some(0)
+    not loaded: pdfassoc-safedocs/CompactedSyntax/CompactedPDFSyntaxTest.pdf 1 object(s), references to them after loading 1, save=ok qpdf in Some(3) out Some(0)
+    not loaded: pdfassoc-safedocs/Unicode passwords/corrigendum4/unicode-test-U2F874-correct.pdf 10 object(s), references to them after loading 2, save=skipped-encrypted qpdf in Some(2) out None
+    not loaded: pdfassoc-safedocs/Unicode passwords/corrigendum4/unicode-test-U2F874-wrong.pdf 10 object(s), references to them after loading 2, save=skipped-encrypted qpdf in Some(2) out None
+    not loaded: pdfassoc-safedocs/Unicode passwords/corrigendum5/unicode-corrigendum5-fixed.pdf 10 object(s), references to them after loading 2, save=skipped-encrypted qpdf in Some(2) out None
+    not loaded: pdfassoc-safedocs/Unicode passwords/corrigendum5/unicode-corrigendum5-unicode32-once.pdf 10 object(s), references to them after loading 2, save=skipped-encrypted qpdf in Some(2) out None
+    not loaded: pdfassoc-safedocs/Unicode passwords/corrigendum5/unicode-corrigendum5-unicode32-twice.pdf 10 object(s), references to them after loading 2, save=skipped-encrypted qpdf in Some(2) out None
+    not loaded: pdfjs/crypt_filters.pdf 1 object(s), references to them after loading 0, save=skipped-encrypted qpdf in Some(0) out None
+    not loaded: pdfjs/encrypted-attachment.pdf 11 object(s), references to them after loading 2, save=skipped-encrypted qpdf in Some(2) out None
+    not loaded: pdfjs/issue17069.pdf 1 object(s), references to them after loading 1, save=skipped-encrypted qpdf in Some(3) out None
+    not loaded: pdfjs/issue21579.pdf 5 object(s), references to them after loading 1, save=skipped-encrypted qpdf in Some(2) out None
+    not loaded: py-pdf-sample-files/005-libreoffice-writer-password/libreoffice-writer-password.pdf 13 object(s), references to them after loading 2, save=skipped-encrypted qpdf in Some(2) out None
+    not loaded: py-pdf-sample-files/017-unreadable-meta-data/unreadablemetadata.pdf 1 object(s), references to them after loading 41, save=skipped-reconstructed qpdf in Some(2) out None
+    not loaded: tika/testAnnotations.pdf 1 object(s), references to them after loading 0, save=ok qpdf in Some(3) out Some(0)
+    not loaded: tika/testMicrosoftIRMServices.pdf 1 object(s), references to them after loading 0, save=ok qpdf in Some(3) out Some(0)
+    not loaded: tika/testPDF.pdf 1 object(s), references to them after loading 0, save=ok qpdf in Some(0) out Some(0)
+    not loaded: tika/testPDF_no_extract_no_accessibility_owner_empty.pdf 1 object(s), references to them after loading 0, save=skipped-encrypted qpdf in Some(0) out None
+    not loaded: tika/testPDF_no_extract_no_accessibility_owner_user.pdf 8 object(s), references to them after loading 1, save=skipped-encrypted qpdf in Some(2) out None
+    not loaded: tika/testPDF_no_extract_yes_accessibility_owner_empty.pdf 1 object(s), references to them after loading 0, save=skipped-encrypted qpdf in Some(3) out None
+    not loaded: tika/testPDF_no_extract_yes_accessibility_owner_user.pdf 8 object(s), references to them after loading 1, save=skipped-encrypted qpdf in Some(2) out None
+    not loaded: tika/testPDF_protected.pdf 1 object(s), references to them after loading 0, save=skipped-encrypted qpdf in Some(3) out None
+    not loaded: verapdf/Isartor test files/PDFA-1b/6.1 File structure/6.1.3 File trailer/isartor-6-1-3-t02-fail-a.pdf 1 object(s), references to them after loading 0, save=skipped-encrypted qpdf in Some(0) out None
+    not loaded: verapdf/Isartor test files/PDFA-1b/6.1 File structure/6.1.7 Stream objects/isartor-6-1-7-t02-fail-a.pdf 2 object(s), references to them after loading 2, save=ok qpdf in Some(0) out Some(0)
+    not loaded: verapdf/PDF_UA-1/7.16 Security/7.16-t01-fail-a.pdf 1 object(s), references to them after loading 2, save=skipped-encrypted qpdf in Some(3) out None
+files whose loaded objects reference an object that is not loaded: 25 (saved 8, encrypted 16)
+    missing reference: cc-main-2021-31/0000840.pdf 1 reference(s), save=ok
+    missing reference: pdfassoc-pdf-differences/UnknownFilter/UnknownFilter-OutlineObjStm.pdf 1 reference(s), save=ok
+    missing reference: pdfassoc-pdf-differences/UnknownFilter/UnknownFilter-PageContentStream.pdf 1 reference(s), save=ok
+    missing reference: pdfassoc-pdf-differences/UnknownFilter/UnknownFilter-objstm.pdf 1 reference(s), save=ok
+    missing reference: pdfassoc-safedocs/CompactedSyntax/CompactedPDFSyntaxTest.pdf 1 reference(s), save=ok
+    missing reference: pdfassoc-safedocs/Dialects/Dialect-DictIsStream.pdf 1 reference(s), save=ok
+    missing reference: pdfjs/ZapfDingbats.pdf 3 reference(s), save=ok
+    missing reference: py-pdf-sample-files/017-unreadable-meta-data/unreadablemetadata.pdf 41 reference(s), save=skipped-reconstructed
+    missing reference: verapdf/Isartor test files/PDFA-1b/6.1 File structure/6.1.7 Stream objects/isartor-6-1-7-t02-fail-a.pdf 2 reference(s), save=ok
+with both further refusal rules: saved 449, refused in addition 9; of the saved, output qpdf errors 0, sampled pages differing 5
+[5] peak working set: max 503.7 MB, max growth while handling one file 499.5 MB; growth / file size for the 37 files of 1 MB or more: median 5.8x, 95th percentile 24.7x, max 79.8x
+    growth 499.5 MB (peak 503.7 MB) for 124.6 MB file: cc-main-2021-31/0000333.pdf
+    growth 176.4 MB (peak 180.5 MB) for 2.2 MB file: tika/testPDF_childAttachments.pdf
+    growth 162.6 MB (peak 166.8 MB) for 38.1 MB file: cc-main-2021-31/0000315.pdf
+    growth 120.0 MB (peak 124.7 MB) for 20.9 MB file: cc-main-2021-31/0000521.pdf
+    growth 94.4 MB (peak 98.6 MB) for 3.8 MB file: verapdf/Isartor test files/PDFA-1b/6.1 File structure/6.1.12 Implementation Limits/isartor-6-1-12-t01-fail-a.pdf
+largest input: 124.6 MB (cc-main-2021-31/0000333.pdf), peak 503.7 MB
+slowest file (all checks): 15.5 s (cc-main-2021-31/0000333.pdf)
+
+by source: files, valid unencrypted (qpdf exit 0), clean load of those, saved, output qpdf errors, sampled pages differing, caught panics, crashes or timeouts
+    cc-main-2021-31: 211, 156, 156, 197, 0, 5, 0, 0
+    pdf20examples: 7, 7, 7, 7, 0, 0, 0, 0
+    pdfassoc-pdf-differences: 37, 30, 30, 35, 0, 0, 0, 0
+    pdfassoc-safedocs: 26, 17, 17, 21, 1, 0, 0, 0
+    pdfjs: 81, 60, 60, 75, 0, 1, 0, 0
+    py-pdf-sample-files: 41, 38, 38, 39, 0, 0, 0, 0
+    tika: 56, 28, 28, 47, 0, 0, 0, 0
+    verapdf: 41, 31, 29, 37, 0, 0, 0, 0

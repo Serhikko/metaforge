@@ -78,7 +78,7 @@
 | Microsoft 365 | Installed (`16.0.20625` x64) | Available for M3 local Office open-check (`scripts/labs/`) |
 | `rustc` / `cargo` | Installed 2026-12-02 (`rustup` 1.29.3 via winget; toolchain `1.100.1` pinned in `rust-toolchain.toml`); MSVC Build Tools 2022 + VS 2026 + Windows SDK 10.0.26100 present | Ready |
 | ExifTool Windows bundle | Fetched 2026-12-02 (13.64, SHA-256 verified) into gitignored `src-tauri/resources/exiftool/` | Re-run `scripts/fetch-exiftool.ps1` on a fresh clone |
-| `qpdf` (dev/CI oracle) | **Not downloaded** | Install for M4 corpus spike & CI `qpdf --check` oracle |
+| `qpdf` (dev/CI oracle) | Installed 2026-12-04 for the M4 spike: qpdf `12.3.2` and poppler `pdftoppm` `26.08.0` from MSYS2 UCRT64 (`C:\msys64\ucrt64\bin`) | CI oracle not set up yet; PLAN §5.2 asks for qpdf 12.4.2 or later there |
 
 ---
 
@@ -314,6 +314,8 @@ metaforge/
     - [x] CI green on GitHub for the review-fix commits (run `47238580261` on `d3e2591`, 2026-12-04: 149 unit + 28 M2 + 30 M3 tests, fixture PII check, Open XML SDK validation)
 - [ ] **M4 — PDF Corpus Spike & PDF Engine**
   - [ ] Run time-boxed `lopdf` corpus spike (100–300 real-world PDFs) against `qpdf --check`, `catch_unwind`, raster equality, and memory budget; lock `lopdf` vs `qpdf` fallback decision
+    - [x] Spike run 2026-12-04 over 500 public PDFs (211 from a web crawl, 289 from test suites; `docs/M4_PDF_SPIKE.md`, harness `src-tauri/examples/pdf_corpus_spike.rs`, corpus list `scripts/labs/pdf-corpus-manifest.tsv`): clean load 365/367 = 99.5%, 0 panics, 1 output `qpdf --check` error (copied from an input with the same error), 6 of 723 sampled pages differ (5 from lopdf's `f32` reals, 1 from a stream without `/Length`), peak memory 503.7 MB for a 124.6 MB file. lopdf does not meet the raster criterion, so ADR-008's qpdf fallback applies
+    - [ ] Decision: the project owner confirms the qpdf writer (ADR-008 fallback) or amends the raster criterion to accept lopdf; then the same corpus is run with the chosen writer, and the v1 PDF size cap is set from its memory use
   - [ ] Implement `PdfEngine` (`/Info` + XMP sync edit, full-rewrite strip with `prune_objects()` & `/ID` regen, Cyrillic/CJK encoding, encrypted/signed/PDF-A handling)
   - [ ] Implement structural verifier (`P1`) + ExifTool cross-check
   - [ ] **M4 Exit Gate:** Spike exit criteria met (or `qpdf` fallback integrated); zero `qpdf --check` errors; structural + ExifTool cross-check pass on Cyrillic/CJK/incremental/complex fixtures.

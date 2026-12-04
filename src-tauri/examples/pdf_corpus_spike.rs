@@ -2,14 +2,22 @@
 //! lopdf, then check each output against its input.
 //!
 //! For each PDF, a worker process (this program with `--worker`) loads the file under
-//! `catch_unwind`, removes the trailer's `/Prev` and `/XRefStm`, calls `prune_objects()`, saves the
-//! result, reloads it in strict mode and reports its own peak memory. Encrypted files and files
-//! whose cross-reference table had to be rebuilt are loaded but not saved, because ADR-008 refuses
-//! them. The driver then runs `qpdf --check` on the input and the output, compares page counts, and
-//! renders sampled pages (first, second, last) of both with `pdftoppm` to compare them pixel by
-//! pixel.
+//! `catch_unwind`, removes the trailer's `/Prev` and `/XRefStm`, calls `prune_objects()`, resets
+//! `max_id` (otherwise the saved `/Size` still counts the pruned objects), saves the result, reloads
+//! it in strict mode and reports its own peak memory. Encrypted files and files whose
+//! cross-reference table had to be rebuilt are loaded but not saved, because ADR-008 refuses them.
+//! The worker also counts three things that ADR-008 does not cover but that showed up as losses:
+//! streams without `/Length` (lopdf can truncate them), cross-reference entries whose object lopdf
+//! did not load, and references to objects that are not loaded (a save drops those references).
+//! The summary shows what refusing such files would change.
 //!
-//! This is evidence for the lopdf / qpdf decision, not part of the app.
+//! The driver then runs `qpdf --check` on the input and the output, compares page counts, and
+//! renders sampled pages (first, second, last) of both with `pdftoppm` to compare them pixel by
+//! pixel. Results go to `<work-dir>/results.jsonl` and `<work-dir>/summary.txt`; local paths are
+//! replaced with `<input>` / `<output>` in the qpdf messages they quote.
+//!
+//! This is evidence for the lopdf / qpdf decision, not part of the app. The corpus is listed in
+//! `scripts/labs/pdf-corpus-manifest.tsv`, and the findings are in `docs/M4_PDF_SPIKE.md`.
 //!
 //! ```text
 //! cargo run --release --example pdf_corpus_spike -- <corpus-dir> <work-dir> --qpdf <qpdf.exe> --pdftoppm <pdftoppm.exe> [--jobs N]
@@ -49,6 +57,9 @@ struct WorkerReport {
     pages: Option<usize>,
     objects: Option<usize>,
     pruned: Option<usize>,
+    streams_without_length: Option<usize>,
+    unloaded_objects: Option<usize>,
+    missing_references: Option<usize>,
     save: String,
     save_error: Option<String>,
     out_bytes: Option<u64>,
@@ -116,6 +127,16 @@ fn run_worker(input: &Path, output: &Path) -> WorkerReport {
     report.version = Some(doc.version.clone());
     report.pages = catch_unwind(AssertUnwindSafe(|| doc.get_pages().len())).ok();
     report.objects = Some(doc.objects.len());
+    // A stream whose dictionary has no /Length is one lopdf could not delimit reliably (seen to
+    // lose its data). Counted here so the report can show what refusing such files would change.
+    report.streams_without_length = Some(
+        doc.objects
+            .values()
+            .filter(|o| matches!(o, lopdf::Object::Stream(s) if s.dict.get(b"Length").is_err()))
+            .count(),
+    );
+    report.unloaded_objects = Some(unloaded_objects(&doc, &bytes));
+    report.missing_references = Some(missing_references(&doc));
     if report.encrypted {
         report.save = "skipped-encrypted".to_owned();
         return report;
@@ -130,6 +151,9 @@ fn run_worker(input: &Path, output: &Path) -> WorkerReport {
         doc.trailer.remove(b"Prev");
         doc.trailer.remove(b"XRefStm");
         let pruned = doc.prune_objects().len();
+        // prune_objects() leaves max_id alone, and the writer sets the trailer's /Size from it, so
+        // without this the saved /Size still counts the removed objects (qpdf warns about that).
+        doc.max_id = doc.objects.keys().map(|id| id.0).max().unwrap_or(0);
         let mut buffer = Vec::new();
         doc.save_to(&mut buffer).map(|()| (pruned, buffer))
     }));
@@ -169,6 +193,79 @@ fn run_worker(input: &Path, output: &Path) -> WorkerReport {
         }
     }
     report
+}
+
+/// Counts the in-use cross-reference entries whose object lopdf did not load. lopdf can skip an object
+/// it fails to parse without reporting an error, and a save then drops every reference to it.
+/// Object-stream containers and cross-reference streams are not counted: lopdf consumes them while
+/// loading.
+fn unloaded_objects(doc: &Document, bytes: &[u8]) -> usize {
+    use lopdf::xref::XrefEntry;
+    let containers: BTreeSet<u32> = doc
+        .reference_table
+        .entries
+        .values()
+        .filter_map(|e| match e {
+            XrefEntry::Compressed { container, .. } => Some(*container),
+            _ => None,
+        })
+        .collect();
+    doc.reference_table
+        .entries
+        .iter()
+        .filter(|(id, entry)| {
+            let key = match entry {
+                XrefEntry::Normal { generation, .. } => (**id, *generation),
+                XrefEntry::Compressed { .. } => (**id, 0),
+                _ => return false,
+            };
+            if doc.objects.contains_key(&key) || containers.contains(id) {
+                return false;
+            }
+            if let XrefEntry::Normal { offset, .. } = entry {
+                // Look at the object's own dictionary only: up to its `stream` or `endobj`.
+                let start = usize::try_from(*offset).unwrap_or(usize::MAX);
+                let window = bytes
+                    .get(start..start.saturating_add(4096).min(bytes.len()))
+                    .unwrap_or_default();
+                let end = [b"stream".as_slice(), b"endobj".as_slice()]
+                    .iter()
+                    .filter_map(|t| window.windows(t.len()).position(|w| w == *t))
+                    .min()
+                    .unwrap_or(window.len());
+                let head = window.get(..end).unwrap_or_default();
+                if head.windows(5).any(|w| w == b"/XRef")
+                    || head.windows(7).any(|w| w == b"/ObjStm")
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .count()
+}
+
+/// Counts references, in the loaded objects and the trailer, to objects that are not loaded.
+fn missing_references(doc: &Document) -> usize {
+    fn walk(object: &lopdf::Object, doc: &Document, found: &mut usize) {
+        match object {
+            lopdf::Object::Reference(id) if !doc.objects.contains_key(id) => *found += 1,
+            lopdf::Object::Array(items) => items.iter().for_each(|o| walk(o, doc, found)),
+            lopdf::Object::Dictionary(dict) => dict.iter().for_each(|(_, o)| walk(o, doc, found)),
+            lopdf::Object::Stream(stream) => {
+                stream.dict.iter().for_each(|(_, o)| walk(o, doc, found));
+            }
+            _ => {}
+        }
+    }
+    let mut found = 0;
+    for object in doc.objects.values() {
+        walk(object, doc, &mut found);
+    }
+    doc.trailer
+        .iter()
+        .for_each(|(_, o)| walk(o, doc, &mut found));
+    found
 }
 
 #[cfg(windows)]
@@ -268,6 +365,7 @@ struct PageCheck {
 #[derive(Serialize, Clone)]
 struct FileResult {
     file: String,
+    output: String,
     bytes: u64,
     worker_status: String,
     worker: Option<WorkerReport>,
@@ -282,7 +380,9 @@ struct FileResult {
     seconds: f64,
 }
 
-fn qpdf_note(ran: &Ran) -> Option<String> {
+/// The first three warning or error lines of a qpdf run, with the file's path (which qpdf repeats in
+/// its messages) replaced by `label`, so the results hold no local paths.
+fn qpdf_note(ran: &Ran, pdf: &Path, label: &str) -> Option<String> {
     let lines: Vec<&str> = ran
         .stdout
         .lines()
@@ -296,18 +396,20 @@ fn qpdf_note(ran: &Ran) -> Option<String> {
     if lines.is_empty() {
         None
     } else {
-        Some(short(&lines.join(" | ")))
+        Some(short(
+            &lines.join(" | ").replace(&pdf.display().to_string(), label),
+        ))
     }
 }
 
-fn qpdf_check(tools: &Tools, pdf: &Path) -> (Option<i32>, Option<String>) {
+fn qpdf_check(tools: &Tools, pdf: &Path, label: &str) -> (Option<i32>, Option<String>) {
     match run(
         Command::new(&tools.qpdf).arg("--check").arg(pdf),
         TOOL_TIMEOUT,
     ) {
         Ok(ran) if ran.timed_out => (None, Some("qpdf timed out".to_owned())),
         Ok(ran) => {
-            let note = qpdf_note(&ran);
+            let note = qpdf_note(&ran, pdf, label);
             (ran.code, note)
         }
         Err(e) => (None, Some(short(&e.to_string()))),
@@ -320,10 +422,11 @@ fn qpdf_pages(tools: &Tools, pdf: &Path) -> Option<u64> {
         TOOL_TIMEOUT,
     )
     .ok()?;
-    if ran.code != Some(0) {
+    // Exit 3 means the count was printed but qpdf also had warnings.
+    if !matches!(ran.code, Some(0) | Some(3)) {
         return None;
     }
-    ran.stdout.trim().parse().ok()
+    ran.stdout.lines().next()?.trim().parse().ok()
 }
 
 fn qpdf_is_encrypted(tools: &Tools, pdf: &Path) -> Option<bool> {
@@ -452,6 +555,7 @@ fn check_file(index: usize, file: &Path, corpus: &Path, work: &Path, tools: &Too
 
     let mut result = FileResult {
         file: relative,
+        output: format!("{index:05}.pdf"),
         bytes,
         worker_status: String::new(),
         worker: None,
@@ -492,7 +596,7 @@ fn check_file(index: usize, file: &Path, corpus: &Path, work: &Path, tools: &Too
         }
     }
 
-    let (code, note) = qpdf_check(tools, file);
+    let (code, note) = qpdf_check(tools, file, "<input>");
     result.qpdf_in = code;
     result.qpdf_in_note = note;
     result.qpdf_encrypted = qpdf_is_encrypted(tools, file);
@@ -500,7 +604,7 @@ fn check_file(index: usize, file: &Path, corpus: &Path, work: &Path, tools: &Too
 
     let saved = result.worker.as_ref().is_some_and(|w| w.save == "ok") && output.is_file();
     if saved {
-        let (code, note) = qpdf_check(tools, &output);
+        let (code, note) = qpdf_check(tools, &output, "<output>");
         result.qpdf_out = code;
         result.qpdf_out_note = note;
         result.pages_out = qpdf_pages(tools, &output);
@@ -743,6 +847,21 @@ fn summarise(results: &[FileResult], tools: &Tools) -> String {
             r.qpdf_out_note.clone().unwrap_or_default()
         ));
     }
+    let new_warnings: Vec<&FileResult> = results
+        .iter()
+        .filter(|r| r.qpdf_in == Some(0) && r.qpdf_out == Some(3))
+        .collect();
+    line(format!(
+        "    outputs with warnings whose input qpdf passed cleanly: {}",
+        new_warnings.len()
+    ));
+    for r in &new_warnings {
+        line(format!(
+            "    new warning: {} {}",
+            r.file,
+            r.qpdf_out_note.clone().unwrap_or_default()
+        ));
+    }
     let reload_bad = count(&|r| {
         worker(r).is_some_and(|w| w.reload_strict.as_deref().is_some_and(|x| x != "ok"))
     });
@@ -810,6 +929,100 @@ fn summarise(results: &[FileResult], tools: &Tools) -> String {
             r.file, p.page
         ));
     }
+    let no_length: Vec<&FileResult> = results
+        .iter()
+        .filter(|r| worker(r).is_some_and(|w| w.streams_without_length.unwrap_or(0) > 0))
+        .collect();
+    line(format!(
+        "files with a stream that has no /Length: {} (saved {})",
+        no_length.len(),
+        no_length
+            .iter()
+            .filter(|r| worker(r).is_some_and(|w| w.save == "ok"))
+            .count()
+    ));
+    for r in &no_length {
+        line(format!(
+            "    no /Length: {} save={} qpdf in {:?} out {:?} pages {}",
+            r.file,
+            worker(r).map(|w| w.save.as_str()).unwrap_or_default(),
+            r.qpdf_in,
+            r.qpdf_out,
+            r.raster
+                .iter()
+                .map(|p| format!("{}:{}", p.page, p.status))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    let unloaded: Vec<&FileResult> = results
+        .iter()
+        .filter(|r| worker(r).is_some_and(|w| w.unloaded_objects.unwrap_or(0) > 0))
+        .collect();
+    line(format!(
+        "files with cross-reference entries whose object lopdf did not load: {} (saved {})",
+        unloaded.len(),
+        unloaded
+            .iter()
+            .filter(|r| worker(r).is_some_and(|w| w.save == "ok"))
+            .count()
+    ));
+    for r in &unloaded {
+        line(format!(
+            "    not loaded: {} {} object(s), references to them after loading {}, save={} qpdf in {:?} out {:?}",
+            r.file,
+            worker(r)
+                .and_then(|w| w.unloaded_objects)
+                .unwrap_or_default(),
+            worker(r)
+                .and_then(|w| w.missing_references)
+                .unwrap_or_default(),
+            worker(r).map(|w| w.save.as_str()).unwrap_or_default(),
+            r.qpdf_in,
+            r.qpdf_out
+        ));
+    }
+    let dangling =
+        |r: &FileResult| worker(r).is_some_and(|w| w.missing_references.unwrap_or(0) > 0);
+    line(format!(
+        "files whose loaded objects reference an object that is not loaded: {} (saved {}, encrypted {})",
+        count(&dangling),
+        count(&|r| dangling(r) && worker(r).is_some_and(|w| w.save == "ok")),
+        count(&|r| dangling(r) && encrypted(r))
+    ));
+    for r in results.iter().filter(|r| dangling(r) && !encrypted(r)) {
+        line(format!(
+            "    missing reference: {} {} reference(s), save={}",
+            r.file,
+            worker(r)
+                .and_then(|w| w.missing_references)
+                .unwrap_or_default(),
+            worker(r).map(|w| w.save.as_str()).unwrap_or_default()
+        ));
+    }
+    // What two further refusal rules would change: refuse a file with a stream that has no /Length,
+    // or one whose objects reference an object lopdf did not load (neither rule is in ADR-008 yet).
+    let refused = |r: &FileResult| {
+        worker(r).is_some_and(|w| {
+            w.streams_without_length.unwrap_or(0) > 0 || w.missing_references.unwrap_or(0) > 0
+        })
+    };
+    let kept: Vec<&FileResult> = results
+        .iter()
+        .filter(|r| worker(r).is_some_and(|w| w.save == "ok") && !refused(r))
+        .collect();
+    let kept_differing = kept
+        .iter()
+        .flat_map(|r| r.raster.iter())
+        .filter(|p| p.status == "differs" || p.status == "size-differs")
+        .count();
+    line(format!(
+        "with both further refusal rules: saved {}, refused in addition {}; of the saved, output qpdf errors {}, sampled pages differing {}",
+        kept.len(),
+        count(&|r| worker(r).is_some_and(|w| w.save == "ok") && refused(r)),
+        kept.iter().filter(|r| r.qpdf_out == Some(2)).count(),
+        kept_differing
+    ));
 
     // Criterion 5: memory. "Growth" is the worker's peak working set minus its working set before it
     // read the file, so it measures what loading, pruning, saving and reloading cost.
