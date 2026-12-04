@@ -2,19 +2,20 @@
 
 - **Last updated:** 2026-12-04
 - **Current Milestone:** M4 — PDF Corpus Spike & PDF Engine — **spike done, writer decided: qpdf.** lopdf `0.47.0` failed the raster criterion (`f32` reals). The project owner confirmed ADR-008's fallback on 2026-12-04, and the same 500 PDFs were run with qpdf 12.4.2 writing the outputs: it meets the criteria with the refusal rules now in PLAN §5.2. No engine code exists yet; the next step is the `PdfEngine` design.
-- **Branch:** `main`. `origin/main` is at `be95c10` (M3 complete; CI run `47247288091` green). Four commits are local until the project owner approves a push:
-  - (this commit) `fix(m4): apply the review of the qpdf writer mode and the qpdf fetch script`
+- **Branch:** `main`. `origin/main` is at `2358f9e`; CI run `47264226966` ("Windows checks") passed on it on 2026-12-04. The M4 spike commits on it:
+  - `2358f9e` `fix(m4): apply the review of the qpdf writer mode and the qpdf fetch script`
   - `6ad6614` `test(m4): run the PDF corpus with qpdf as the writer and record the decision`
   - `e1f5fd7` `docs(m4): record the lopdf corpus spike results and make the corpus reproducible`
   - `c633a61` `test(m4): add the PDF corpus spike harness for the lopdf decision`
+  - This commit (docs only, records the push and CI) is local until the project owner approves a push.
 - **M3:** complete (2026-12-04); see `docs/PLAN.md` M3 and the git history for the three review rounds. Its open items (LibreOffice fixtures, the "Not verified" list below) are unchanged.
 
 ## State
 - Toolchain: Rust `1.100.1`, Node.js `v24.16.0`, `cargo-deny 0.22.2`, ExifTool `13.64`. For M4: the official qpdf `12.4.2` Windows build, installed by `pwsh -File scripts/fetch-qpdf.ps1` into the gitignored `src-tauri/resources/qpdf/` (SHA-256 pinned; re-run it on a fresh clone); qpdf `12.3.2` and poppler `pdftoppm` `26.08.0` from MSYS2 UCRT64 (`C:\msys64\ucrt64\bin`), used by the spike only.
 - Dependencies: `lopdf =0.47.0` (`default-features = false`) and the `Win32_System_ProcessStatus` feature of `windows-sys` are **dev-dependencies only**, for the spike example. The app does not use them.
 - The spike harness has a qpdf-writer mode: `--writer qpdf [--writer-qpdf <qpdf.exe>] [--writer-arg <option>]...`. The worker checks encryption with `qpdf --is-encrypted`, runs `qpdf <options> <in> <out>`, with one 150-second limit for both qpdf runs (shorter than the driver's 180 s, so a hanging qpdf is stopped by the worker and never outlives it), measures the qpdf process's peak memory, refuses a write that rebuilt the cross-reference table, records qpdf's warning lines and, for a failed write, qpdf's own reason, and reloads the output with lopdf in strict mode. Every warning line is sorted into a short "harmless" list (without "object has offset 0") or the rest; the summary shows what each refusal rule would leave.
-- A review of the qpdf mode and `scripts/fetch-qpdf.ps1` (six findings, each confirmed by a reproduction) led to this commit: "object has offset 0" removed from the harmless list (qpdf reads such an object as null, even when it is in the file), warnings classified over all lines instead of the first 60, nested time limits, qpdf's fatal message kept, and both fetch scripts now delete their version marker before reinstalling and read an empty marker without failing.
-- Verified locally on this commit (Windows 11 build 26300):
+- A review of the qpdf mode and `scripts/fetch-qpdf.ps1` (six findings, each confirmed by a reproduction) led to `2358f9e`: "object has offset 0" removed from the harmless list (qpdf reads such an object as null, even when it is in the file), warnings classified over all lines instead of the first 60, nested time limits, qpdf's fatal message kept, and both fetch scripts now delete their version marker before reinstalling and read an empty marker without failing.
+- Verified locally on `2358f9e` (Windows 11 build 26300):
   - `npm run lint` — PASS; `npm run build` — PASS
   - `scripts/check-fixture-pii.ps1` — PASS (4 archives, 98 entries, 0 violations)
   - `cargo fmt --check` — PASS; `cargo clippy --all-targets --locked -- -D warnings` — PASS (includes the spike example)
@@ -52,14 +53,13 @@
 - M2 items still unverified: FAT32 / exFAT / network shares, real Controlled Folder Access denial, real OneDrive online-only file, real sync client attributes, and compiling `platform/unix.rs`.
 
 ## Open decisions for the project owner
-1. **Push** `c633a61`, `e1f5fd7`, `6ad6614` and this commit.
-2. **v1 PDF size cap.** Proposed 128 MiB (the largest file tested is 124.6 MB); confirm or change with the engine design.
-3. **lopdf as a reader.** Whether lopdf stays as a read-only inspector or qpdf's JSON does all reading; decided with the engine design.
-4. **Unused files in Fresh Document.** Only Corporate Clean removes files the document does not use. Should Fresh Document remove them too?
-5. **Other named data streams on in-place overwrite.** `ReplaceFileW` keeps every named stream of the original. MetaForge lists them and warns, but does not remove them. Should Overwrite offer to remove streams other than the download marker?
-6. **A save is refused when the crash journal cannot be written.** Confirm this is the wanted trade-off.
+1. **v1 PDF size cap.** Proposed 128 MiB (the largest file tested is 124.6 MB); confirm or change with the engine design.
+2. **lopdf as a reader.** Whether lopdf stays as a read-only inspector or qpdf's JSON does all reading; decided with the engine design.
+3. **Unused files in Fresh Document.** Only Corporate Clean removes files the document does not use. Should Fresh Document remove them too?
+4. **Other named data streams on in-place overwrite.** `ReplaceFileW` keeps every named stream of the original. MetaForge lists them and warns, but does not remove them. Should Overwrite offer to remove streams other than the download marker?
+5. **A save is refused when the crash journal cannot be written.**
+6. **Push** this docs-only commit. Confirm this is the wanted trade-off.
 
 ## Exact Next Step
-1. With approval, push `main` and confirm CI is green.
-2. Design `PdfEngine` around the qpdf writer (PLAN §5.2 save rules; "Notes for the engine" in `docs/M4_PDF_SPIKE.md`): the sidecar runner (job object, temp output, exit codes, warning templates), the read path (qpdf JSON with exact number text, or lopdf), Strip and Edit as `--update-from-json` patches, both `/ID` strings replaced on Strip, `/ADBE` kept with `--min-version`, and the size cap.
-3. Bundle qpdf: decide which DLLs ship (check with `dumpbin /dependents`), add the installer resources, and write the `THIRD-PARTY-NOTICES` entries.
+1. Design `PdfEngine` around the qpdf writer (PLAN §5.2 save rules; "Notes for the engine" in `docs/M4_PDF_SPIKE.md`): the sidecar runner (job object, temp output, exit codes, warning templates), the read path (qpdf JSON with exact number text, or lopdf), Strip and Edit as `--update-from-json` patches, both `/ID` strings replaced on Strip, `/ADBE` kept with `--min-version`, and the size cap.
+2. Bundle qpdf: decide which DLLs ship (check with `dumpbin /dependents`), add the installer resources, and write the `THIRD-PARTY-NOTICES` entries.
