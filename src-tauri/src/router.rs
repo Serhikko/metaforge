@@ -13,7 +13,7 @@ use crate::engines::ooxml::container::{
 use crate::engines::ooxml::ole2::{OLE2_MAGIC, Ole2Kind, classify_ole2};
 use crate::engines::ooxml::parts::{
     OoxmlKind, OoxmlSupport, REL_DIGITAL_SIGNATURE_ORIGIN, REL_OFFICE_DOCUMENT_STRICT,
-    REL_OFFICE_DOCUMENT_TRANSITIONAL, classify_main_part, resolve_target,
+    REL_OFFICE_DOCUMENT_TRANSITIONAL, classify_main_part, find_target_entry,
 };
 use crate::engines::ooxml::props::{ContentTypes, Relationships};
 use crate::error::AppError;
@@ -127,8 +127,7 @@ fn try_classify_ooxml_zip<R: Read + Seek>(
         }
         if (rel.rel_type == REL_OFFICE_DOCUMENT_TRANSITIONAL
             || rel.rel_type == REL_OFFICE_DOCUMENT_STRICT)
-            && let Some(resolved) = resolve_target("", &rel.target)
-            && let Some(actual) = validated.find_entry(&resolved)
+            && let Some(actual) = find_target_entry(&validated, "", &rel.target)
         {
             main_rel = Some((rel.rel_type.clone(), actual.name.clone()));
         }

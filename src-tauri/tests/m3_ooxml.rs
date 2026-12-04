@@ -636,6 +636,10 @@ fn corporate_clean_powerpoint_fixture_cleans_modern_comments_authors_and_thumbna
 
     let slide_xml = std::str::from_utf8(parts.get("ppt/slides/slide1.xml").unwrap()).unwrap();
     assert!(slide_xml.contains("Northwind Quarterly Overview"));
+    // The slide's pointer to its modern comments goes with the comments relationship; the
+    // slide's other extension (its creation id) stays.
+    assert!(!slide_xml.contains("commentRel"));
+    assert!(slide_xml.contains("p14:creationId"));
 
     let cleaned = inspect_ooxml_path(&out_path).unwrap();
     assert!(
@@ -1762,6 +1766,97 @@ fn unused_parts_hyperlink_base_and_labelled_custom_properties_are_reported_and_h
             .0
             .contains(&"docProps/custom.xml".to_owned())
     );
+}
+
+#[test]
+fn zip_item_names_stored_percent_encoded_are_found_kept_and_cleaned() {
+    // Some packaging libraries store the encoded form of a part name as the ZIP item name.
+    let body = r#"<w:p><w:r><w:t>Body</w:t></w:r></w:p>"#;
+    let doc_rels = [
+        rel("rId1", "image", "media/my%20logo.png"),
+        rel("rId2", "comments", "comments%20two.xml"),
+    ]
+    .concat();
+    let overrides = r#"<Override PartName="/word/media/my%20logo.png" ContentType="image/png"/><Override PartName="/word/comments%20two.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/>"#;
+    let comments = format!(
+        r#"<w:comments xmlns:w="{W_NS}"><w:comment w:id="0" w:author="Pat Doe"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:comment></w:comments>"#
+    );
+    let raw = synthetic_docx(
+        body,
+        &doc_rels,
+        overrides,
+        &[
+            ("word/media/my%20logo.png", b"synthetic picture"),
+            ("word/comments%20two.xml", comments.as_bytes()),
+        ],
+    );
+
+    let before = inspect_bytes(&raw);
+    assert!(find_finding(&before, "ooxml_unreferenced_parts").is_none());
+    assert!(
+        find_finding(&before, "ooxml_comments_or_authors")
+            .unwrap()
+            .location
+            .contains("word/comments%20two.xml")
+    );
+
+    let out = rewrite_and_verify(&raw, &OoxmlEditRequest::corporate_clean(false));
+    let (names, parts) = read_all_zip_parts(&out);
+    assert!(names.contains(&"word/media/my%20logo.png".to_owned()));
+    assert!(!names.contains(&"word/comments%20two.xml".to_owned()));
+    let text = |name: &str| String::from_utf8(parts[name].clone()).unwrap();
+    let doc_rels_out = text("word/_rels/document.xml.rels");
+    assert!(doc_rels_out.contains("media/my%20logo.png"));
+    assert!(!doc_rels_out.contains("comments"));
+    let ct_out = text("[Content_Types].xml");
+    assert!(ct_out.contains("/word/media/my%20logo.png"));
+    assert!(!ct_out.contains("comments"));
+    assert_no_removable_findings(&inspect_bytes(&out));
+}
+
+#[test]
+fn core_and_app_parts_left_without_a_relationship_are_replaced_not_duplicated() {
+    let body = "<w:p><w:r><w:t>Body</w:t></w:r></w:p>";
+    // The package relationships name only the main document; docProps/core.xml and app.xml are
+    // still in the archive (with their content-type overrides) but nothing refers to them.
+    let root_rels = rels_xml(&rel("rId1", "officeDocument", "word/document.xml"));
+    let stale_core = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>Pat Doe</dc:creator><cp:revision>7</cp:revision></cp:coreProperties>"#;
+    let raw = synthetic_docx(
+        body,
+        "",
+        "",
+        &[
+            ("_rels/.rels", root_rels.as_bytes()),
+            ("docProps/core.xml", stale_core),
+        ],
+    );
+    let before = inspect_bytes(&raw);
+    let unused = find_finding(&before, "ooxml_unreferenced_parts").expect("unused parts reported");
+    assert!(unused.location.contains("docProps/core.xml"));
+    assert!(unused.location.contains("docProps/app.xml"));
+
+    let out = rewrite_and_verify(&raw, &OoxmlEditRequest::corporate_clean(false));
+    let (names, parts) = read_all_zip_parts(&out);
+    for part in ["docProps/core.xml", "docProps/app.xml"] {
+        assert_eq!(
+            names.iter().filter(|n| n.as_str() == part).count(),
+            1,
+            "{part}"
+        );
+    }
+    let text = |name: &str| String::from_utf8(parts[name].clone()).unwrap();
+    let core = text("docProps/core.xml");
+    assert!(!core.contains("Pat Doe"));
+    assert!(core.contains("<cp:revision>1</cp:revision>"));
+    let ct_out = text("[Content_Types].xml");
+    assert_eq!(ct_out.matches("/docProps/core.xml").count(), 1);
+    assert_eq!(ct_out.matches("/docProps/app.xml").count(), 1);
+    let root_out = text("_rels/.rels");
+    assert!(root_out.contains("Target=\"docProps/core.xml\""));
+    assert!(root_out.contains("Target=\"docProps/app.xml\""));
+    let after = inspect_bytes(&out);
+    assert!(find_finding(&after, "ooxml_unreferenced_parts").is_none());
+    assert_no_removable_findings(&after);
 }
 
 #[test]

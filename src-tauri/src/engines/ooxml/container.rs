@@ -136,6 +136,16 @@ impl InflationBudget {
         self.remaining_total
     }
 
+    /// Reserves `bytes` of the budget up front (used before decompressing an entry whose size the
+    /// central directory declares). Fails with [`AppError::ArchiveLimitExceeded`] if not enough is left.
+    pub fn charge(&mut self, bytes: u64) -> Result<(), AppError> {
+        if bytes > self.remaining_total {
+            return Err(AppError::ArchiveLimitExceeded);
+        }
+        self.remaining_total -= bytes;
+        Ok(())
+    }
+
     /// Reads all bytes from `reader` enforcing both `part_cap` and the shared `remaining_total` budget (O7).
     /// Fails with [`AppError::ArchiveLimitExceeded`] as soon as actual inflated bytes cross either limit.
     pub fn read_bounded<R: Read>(
@@ -505,9 +515,10 @@ fn find_valid_eocd(tail: &[u8], tail_start: u64, file_len: u64) -> Option<usize>
     }
     let i = found?;
     // Parsers that scan backwards for the first signature (without checking the comment length)
-    // would stop at a signature hidden in the comment, so the comment must not contain one.
-    let comment = &tail[i + 22..];
-    let hides_signature = comment.windows(4).any(|w| {
+    // would stop at a signature hidden after the start of the real one: in the comment, or
+    // overlapping the end record's own last fields and the comment.
+    let after = &tail[i + 1..];
+    let hides_signature = after.windows(4).any(|w| {
         let sig = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
         sig == SIG_EOCD || sig == SIG_ZIP64_EOCD || sig == SIG_ZIP64_LOCATOR
     });
@@ -740,12 +751,15 @@ pub fn read_entry_bounded<R: Read + Seek>(
 /// - Entries in `replace` are written with explicit `1980-01-01 00:00:00` timestamp and no extra fields.
 /// - Untouched entries are copied raw (`raw_copy_file`), which keeps their compressed bytes, extra
 ///   fields and comments exactly.
-/// - When `normalise_timestamps_1980` is true, an untouched entry that does not already look like an
-///   Office entry (a non-1980 time, any extra field other than ZIP64, or an entry comment) is
-///   re-written as Office writes it: `1980-01-01`, no extra fields, no comment. The `zip` crate's
-///   raw copy always carries extra fields such as NTFS times (`0x000A`) and the entry comment over,
-///   so these entries are decompressed and recompressed instead; their content (CRC-32 and size)
-///   is unchanged and is checked again by the verifier.
+/// - When `normalise` holds a budget, an untouched entry that does not already look like an Office
+///   entry (a non-1980 time, any extra field other than ZIP64, or an entry comment) is re-written as
+///   Office writes it: `1980-01-01`, no extra fields, no comment. An entry whose only differences
+///   are its time and an extended-timestamp extra field (`0x5455`) is raw-copied with a new time,
+///   which drops that field without decompressing. The `zip` crate's raw copy carries every other
+///   extra field (such as NTFS times, `0x000A`) and the entry comment over, so those entries are
+///   decompressed and recompressed instead, and the size the central directory declares for each is
+///   charged to the budget first; their content (CRC-32 and size) is unchanged and is checked again
+///   by the verifier.
 /// - New entries in `add` (if any, not already in original) are appended at the end with `1980-01-01`.
 /// - The archive-level comment is never copied.
 pub fn write_rebuilt_container<R: Read + Seek, W: Write + Seek>(
@@ -755,7 +769,7 @@ pub fn write_rebuilt_container<R: Read + Seek, W: Write + Seek>(
     remove: &HashSet<String>,
     replace: &HashMap<String, Vec<u8>>,
     add: &[(String, Vec<u8>)],
-    normalise_timestamps_1980: bool,
+    mut normalise: Option<&mut InflationBudget>,
 ) -> Result<W, AppError> {
     let mut src = open_validated_archive(src_reader, validated)?;
     let mut dst = ZipWriter::new(dst_writer);
@@ -778,10 +792,21 @@ pub fn write_rebuilt_container<R: Read + Seek, W: Write + Seek>(
         let mut entry = src
             .by_name(&entry_meta.name)
             .map_err(|_| AppError::MalformedPackage)?;
-        if normalise_timestamps_1980 && !entry_meta.is_office_clean() {
-            copy_entry_as_office(&mut entry, entry_meta, &mut dst)?;
-        } else {
-            dst.raw_copy_file(entry).map_err(zip_write_err)?;
+        match normalise.as_deref_mut() {
+            Some(_) if entry_meta.is_office_clean() => {
+                dst.raw_copy_file(entry).map_err(zip_write_err)?;
+            }
+            Some(_) if only_time_differs(entry_meta) => {
+                dst.raw_copy_file_touch(entry, DateTime::default(), None)
+                    .map_err(zip_write_err)?;
+            }
+            Some(budget) => {
+                budget.charge(entry_meta.uncompressed_size)?;
+                copy_entry_as_office(&mut entry, entry_meta, &mut dst)?;
+            }
+            None => {
+                dst.raw_copy_file(entry).map_err(zip_write_err)?;
+            }
         }
     }
 
@@ -792,6 +817,16 @@ pub fn write_rebuilt_container<R: Read + Seek, W: Write + Seek>(
     }
 
     dst.finish().map_err(zip_write_err)
+}
+
+/// True when an entry differs from the Office form only by its time and an extended-timestamp extra
+/// field, which a raw copy with a new time removes.
+fn only_time_differs(meta: &ValidatedEntry) -> bool {
+    !meta.has_comment
+        && meta
+            .extra_field_ids
+            .iter()
+            .all(|id| *id == EXTRA_ID_EXTENDED_TIMESTAMP)
 }
 
 /// Streams one entry's content into a fresh entry written the way Office writes it (1980-01-01,
@@ -1045,6 +1080,18 @@ mod tests {
             validate_zip_container(&mut Cursor::new(&hidden)).unwrap_err(),
             AppError::MalformedPackage
         );
+
+        // A signature that starts in the end record's own comment-length field ("PK" = 0x4B50)
+        // and runs into the comment (05 06): backwards-scanning parsers meet it first.
+        let mut overlapping = good.clone();
+        let n = overlapping.len();
+        overlapping[n - 2..n].copy_from_slice(&0x4B50u16.to_le_bytes());
+        overlapping.extend_from_slice(&[0x05, 0x06]);
+        overlapping.resize(n + 0x4B50, b'X');
+        assert_eq!(
+            validate_zip_container(&mut Cursor::new(&overlapping)).unwrap_err(),
+            AppError::MalformedPackage
+        );
     }
 
     #[test]
@@ -1106,7 +1153,7 @@ mod tests {
             &HashSet::new(),
             &HashMap::new(),
             &[],
-            true,
+            Some(&mut InflationBudget::default_ooxml()),
         )
         .unwrap()
         .into_inner();
@@ -1146,7 +1193,7 @@ mod tests {
             &HashSet::new(),
             &HashMap::new(),
             &[],
-            true,
+            Some(&mut InflationBudget::default_ooxml()),
         )
         .unwrap()
         .into_inner();
@@ -1164,6 +1211,91 @@ mod tests {
                 .iter()
                 .map(|e| (&e.name, e.crc32, e.uncompressed_size))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// One entry with an NTFS extra field (needs decompressing to normalise) and one with only a
+    /// non-1980 time and an extended-timestamp extra field (raw-copied with a new time).
+    fn zip_needing_normalisation() -> Vec<u8> {
+        let dt2025 = DateTime::from_date_and_time(2025, 3, 14, 15, 9, 26).unwrap();
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut w = ZipWriter::new(&mut cursor);
+            let mut ut = vec![1u8];
+            ut.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+            let mut timed = zip::write::FullFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .last_modified_time(dt2025);
+            timed
+                .add_extra_field(EXTRA_ID_EXTENDED_TIMESTAMP, ut, false)
+                .unwrap();
+            w.start_file("timed.xml", timed).unwrap();
+            w.write_all(&[b'a'; 4096]).unwrap();
+            let mut ntfs = vec![0u8; 4];
+            ntfs.extend_from_slice(&1u16.to_le_bytes());
+            ntfs.extend_from_slice(&24u16.to_le_bytes());
+            for _ in 0..3 {
+                ntfs.extend_from_slice(&133_000_000_000_000_000u64.to_le_bytes());
+            }
+            let mut with_ntfs = zip::write::FullFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .last_modified_time(DateTime::default());
+            with_ntfs
+                .add_extra_field(EXTRA_ID_NTFS_TIMESTAMP, ntfs, false)
+                .unwrap();
+            w.start_file("ntfs.xml", with_ntfs).unwrap();
+            w.write_all(&[b'b'; 8192]).unwrap();
+            w.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    fn rebuild_normalised(src: &[u8], budget: &mut InflationBudget) -> Result<Vec<u8>, AppError> {
+        let validated = validate_zip_container(&mut Cursor::new(src))?;
+        let remove: HashSet<String> = HashSet::new();
+        Ok(write_rebuilt_container(
+            Cursor::new(src),
+            &validated,
+            Cursor::new(Vec::new()),
+            &remove,
+            &HashMap::new(),
+            &[],
+            Some(budget),
+        )?
+        .into_inner())
+    }
+
+    #[test]
+    fn normalisation_raw_copies_time_only_entries_and_charges_the_rest_to_the_budget() {
+        let src = zip_needing_normalisation();
+        let validated = validate_zip_container(&mut Cursor::new(&src)).unwrap();
+        let timed = validated.find_entry("timed.xml").unwrap();
+        assert_eq!(timed.extra_field_ids, vec![EXTRA_ID_EXTENDED_TIMESTAMP]);
+        assert!(!timed.is_office_clean());
+
+        // Enough budget for the NTFS entry only: the time-only entry is never decompressed.
+        let mut budget = InflationBudget::new(8192);
+        let out = rebuild_normalised(&src, &mut budget).unwrap();
+        assert_eq!(budget.remaining(), 0);
+        let out_valid = validate_zip_container(&mut Cursor::new(&out)).unwrap();
+        assert!(
+            out_valid
+                .entries
+                .iter()
+                .all(ValidatedEntry::is_office_clean)
+        );
+        let pairs = |v: &ValidatedContainer| {
+            v.entries
+                .iter()
+                .map(|e| (e.name.clone(), e.crc32, e.uncompressed_size))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pairs(&out_valid), pairs(&validated));
+
+        // Less than the NTFS entry declares: refused before anything is decompressed.
+        assert_eq!(
+            rebuild_normalised(&src, &mut InflationBudget::new(8191)).unwrap_err(),
+            AppError::ArchiveLimitExceeded
         );
     }
 }

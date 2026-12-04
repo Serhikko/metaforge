@@ -61,6 +61,16 @@ pub fn validate_xml_namespaces(raw: &[u8]) -> Result<(), AppError> {
 }
 
 fn decode_utf8_or_utf16(raw: &[u8]) -> Result<Cow<'_, [u8]>, AppError> {
+    let decoded = decode_body(raw)?;
+    // A second byte-order mark after the first is text before the root element: some parsers
+    // skip it and others reject the part, so the part is refused.
+    if decoded.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Err(AppError::MalformedPackage);
+    }
+    Ok(decoded)
+}
+
+fn decode_body(raw: &[u8]) -> Result<Cow<'_, [u8]>, AppError> {
     // Reject UTF-32 BOMs explicitly before checking UTF-16 BOMs (FF FE 00 00 starts with FF FE).
     if raw.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) || raw.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
         return Err(AppError::MalformedPackage);
@@ -250,6 +260,25 @@ mod tests {
             std::str::from_utf8(&decoded_be).unwrap(),
             "<?xml version='1.0' encoding='UTF-8' standalone='yes'?><r/>"
         );
+    }
+
+    #[test]
+    fn rejects_a_second_byte_order_mark() {
+        const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+        let utf8_twice = [&BOM[..], &BOM, b"<root/>"].concat();
+        assert_eq!(
+            validate_and_decode_xml(&utf8_twice),
+            Err(AppError::MalformedPackage)
+        );
+        let mut utf16_twice = vec![0xFFu8, 0xFE, 0xFF, 0xFE];
+        for u in "<root/>".encode_utf16() {
+            utf16_twice.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(
+            validate_and_decode_xml(&utf16_twice),
+            Err(AppError::MalformedPackage)
+        );
+        assert!(validate_and_decode_xml(&[&BOM[..], b"<root/>"].concat()).is_ok());
     }
 
     #[test]

@@ -11,7 +11,7 @@ use quick_xml::name::ResolveResult;
 use quick_xml::{NsReader, Writer, XmlVersion};
 use serde::{Deserialize, Serialize};
 
-use super::parts::percent_decode_path;
+use super::parts::{part_name_matches, percent_decode_path};
 use super::w3cdtf::OoxmlDate;
 use super::xml_guard::validate_and_decode_xml;
 use crate::error::AppError;
@@ -918,13 +918,12 @@ impl ContentTypes {
     /// Resolves the OPC content type for `part_path` (e.g. `"word/document.xml"`):
     /// checks `<Override>` first (case-insensitive with leading `/`), then `<Default>` by extension.
     pub fn content_type_for(&self, part_path: &str) -> Option<&str> {
-        let norm = format!("/{}", part_path.trim_start_matches('/'));
         for entry in &self.entries {
             if let ContentTypeEntry::Override {
                 part_name,
                 content_type,
             } = entry
-                && percent_decode_path(part_name).eq_ignore_ascii_case(&norm)
+                && part_name_matches(part_name, part_path)
             {
                 return Some(content_type.as_str());
             }
@@ -943,16 +942,18 @@ impl ContentTypes {
         None
     }
 
-    /// Removes `<Override>` entries whose `PartName` matches any removed part (case-insensitive).
+    /// Removes `<Override>` entries whose `PartName` names any removed part (case-insensitive, both
+    /// percent-decoded and as written).
     /// Returns true if any entry was removed.
     pub fn remove_overrides_for(&mut self, removed_lower: &HashSet<String>) -> bool {
         let before = self.entries.len();
         self.entries.retain(|entry| match entry {
             ContentTypeEntry::Default { .. } => true,
             ContentTypeEntry::Override { part_name, .. } => {
-                let decoded = percent_decode_path(part_name);
-                let stripped = decoded.trim_start_matches('/').to_ascii_lowercase();
-                !removed_lower.contains(&stripped)
+                let written = part_name.trim_start_matches('/');
+                let decoded = percent_decode_path(written).to_ascii_lowercase();
+                !removed_lower.contains(&decoded)
+                    && !removed_lower.contains(&written.to_ascii_lowercase())
             }
         });
         self.entries.len() != before

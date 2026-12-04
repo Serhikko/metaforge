@@ -37,6 +37,11 @@ pub const NS_R_TRANSITIONAL: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 pub const NS_R_STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
 
+pub const NS_P_TRANSITIONAL: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+pub const NS_P_STRICT: &str = "http://purl.oclc.org/ooxml/presentationml/main";
+/// PowerPoint modern comments (`p188:commentRel` in a slide's extension list).
+pub const NS_P188: &str = "http://schemas.microsoft.com/office/powerpoint/2018/8/main";
+
 pub const NS_VML: &str = "urn:schemas-microsoft-com:vml";
 pub const NS_VML_EXCEL: &str = "urn:schemas-microsoft-com:office:excel";
 
@@ -844,6 +849,187 @@ pub fn excel_sheet_legacy_drawing_ids(raw: &[u8]) -> Result<Vec<String>, AppErro
     Ok(ids)
 }
 
+/// An open `<p:extLst>` or `<p:ext>` while a slide is being read.
+enum ExtFrame {
+    List {
+        start: usize,
+        checkpoint: Checkpoint,
+        level: usize,
+        kept: usize,
+        dropped: usize,
+    },
+    Ext {
+        start: usize,
+        checkpoint: Checkpoint,
+        level: usize,
+        drop: bool,
+    },
+}
+
+impl ExtFrame {
+    fn level(&self) -> usize {
+        match self {
+            Self::List { level, .. } | Self::Ext { level, .. } => *level,
+        }
+    }
+}
+
+/// Removes from a PowerPoint slide every `<p:ext>` that holds a `<p188:commentRel r:id>` whose
+/// relationship id is in `remove_rids` (the modern comments part was removed), and the enclosing
+/// `<p:extLst>` when nothing else is left in it. PowerPoint reports a file as damaged when a
+/// `commentRel` points at a relationship that no longer exists, and an empty `<p:ext>` is not allowed.
+pub fn transform_ppt_slide_remove_comment_rels(
+    raw: &[u8],
+    remove_rids: &HashSet<String>,
+) -> Result<TransformOutcome, AppError> {
+    if remove_rids.is_empty() {
+        return Ok(TransformOutcome::Unchanged);
+    }
+    let xml = validate_and_decode_xml(raw)?;
+    let src = xml.as_ref();
+    let mut reader = NsReader::from_reader(src);
+    let mut buf = Vec::new();
+    let mut sp = Splicer::new(src);
+    let mut depth: usize = 0;
+    let mut frames: Vec<ExtFrame> = Vec::new();
+
+    loop {
+        buf.clear();
+        let start = reader_pos(&reader)?;
+        let event = reader
+            .read_event_into(&mut buf)
+            .map_err(|_| AppError::MalformedPackage)?;
+        let end = reader_pos(&reader)?;
+        let ns = resolve_event_ns(&reader, &event);
+        match event {
+            Event::Eof => break,
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let is_empty = matches!(event, Event::Empty(_));
+                let local_name = e.local_name();
+                let local = local_name.as_ref();
+                let is_pml = is_presentation_ns(&ns);
+                let parent_is_list = matches!(
+                    frames.last(),
+                    Some(ExtFrame::List { level, .. }) if *level == depth
+                );
+                if matches_ns(&ns, NS_P188) && local == "commentRel" {
+                    let rid = extract_rel_id(&reader, e)?;
+                    if rid.is_some_and(|id| remove_rids.contains(&id))
+                        && let Some(ExtFrame::Ext { drop, .. }) = frames
+                            .iter_mut()
+                            .rev()
+                            .find(|f| matches!(f, ExtFrame::Ext { .. }))
+                    {
+                        *drop = true;
+                    }
+                }
+                if is_empty {
+                    if is_pml
+                        && local == "ext"
+                        && parent_is_list
+                        && let Some(ExtFrame::List { kept, .. }) = frames.last_mut()
+                    {
+                        *kept += 1;
+                    }
+                    continue;
+                }
+                depth += 1;
+                if is_pml && local == "extLst" {
+                    frames.push(ExtFrame::List {
+                        start,
+                        checkpoint: sp.checkpoint(),
+                        level: depth,
+                        kept: 0,
+                        dropped: 0,
+                    });
+                } else if is_pml && local == "ext" && parent_is_list {
+                    frames.push(ExtFrame::Ext {
+                        start,
+                        checkpoint: sp.checkpoint(),
+                        level: depth,
+                        drop: false,
+                    });
+                }
+            }
+            Event::End(_) => {
+                if frames.last().is_some_and(|f| f.level() == depth)
+                    && let Some(frame) = frames.pop()
+                {
+                    match frame {
+                        ExtFrame::Ext {
+                            start: ext_start,
+                            checkpoint,
+                            drop,
+                            ..
+                        } => {
+                            if drop {
+                                sp.rollback(checkpoint);
+                                sp.remove(ext_start, end)?;
+                            }
+                            if let Some(ExtFrame::List { kept, dropped, .. }) = frames.last_mut() {
+                                if drop {
+                                    *dropped += 1;
+                                } else {
+                                    *kept += 1;
+                                }
+                            }
+                        }
+                        ExtFrame::List {
+                            start: list_start,
+                            checkpoint,
+                            kept,
+                            dropped,
+                            ..
+                        } => {
+                            if dropped > 0 && kept == 0 {
+                                sp.rollback(checkpoint);
+                                sp.remove(list_start, end)?;
+                            }
+                        }
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    sp.finish()
+}
+
+/// Every value of a relationship-id attribute (`r:id`, `r:embed`, `r:link`, `r:pict`...) in a
+/// part, Transitional or Strict. Used by verification to prove that no kept part still points at a
+/// relationship the rewrite removed.
+pub fn part_relationship_references(raw: &[u8]) -> Result<HashSet<String>, AppError> {
+    let xml = validate_and_decode_xml(raw)?;
+    let mut reader = NsReader::from_reader(xml.as_ref());
+    let mut buf = Vec::new();
+    let mut ids = HashSet::new();
+    loop {
+        buf.clear();
+        let event = reader
+            .read_event_into(&mut buf)
+            .map_err(|_| AppError::MalformedPackage)?;
+        match event {
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                for attr in e.attributes() {
+                    let attr = attr.map_err(|_| AppError::MalformedPackage)?;
+                    let (ns, _) = reader.resolver().resolve_attribute(attr.key);
+                    if matches_ns(&ns, NS_R_TRANSITIONAL) || matches_ns(&ns, NS_R_STRICT) {
+                        ids.insert(
+                            attr.normalized_value(XmlVersion::Explicit1_0)
+                                .map_err(|_| AppError::MalformedPackage)?
+                                .into_owned(),
+                        );
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(ids)
+}
+
 /// Outcome of inspecting/stripping Note shapes inside an Excel `vmlDrawing*.vml` part (O9).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VmlStripOutcome {
@@ -1111,6 +1297,10 @@ fn is_word_ns(res: &ResolveResult<'_>) -> bool {
 
 fn is_spreadsheet_ns(res: &ResolveResult<'_>) -> bool {
     matches_ns(res, NS_S_TRANSITIONAL) || matches_ns(res, NS_S_STRICT)
+}
+
+fn is_presentation_ns(res: &ResolveResult<'_>) -> bool {
+    matches_ns(res, NS_P_TRANSITIONAL) || matches_ns(res, NS_P_STRICT)
 }
 
 fn is_drawing_ns(res: &ResolveResult<'_>) -> bool {
@@ -1487,5 +1677,59 @@ mod tests {
             classify_custom_xml(sp).unwrap(),
             CustomXmlClass::SharePointOrDocManagement(_)
         ));
+    }
+
+    const PPT_NS: &str = r#"xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+    const COMMENT_EXT: &str = r#"<p:ext uri="{6950BFC3-D8DA-4A85-94F7-54DA5524770B}"><p188:commentRel xmlns:p188="http://schemas.microsoft.com/office/powerpoint/2018/8/main" r:id="rId3"/></p:ext>"#;
+    const CREATION_EXT: &str = r#"<p:ext uri="{BB962C8B-B14F-4D97-AF65-F5344CB8AC3E}"><p14:creationId xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main" val="1"/></p:ext>"#;
+
+    #[test]
+    fn ppt_comment_rel_extension_is_removed_with_its_empty_list() {
+        let ids: HashSet<String> = HashSet::from(["rId3".to_owned()]);
+        // Sole extension: the whole list goes.
+        let slide = format!(
+            "<p:sld {PPT_NS}><p:cSld><p:spTree/></p:cSld><p:extLst>{COMMENT_EXT}</p:extLst></p:sld>"
+        );
+        let out =
+            modified(transform_ppt_slide_remove_comment_rels(slide.as_bytes(), &ids).unwrap());
+        assert_eq!(
+            out,
+            format!("<p:sld {PPT_NS}><p:cSld><p:spTree/></p:cSld></p:sld>")
+        );
+        assert!(
+            !part_relationship_references(out.as_bytes())
+                .unwrap()
+                .contains("rId3")
+        );
+
+        // Another extension stays, and so does its list.
+        let mixed = format!(
+            "<p:sld {PPT_NS}><p:extLst>{CREATION_EXT}{COMMENT_EXT}<p:ext uri=\"{{X}}\"/></p:extLst></p:sld>"
+        );
+        let out =
+            modified(transform_ppt_slide_remove_comment_rels(mixed.as_bytes(), &ids).unwrap());
+        assert_eq!(
+            out,
+            format!(
+                "<p:sld {PPT_NS}><p:extLst>{CREATION_EXT}<p:ext uri=\"{{X}}\"/></p:extLst></p:sld>"
+            )
+        );
+
+        // A comment relationship that was kept is left alone.
+        let other: HashSet<String> = HashSet::from(["rId9".to_owned()]);
+        assert_eq!(
+            transform_ppt_slide_remove_comment_rels(slide.as_bytes(), &other).unwrap(),
+            TransformOutcome::Unchanged
+        );
+    }
+
+    #[test]
+    fn relationship_references_cover_every_r_attribute() {
+        let part = br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:s="http://purl.oclc.org/ooxml/officeDocument/relationships"><a:blip xmlns:a="x" r:embed="rId1" r:link="rId2"/><x s:id="rId4" id="rId5"/></p:sld>"#;
+        let ids = part_relationship_references(part).unwrap();
+        assert_eq!(
+            ids,
+            HashSet::from(["rId1".to_owned(), "rId2".to_owned(), "rId4".to_owned()])
+        );
     }
 }

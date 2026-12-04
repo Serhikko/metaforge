@@ -7,6 +7,8 @@
 
 use serde::Serialize;
 
+use crate::engines::ooxml::container::{ValidatedContainer, ValidatedEntry};
+
 // ---------- Standard & Microsoft Extension Relationship Type URIs ----------
 
 pub const REL_OFFICE_DOCUMENT_TRANSITIONAL: &str =
@@ -330,6 +332,52 @@ pub fn rels_path_for(part: &str) -> String {
 /// Targets are URIs, so after `.`/`..` resolution each target segment is percent-decoded into the
 /// UTF-8 text a ZIP item name stores (`../comments/%D0%BA.xml` resolves to `ppt/comments/к.xml`).
 pub fn resolve_target(source_part: &str, target: &str) -> Option<String> {
+    resolve_target_with(source_part, target, true)
+}
+
+/// Like [`resolve_target`], but keeps every target segment exactly as written (no
+/// percent-decoding). Some packaging libraries store the encoded form (`my%20logo.png`) as the ZIP
+/// item name.
+pub fn resolve_target_raw(source_part: &str, target: &str) -> Option<String> {
+    resolve_target_with(source_part, target, false)
+}
+
+/// The archive entry a relationship `target` of `source_part` points at: the percent-decoded name
+/// first, then the name exactly as written. `None` when neither exists (or the target escapes the
+/// package root).
+pub fn find_target_entry<'v>(
+    validated: &'v ValidatedContainer,
+    source_part: &str,
+    target: &str,
+) -> Option<&'v ValidatedEntry> {
+    let decoded = resolve_target(source_part, target)?;
+    if let Some(entry) = validated.find_entry(&decoded) {
+        return Some(entry);
+    }
+    let raw = resolve_target_raw(source_part, target)?;
+    if raw == decoded {
+        None
+    } else {
+        validated.find_entry(&raw)
+    }
+}
+
+/// Both archive names a relationship target can mean: percent-decoded, and as written (the second
+/// only when it differs). Used to check targets against sets of removed names.
+pub fn target_name_forms(source_part: &str, target: &str) -> Vec<String> {
+    let mut forms = Vec::with_capacity(2);
+    if let Some(decoded) = resolve_target(source_part, target) {
+        forms.push(decoded);
+    }
+    if let Some(raw) = resolve_target_raw(source_part, target)
+        && !forms.contains(&raw)
+    {
+        forms.push(raw);
+    }
+    forms
+}
+
+fn resolve_target_with(source_part: &str, target: &str, decode: bool) -> Option<String> {
     let target = target.trim();
     if target.is_empty() {
         return None;
@@ -339,7 +387,7 @@ pub fn resolve_target(source_part: &str, target: &str) -> Option<String> {
     let mut stack: Vec<String> = Vec::new();
     if let Some(abs) = target.strip_prefix('/') {
         for seg in abs.split('/') {
-            apply_segment(&mut stack, seg)?;
+            apply_segment(&mut stack, seg, decode)?;
         }
     } else {
         if let Some((dir, _)) = source_part.rsplit_once('/') {
@@ -350,7 +398,7 @@ pub fn resolve_target(source_part: &str, target: &str) -> Option<String> {
             }
         }
         for seg in target.split('/') {
-            apply_segment(&mut stack, seg)?;
+            apply_segment(&mut stack, seg, decode)?;
         }
     }
     if stack.is_empty() {
@@ -360,18 +408,31 @@ pub fn resolve_target(source_part: &str, target: &str) -> Option<String> {
     }
 }
 
-fn apply_segment(stack: &mut Vec<String>, seg: &str) -> Option<()> {
+fn apply_segment(stack: &mut Vec<String>, seg: &str, decode: bool) -> Option<()> {
     match seg {
         "" | "." => Some(()),
         ".." => {
             stack.pop()?;
             Some(())
         }
-        other => {
+        other if decode => {
             stack.push(percent_decode_segment(other));
             Some(())
         }
+        other => {
+            stack.push(other.to_owned());
+            Some(())
+        }
     }
+}
+
+/// True when the OPC part name `part_name` (`/word/media/a%20b.png`, with or without the leading
+/// `/`) names the archive entry `entry_name`, compared case-insensitively both percent-decoded and
+/// exactly as written.
+pub fn part_name_matches(part_name: &str, entry_name: &str) -> bool {
+    let written = part_name.trim_start_matches('/');
+    let entry = entry_name.trim_start_matches('/');
+    written.eq_ignore_ascii_case(entry) || percent_decode_path(written).eq_ignore_ascii_case(entry)
 }
 
 /// Percent-decodes an OPC part name such as a `[Content_Types].xml` `PartName`
@@ -469,6 +530,41 @@ mod tests {
             percent_decode_path("/ppt/comments/%D0%BA.xml"),
             "/ppt/comments/\u{43a}.xml"
         );
+    }
+
+    #[test]
+    fn raw_target_forms_keep_the_name_as_written() {
+        assert_eq!(
+            resolve_target_raw("word/document.xml", "media/a%20b.png").as_deref(),
+            Some("word/media/a%20b.png")
+        );
+        assert_eq!(
+            resolve_target_raw("word/document.xml", "../../escape.xml"),
+            None
+        );
+        assert_eq!(
+            target_name_forms("word/document.xml", "media/a%20b.png"),
+            vec![
+                "word/media/a b.png".to_owned(),
+                "word/media/a%20b.png".to_owned()
+            ]
+        );
+        assert_eq!(
+            target_name_forms("word/document.xml", "media/plain.png"),
+            vec!["word/media/plain.png".to_owned()]
+        );
+        assert!(part_name_matches(
+            "/word/media/a%20b.png",
+            "word/media/a b.png"
+        ));
+        assert!(part_name_matches(
+            "/word/media/a%20b.png",
+            "word/media/A%20B.png"
+        ));
+        assert!(!part_name_matches(
+            "/word/media/a%20b.png",
+            "word/media/ab.png"
+        ));
     }
 
     #[test]

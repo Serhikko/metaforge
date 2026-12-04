@@ -53,16 +53,17 @@ use parts::{
     REL_OLE_OBJECT_TRANSITIONAL, REL_PIVOT_CACHE_DEF_STRICT, REL_PIVOT_CACHE_DEF_TRANSITIONAL,
     REL_PRINTER_SETTINGS_STRICT, REL_PRINTER_SETTINGS_TRANSITIONAL, REL_THUMBNAIL, REL_VBA_PROJECT,
     REL_VML_DRAWING_STRICT, REL_VML_DRAWING_TRANSITIONAL, REL_WORKSHEET_STRICT,
-    REL_WORKSHEET_TRANSITIONAL, classify_main_part, is_comment_or_author_rel, rels_path_for,
-    resolve_target,
+    REL_WORKSHEET_TRANSITIONAL, classify_main_part, find_target_entry, is_comment_or_author_rel,
+    rels_path_for, resolve_target, target_name_forms,
 };
 use presets::{FieldEdit, OoxmlEditRequest};
 use props::{AppProperties, ContentTypes, CoreProperties, CustomProperties, Relationships};
 use story::{
     CustomXmlClass, TransformOutcome, VmlStripOutcome, WordPartOptions, classify_custom_xml,
-    excel_sheet_legacy_drawing_ids, ppt_notes_slide_has_text, scan_excel_workbook, scan_word_part,
-    scan_word_people_presence, strip_excel_vml_notes, transform_excel_sheet_remove_legacy_drawing,
-    transform_excel_workbook, transform_word_part,
+    excel_sheet_legacy_drawing_ids, part_relationship_references, ppt_notes_slide_has_text,
+    scan_excel_workbook, scan_word_part, scan_word_people_presence, strip_excel_vml_notes,
+    transform_excel_sheet_remove_legacy_drawing, transform_excel_workbook,
+    transform_ppt_slide_remove_comment_rels, transform_word_part,
 };
 use xml_guard::validate_xml_namespaces;
 
@@ -219,6 +220,9 @@ pub struct OoxmlVerifyInvariants {
     pub expected_core: Option<CoreProperties>,
     /// Extended properties the output must carry, when the rewrite wrote `docProps/app.xml`.
     pub expected_app: Option<AppProperties>,
+    /// Relationship ids the rewrite removed, by source part; no kept source part may still refer
+    /// to one of them.
+    pub removed_rel_ids: HashMap<String, HashSet<String>>,
 }
 
 impl OoxmlVerifyInvariants {
@@ -234,6 +238,7 @@ impl OoxmlVerifyInvariants {
             expect_no_abs_path: false,
             expected_core: None,
             expected_app: None,
+            removed_rel_ids: HashMap::new(),
         }
     }
 }
@@ -357,7 +362,7 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
             &HashSet::new(),
             &HashMap::new(),
             &[],
-            false,
+            None,
         )?;
         return Ok((out_w, OoxmlVerifyInvariants::unchanged(crc_map)));
     }
@@ -371,6 +376,8 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
     let mut ct = graph.content_types.clone();
     let mut expected_core = None;
     let mut expected_app = None;
+    // Entries written as new property parts; never removed as unused below.
+    let mut keep_lower: HashSet<String> = HashSet::new();
 
     // 1. Core properties edit (docProps/core.xml)
     if let Some(core_part) = &graph.core_part {
@@ -386,8 +393,15 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
     } else if has_any_core_set(request) {
         let mut created_core = CoreProperties::default();
         apply_core_edits(&mut created_core, request);
-        let core_path = "docProps/core.xml".to_owned();
-        add_parts.push((core_path.clone(), created_core.to_xml_bytes()?));
+        let core_path = place_new_root_part(
+            &validated,
+            "docProps/core.xml",
+            created_core.to_xml_bytes()?,
+            &mut replace_parts,
+            &mut add_parts,
+            &mut ct,
+            &mut keep_lower,
+        );
         expected_core = Some(created_core);
         if let Some(root_rels_entry) = validated.find_entry("_rels/.rels") {
             let root_key = root_rels_entry.name.clone();
@@ -398,13 +412,13 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
             rels.items.push(props::Relationship {
                 id: next_id,
                 rel_type: REL_CORE_PROPERTIES.to_owned(),
-                target: core_path,
+                target: core_path.clone(),
                 target_mode: None,
                 extra_attrs: Vec::new(),
             });
         }
         ct.entries.push(props::ContentTypeEntry::Override {
-            part_name: "/docProps/core.xml".to_owned(),
+            part_name: format!("/{core_path}"),
             content_type: "application/vnd.openxmlformats-package.core-properties+xml".to_owned(),
         });
         ct_modified = true;
@@ -424,8 +438,15 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
     } else if has_any_app_set(request) {
         let mut created_app = AppProperties::default();
         apply_app_edits(&mut created_app, request);
-        let app_path = "docProps/app.xml".to_owned();
-        add_parts.push((app_path.clone(), created_app.to_xml_bytes()?));
+        let app_path = place_new_root_part(
+            &validated,
+            "docProps/app.xml",
+            created_app.to_xml_bytes()?,
+            &mut replace_parts,
+            &mut add_parts,
+            &mut ct,
+            &mut keep_lower,
+        );
         expected_app = Some(created_app);
         if let Some(root_rels_entry) = validated.find_entry("_rels/.rels") {
             let root_key = root_rels_entry.name.clone();
@@ -436,13 +457,13 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
             rels.items.push(props::Relationship {
                 id: next_id,
                 rel_type: REL_EXTENDED_PROPERTIES_TRANSITIONAL.to_owned(),
-                target: app_path,
+                target: app_path.clone(),
                 target_mode: None,
                 extra_attrs: Vec::new(),
             });
         }
         ct.entries.push(props::ContentTypeEntry::Override {
-            part_name: "/docProps/app.xml".to_owned(),
+            part_name: format!("/{app_path}"),
             content_type: "application/vnd.openxmlformats-officedocument.extended-properties+xml"
                 .to_owned(),
         });
@@ -517,7 +538,10 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
     // 8. Parts that nothing in the document refers to (left behind by other tools or older saves).
     if request.remove_unreferenced_parts {
         for part in &graph.unreferenced_parts {
-            remove_lower.insert(part.to_ascii_lowercase());
+            let lower = part.to_ascii_lowercase();
+            if !keep_lower.contains(&lower) {
+                remove_lower.insert(lower);
+            }
         }
     }
 
@@ -610,7 +634,9 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         }
     }
 
-    // 12. Prune `.rels` entries pointing to any removed part (O8)
+    // 12. Prune `.rels` entries pointing to any removed part (O8), remembering which ids went
+    //     from which source part.
+    let mut removed_rel_ids: HashMap<String, HashSet<String>> = HashMap::new();
     if !remove_lower.is_empty() {
         for (rels_path, rels) in &graph.rels_files {
             if remove_lower.contains(&rels_path.to_ascii_lowercase()) {
@@ -621,23 +647,45 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
                 .get(rels_path)
                 .cloned()
                 .unwrap_or_else(|| rels.clone());
-            let before = filtered.items.len();
+            let mut dropped_ids = HashSet::new();
             filtered.items.retain(|rel| {
-                if rel.is_external() {
-                    return true;
+                let removed = !rel.is_external()
+                    && find_target_entry(&validated, &source_part, &rel.target)
+                        .is_some_and(|e| remove_lower.contains(&e.name.to_ascii_lowercase()));
+                if removed {
+                    dropped_ids.insert(rel.id.clone());
                 }
-                match resolve_target(&source_part, &rel.target) {
-                    Some(resolved) => !remove_lower.contains(&resolved.to_ascii_lowercase()),
-                    None => true,
-                }
+                !removed
             });
-            if filtered.items.len() != before {
+            if !dropped_ids.is_empty() {
                 modified_rels.insert(rels_path.clone(), filtered);
+                if !source_part.is_empty() {
+                    removed_rel_ids.insert(source_part, dropped_ids);
+                }
             }
         }
         // 13. Prune `[Content_Types].xml` overrides for removed parts (O8)
         if ct.remove_overrides_for(&remove_lower) {
             ct_modified = true;
+        }
+    }
+    // 14. PowerPoint slides point at their modern comments with `p188:commentRel r:id`; drop
+    //     those references together with the comment relationships.
+    if graph.kind == OoxmlKind::Pptx {
+        for (source, ids) in &removed_rel_ids {
+            let is_xml = source.to_ascii_lowercase().ends_with(".xml");
+            if !is_xml || remove_lower.contains(&source.to_ascii_lowercase()) {
+                continue;
+            }
+            let bytes = match replace_parts.get(source) {
+                Some(already) => already.clone(),
+                None => read_entry_bounded(&mut archive, source, &mut budget, MAX_XML_PART_BYTES)?,
+            };
+            if let TransformOutcome::Modified(out) =
+                transform_ppt_slide_remove_comment_rels(&bytes, ids)?
+            {
+                replace_parts.insert(source.clone(), out);
+            }
         }
     }
     for (rels_path, rels) in modified_rels {
@@ -674,7 +722,7 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         &remove_lower,
         &replace_parts,
         &add_parts,
-        request.normalise_zip_timestamps_1980,
+        request.normalise_zip_timestamps_1980.then_some(&mut budget),
     )?;
 
     let invariants = OoxmlVerifyInvariants {
@@ -687,8 +735,38 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         expect_no_abs_path: graph.kind == OoxmlKind::Xlsx && request.remove_excel_abs_path,
         expected_core,
         expected_app,
+        removed_rel_ids,
     };
     Ok((out_w, invariants))
+}
+
+/// Writes a package-level property part (`docProps/core.xml`, `docProps/app.xml`) that no root
+/// relationship reaches yet, and returns the archive name used. An entry another tool left under
+/// that name is replaced in place (and kept from removal as unused), and any `[Content_Types].xml`
+/// override for it is dropped, so the output never holds two entries or two overrides for one part.
+fn place_new_root_part(
+    validated: &ValidatedContainer,
+    default_name: &str,
+    bytes: Vec<u8>,
+    replace_parts: &mut HashMap<String, Vec<u8>>,
+    add_parts: &mut Vec<(String, Vec<u8>)>,
+    ct: &mut ContentTypes,
+    keep_lower: &mut HashSet<String>,
+) -> String {
+    let name = match validated.find_entry(default_name) {
+        Some(existing) => {
+            replace_parts.insert(existing.name.clone(), bytes);
+            existing.name.clone()
+        }
+        None => {
+            add_parts.push((default_name.to_owned(), bytes));
+            default_name.to_owned()
+        }
+    };
+    let lower = name.to_ascii_lowercase();
+    ct.remove_overrides_for(&HashSet::from([lower.clone()]));
+    keep_lower.insert(lower);
+    name
 }
 
 /// Parts still reachable from the package relationships once `removed_lower` parts (and every
@@ -804,11 +882,11 @@ fn verify_staged_reader<R: Read + Seek>(
             if rel.is_external() {
                 continue;
             }
-            if let Some(resolved) = resolve_target(&source, &rel.target)
-                && invariants
+            if target_name_forms(&source, &rel.target).iter().any(|name| {
+                invariants
                     .deleted_lower
-                    .contains(&resolved.to_ascii_lowercase())
-            {
+                    .contains(&name.to_ascii_lowercase())
+            }) {
                 return Err(AppError::VerificationFailed);
             }
         }
@@ -817,11 +895,27 @@ fn verify_staged_reader<R: Read + Seek>(
     // No `[Content_Types].xml` Override may point to a deleted part.
     for entry in &graph.content_types.entries {
         if let props::ContentTypeEntry::Override { part_name, .. } = entry {
-            let norm =
-                parts::percent_decode_path(part_name.trim_start_matches('/')).to_ascii_lowercase();
-            if invariants.deleted_lower.contains(&norm) {
+            let written = part_name.trim_start_matches('/');
+            let decoded = parts::percent_decode_path(written).to_ascii_lowercase();
+            if invariants.deleted_lower.contains(&decoded)
+                || invariants
+                    .deleted_lower
+                    .contains(&written.to_ascii_lowercase())
+            {
                 return Err(AppError::VerificationFailed);
             }
+        }
+    }
+
+    // No kept part may still refer to a relationship id the rewrite removed from it.
+    for (source, ids) in &invariants.removed_rel_ids {
+        if !source.to_ascii_lowercase().ends_with(".xml") || validated.find_entry(source).is_none()
+        {
+            continue;
+        }
+        let bytes = read_entry_bounded(&mut archive, source, &mut budget, MAX_XML_PART_BYTES)?;
+        if !part_relationship_references(&bytes)?.is_disjoint(ids) {
+            return Err(AppError::VerificationFailed);
         }
     }
 
@@ -1015,13 +1109,15 @@ fn discover_graph<R: Read + Seek>(
             }
             let is_main_rel = is_root
                 && (rt == REL_OFFICE_DOCUMENT_TRANSITIONAL || rt == REL_OFFICE_DOCUMENT_STRICT);
-            let Some(resolved) = resolve_target(&source, &rel.target) else {
+            if resolve_target(&source, &rel.target).is_none() {
                 if is_root {
                     return Err(AppError::MalformedPackage);
                 }
                 continue;
-            };
-            let Some(actual) = validated.find_entry(&resolved).map(|e| e.name.clone()) else {
+            }
+            let Some(actual) =
+                find_target_entry(validated, &source, &rel.target).map(|e| e.name.clone())
+            else {
                 if is_main_rel {
                     return Err(AppError::MalformedPackage);
                 }
@@ -1265,8 +1361,7 @@ fn inspect_custom_xml_item<R: Read + Seek>(
             if !rel.is_external()
                 && (rel.rel_type == REL_CUSTOM_XML_PROPS_TRANSITIONAL
                     || rel.rel_type == REL_CUSTOM_XML_PROPS_STRICT)
-                && let Some(resolved) = resolve_target(item_part, &rel.target)
-                && let Some(actual) = validated.find_entry(&resolved)
+                && let Some(actual) = find_target_entry(validated, item_part, &rel.target)
             {
                 props_part = Some(actual.name.clone());
             }
