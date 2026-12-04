@@ -24,6 +24,15 @@ Everyone working on MetaForge follows these rules in every work session.
 - **No Personal Data in Repo & Fixture Policy (`O13`):**
   - Never commit personal emails, phone numbers, real legal names, Windows usernames, machine names, API keys, or real university documents.
   - Commit **synthetic Office-authored fixtures** (Word, Excel, PowerPoint, plus LibreOffice) under `src-tauri/tests/fixtures/`, scrubbed with a documented sanitization checklist and verified by an automated CI grep test that checks unzipped fixture parts for any PII/username/machine-name strings.
+- **Secrets & Git Hygiene (project owner's security rules, 2026-12-04):**
+  - No secrets anywhere in the repository (code, config, docs, tests, commit messages) or in command lines and URLs; tools that need one read it from an environment variable and send it in a header. Never print a secret in full; shorten it to its first and last 4 characters.
+  - Commits use the project owner's GitHub noreply address; check `git config user.email` before committing.
+  - Stage named files only (no `git add -A` or `git add .`), and read `git status` and `git diff --cached` before every commit; never stage archives, key files, local settings or dumps.
+  - Run `scripts/check-secrets.ps1` before every commit and push (CI runs it on every push). It scans every tracked text file for credentials, user-profile paths and email addresses, and checks that commits use a noreply address.
+  - Every push is permanent, even to this private repository: rewriting history does not remove what was pushed. Making the repository public, publishing a release, or deploying anything needs the project owner's explicit approval first; before the repository goes public, turn on secret scanning, push protection and Dependabot.
+  - Release binaries are built in CI, ship with a `SHA256SUMS.txt` and build provenance, and must not contain local file or PDB paths.
+  - CI pins every third-party action to a full commit SHA and keeps `permissions:` minimal.
+  - MetaForge and its scripts never ask for elevation and never grant `Users` or `Everyone` write access to install folders; no unvalidated path ever reaches an elevated command.
 - **Safe File Replacement:** Never mutate a user's original file directly. Stage edits to a same-volume temp file, verify payload/structural invariants, then commit via Save-as-Copy (default) or Windows `ReplaceFileW` (opt-in Overwrite). Record every staged temp file in the crash journal before creating it and, on startup, delete only what the journal lists (plus ExifTool's `*_exiftool_tmp` beside it); never delete anything in a user's folder by name pattern. Session Undo is out of v1 (no local backup store).
 
 ---

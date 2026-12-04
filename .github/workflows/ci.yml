@@ -61,6 +61,10 @@ jobs:
       - name: Check test fixtures for personal data leaks
         run: ./scripts/check-fixture-pii.ps1
 
+      - name: Check tracked files for secrets and personal data
+        # A pull request is checked out as a merge commit that GitHub creates, so only its files are checked.
+        run: ./scripts/check-secrets.ps1 ${{ github.event_name == 'pull_request' && '-SkipIdentity' || '' }}
+
       - name: cargo fmt
         working-directory: src-tauri
         run: cargo fmt --check

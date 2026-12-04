@@ -20,6 +20,21 @@ Thumbs.db
 .vscode/
 .idea/
 
+# Secrets, keys and archives (never committed)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.p8
+*.pfx
+*.jks
+*.keystore
+key.properties
+keystore.properties
+*.tar.gz
+build/
+
 # Local Temp / Test Outputs
 *.metaforge.tmp.*
 *.bak
