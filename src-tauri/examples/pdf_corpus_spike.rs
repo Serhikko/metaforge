@@ -49,8 +49,10 @@ type AnyResult<T> = Result<T, Box<dyn Error>>;
 const REPORT_PREFIX: &str = "SPIKE_WORKER_REPORT ";
 const WORKER_TIMEOUT: Duration = Duration::from_secs(180);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
-/// Shorter than the worker's limit, so a qpdf write that hangs is reported by the worker.
-const QPDF_WRITE_TIMEOUT: Duration = Duration::from_secs(150);
+/// Time for all qpdf runs of one qpdf worker together. It is shorter than the worker's limit, so the
+/// worker stops a qpdf that hangs and reports it. If the driver killed the worker instead, its qpdf
+/// would keep running and hold the driver's pipes open (Windows children inherit them).
+const QPDF_WORKER_BUDGET: Duration = Duration::from_secs(150);
 const RENDER_DPI: &str = "50";
 /// What qpdf prints when it rebuilds a cross-reference table by scanning the file.
 const QPDF_RECONSTRUCTS: &str = "Attempting to reconstruct cross-reference table";
@@ -66,9 +68,14 @@ struct WorkerReport {
     /// The qpdf writer's exit code and its warning or error lines (local paths replaced).
     writer_exit: Option<i32>,
     writer_note: Option<String>,
-    /// Every `WARNING:` line of the qpdf write (local paths replaced; at most 60).
+    /// `WARNING:` lines of the qpdf write (local paths replaced): at most 60, those that
+    /// `harmless_warning` does not accept first. The two counts cover every line.
     #[serde(default)]
     writer_warnings: Vec<String>,
+    #[serde(default)]
+    writer_warning_count: usize,
+    #[serde(default)]
+    writer_other_warning_count: usize,
     load: String,
     load_error: Option<String>,
     encrypted: bool,
@@ -233,26 +240,36 @@ fn run_qpdf_worker(input: &Path, output: &Path, qpdf: &Path, extra: &[String]) -
     };
     let labels = [(input, "<input>"), (output, "<output>")];
 
+    let deadline = Instant::now() + QPDF_WORKER_BUDGET;
+    let time_left = || deadline.saturating_duration_since(Instant::now());
+
     // `--is-encrypted` exits with 0 for an encrypted file and 2 otherwise.
     let started = Instant::now();
     let encrypted = run(
         Command::new(qpdf).arg("--is-encrypted").arg(input),
-        TOOL_TIMEOUT,
+        time_left().min(TOOL_TIMEOUT),
     );
     report.load_ms = millis(started);
-    if let Ok(ran) = &encrypted
-        && ran.code == Some(0)
-    {
-        report.load = "ok".to_owned();
-        report.encrypted = true;
-        report.save = "skipped-encrypted".to_owned();
-        return report;
+    match &encrypted {
+        Ok(ran) if ran.code == Some(0) => {
+            report.load = "ok".to_owned();
+            report.encrypted = true;
+            report.save = "skipped-encrypted".to_owned();
+            return report;
+        }
+        Ok(ran) if ran.timed_out => {
+            report.load = "timeout".to_owned();
+            report.save = "error".to_owned();
+            report.save_error = Some("qpdf --is-encrypted timed out".to_owned());
+            return report;
+        }
+        _ => {}
     }
 
     let started = Instant::now();
     let written = run(
         Command::new(qpdf).args(extra).arg(input).arg(output),
-        QPDF_WRITE_TIMEOUT,
+        time_left(),
     );
     report.save_ms = millis(started);
     let ran = match written {
@@ -267,7 +284,11 @@ fn run_qpdf_worker(input: &Path, output: &Path, qpdf: &Path, extra: &[String]) -
     report.peak_private = ran.peak_private;
     report.writer_exit = ran.code;
     report.writer_note = qpdf_note(&ran, &labels);
-    report.writer_warnings = warning_lines(&ran, &labels);
+    (
+        report.writer_warnings,
+        report.writer_warning_count,
+        report.writer_other_warning_count,
+    ) = warning_lines(&ran, &labels);
     if ran.stdout.contains(QPDF_RECONSTRUCTS) || ran.stderr.contains(QPDF_RECONSTRUCTS) {
         report.xref_recovery = Some("Reconstructed".to_owned());
     }
@@ -290,7 +311,11 @@ fn run_qpdf_worker(input: &Path, output: &Path, qpdf: &Path, extra: &[String]) -
         Some(0 | 3) => report.load = "ok".to_owned(),
         Some(2) => {
             report.load = "error".to_owned();
-            report.load_error = report.writer_note.clone();
+            // qpdf's own last word ("qpdf: <file>: reason") first, then its warnings.
+            report.load_error = match (qpdf_fatal(&ran, &labels), report.writer_note.clone()) {
+                (Some(fatal), Some(note)) => Some(short(&format!("{fatal} | {note}"))),
+                (fatal, note) => fatal.or(note),
+            };
             refuse(&mut report, "skipped");
             return report;
         }
@@ -585,27 +610,62 @@ fn qpdf_note(ran: &Ran, paths: &[(&Path, &str)]) -> Option<String> {
     Some(short(&text))
 }
 
-/// Every `WARNING:` line of a qpdf run (at most 60), with local paths replaced by their labels.
-fn warning_lines(ran: &Ran, paths: &[(&Path, &str)]) -> Vec<String> {
-    ran.stdout
+/// The `WARNING:` lines of a qpdf run, with local paths replaced by their labels: at most 60 of
+/// them, those `harmless_warning` does not accept first, plus the number of all lines and of those
+/// it does not accept. Classifying every line, not only the stored ones, keeps a harmful warning
+/// after many harmless ones from being missed.
+fn warning_lines(ran: &Ran, paths: &[(&Path, &str)]) -> (Vec<String>, usize, usize) {
+    const KEEP: usize = 60;
+    let lines: Vec<String> = ran
+        .stdout
         .lines()
         .chain(ran.stderr.lines())
         .filter(|l| l.starts_with("WARNING:"))
-        .take(60)
         .map(|l| {
             let mut text = l.to_owned();
             for (path, label) in paths {
                 text = text.replace(&path.display().to_string(), label);
             }
-            short(&text)
+            text
         })
-        .collect()
+        .collect();
+    let (harmless, other): (Vec<&String>, Vec<&String>) =
+        lines.iter().partition(|l| harmless_warning(l));
+    let kept = other
+        .iter()
+        .chain(harmless.iter())
+        .take(KEEP)
+        .map(|l| short(l))
+        .collect();
+    (kept, lines.len(), other.len())
 }
 
-/// Whether a qpdf warning is one of the structural slips that qpdf itself calls harmless and that
-/// leave every object's value unchanged: an xref stream without its own entry, an object listed at
-/// offset 0, a wrong object count in the trailer, or odd whitespace after the `stream` keyword.
-/// Anything else (a guessed stream length, a duplicated key, an emptied stream, a token read as a
+/// The lines in which qpdf says why it stopped (`qpdf: <file>: reason`, `qpdf: unrecognized
+/// argument ...`), with local paths replaced by their labels.
+fn qpdf_fatal(ran: &Ran, paths: &[(&Path, &str)]) -> Option<String> {
+    let lines: Vec<&str> = ran
+        .stdout
+        .lines()
+        .chain(ran.stderr.lines())
+        .filter(|l| l.starts_with("qpdf: ") && !l.starts_with("qpdf: operation succeeded"))
+        .take(3)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let mut text = lines.join(" | ");
+    for (path, label) in paths {
+        text = text.replace(&path.display().to_string(), label);
+    }
+    Some(short(&text))
+}
+
+/// Whether a qpdf warning is one of the structural slips that qpdf itself calls harmless or common
+/// and that leave every object's value unchanged: an xref stream without its own entry, a wrong
+/// object count in the trailer, or odd whitespace after the `stream` keyword (a stream that this
+/// shifts also gets a length warning, which is not accepted). "object has offset 0" is not accepted
+/// although qpdf calls it common: qpdf then reads that object as null, even when the object is in
+/// the file, so a page can lose its content. Anything else (a guessed stream length, a duplicated key, an emptied stream, a token read as a
 /// string, a rebuilt cross-reference table...) means qpdf decided what the file says, so the
 /// engine should refuse the file rather than write qpdf's reading of it.
 fn harmless_warning(line: &str) -> bool {
@@ -628,7 +688,6 @@ fn harmless_warning(line: &str) -> bool {
         "stream keyword followed by carriage return only"
         | "stream keyword followed by extraneous whitespace" => true,
         _ if message == format!("xref entry for the xref stream itself is missing{COMMON}") => true,
-        _ if message == format!("object has offset 0{COMMON}") => true,
         _ => {
             // "reported number of objects (N) is not one plus the highest object number (M)"
             message
@@ -1380,9 +1439,11 @@ fn qpdf_warnings(results: &[FileResult], line: &mut impl FnMut(String)) {
         .collect();
     // A write with exit 3 but no WARNING line it could classify counts as "other".
     let only_harmless = |r: &FileResult| {
-        let lines = warnings(r);
-        !lines.is_empty() && lines.iter().all(|l| harmless_warning(l))
+        r.worker
+            .as_ref()
+            .is_some_and(|w| w.writer_warning_count > 0 && w.writer_other_warning_count == 0)
     };
+    let warning_count = |r: &FileResult| r.worker.as_ref().map_or(0, |w| w.writer_warning_count);
     let input_exit = |code: i32| warned.iter().filter(|r| r.qpdf_in == Some(code)).count();
     line(format!(
         "written with qpdf warnings: {} (qpdf --check on their inputs: exit 0 {}, 3 {}, 2 {}); of these, output qpdf errors {}, sampled pages differing {}",
@@ -1394,7 +1455,7 @@ fn qpdf_warnings(results: &[FileResult], line: &mut impl FnMut(String)) {
         warned.iter().map(|r| differing_pages(r)).sum::<usize>()
     ));
     line(format!(
-        "    only warnings qpdf calls harmless (offset 0, missing xref-stream entry, wrong object count, whitespace after `stream`): {}; other warnings: {}",
+        "    only warnings qpdf calls harmless (missing xref-stream entry, wrong object count, whitespace after `stream`; not offset 0): {}; other warnings: {}",
         warned.iter().filter(|r| only_harmless(r)).count(),
         warned.iter().filter(|r| !only_harmless(r)).count()
     ));
@@ -1418,7 +1479,7 @@ fn qpdf_warnings(results: &[FileResult], line: &mut impl FnMut(String)) {
             },
             r.file,
             r.qpdf_in,
-            lines.len(),
+            warning_count(r),
             shown
                 .iter()
                 .map(|l| l.as_str())

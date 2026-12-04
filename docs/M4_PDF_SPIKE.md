@@ -3,7 +3,7 @@
 - **Date:** 2026-12-04
 - **What was tested:** the same 500 public PDFs, against the exit criteria in `docs/PLAN.md` §5.2 and ADR-008, first with `lopdf 0.47.0` as the writer (load → prune → save), then with qpdf 12.4.2 as the writer (a full rewrite by the `qpdf` program).
 - **Result, lopdf:** meets the load, panic and memory checks but not the raster check (6 of 723 sampled pages differ) or, strictly, the output check (1 output with a `qpdf --check` error, copied from an input that already had it). Five of the six page differences come from lopdf storing real numbers as `f32`. Under ADR-008 this means the writer behind `PdfEngine` switches to bundled qpdf.
-- **Result, qpdf:** meets the load, crash and raster checks (100% clean load, 0 crashes, 0 of 722 sampled pages differ, 0 numbers changed). The output check has the same single error, copied from its input; refusing any output that `qpdf --check` reports errors in removes it. Peak memory of the qpdf process: 74.8 MB at most, 25.6 MB for the 124.6 MB file.
+- **Result, qpdf:** meets the load, crash and raster checks (100% clean load, 0 crashes, 0 of 722 sampled pages differ, 0 numbers changed). The output check has the same single error, copied from its input; refusing any output that `qpdf --check` reports errors in removes it. Peak memory of the qpdf process: 74.7 MB at most, 25.7 MB for the 124.6 MB file.
 - **Decision state:** on 2026-12-04 the project owner confirmed the ADR-008 fallback: qpdf is the writer (ADR-008 outcome in `docs/DECISIONS.md`). The `PdfEngine` is not built yet; the notes at the end of this file are input for its design. The v1 size cap is still open (proposal under "Memory and time" in the qpdf part).
 
 ## Results against the exit criteria
@@ -14,7 +14,7 @@
 | 2 | Escaping panics | 0 | **0** (also 0 caught by `catch_unwind`, 0 worker crashes, 0 timeouts): met | **0** qpdf crashes, 0 worker crashes, 0 timeouts, 0 panics in the lopdf reload of the outputs: met |
 | 3 | `qpdf --check` errors on outputs | 0 | **1** (the input has the same error): not met as written | **1**, the same file and error; **0** when outputs with `--check` errors are refused: met with that rule |
 | 4 | Page-raster differences on sampled pages | 0 | **6** of 723 sampled pages: not met | **0** of 722: met |
-| 5 | Peak memory | "acceptable", sets the v1 size cap | 503.7 MB peak for a 124.6 MB file; growth / file size median 5.8×, 95th percentile 24.7×, max 79.8× | qpdf process: max 74.8 MB (a 2.2 MB file), 25.6 MB for the 124.6 MB file; peak / file size median 4.2×, 95th percentile 16.6×, max 33.8× |
+| 5 | Peak memory | "acceptable", sets the v1 size cap | 503.7 MB peak for a 124.6 MB file; growth / file size median 5.8×, 95th percentile 24.7×, max 79.8× | qpdf process: max 74.7 MB (a 2.2 MB file), 25.7 MB for the 124.6 MB file; peak / file size median 4.3×, 95th percentile 16.6×, max 33.8× |
 
 The full run outputs are in `scripts/labs/expected-output/pdf-corpus-spike.txt` (lopdf) and `pdf-corpus-spike-qpdf.txt` (qpdf).
 
@@ -138,8 +138,9 @@ Three pages at 50 dpi cannot show most changes, so each output was also compared
 ### Warnings during the write
 
 - 20 writes printed qpdf warnings (21 with the default), all from inputs that `qpdf --check` also warns about.
-- 15 printed only warnings that qpdf itself describes as harmless or common: an object at offset 0, a missing cross-reference entry for the cross-reference stream, a wrong object count in the trailer, extra whitespace after `stream`. The harness matches whole lines against these five message templates.
-- 5 printed others (6 with the default), and in some of them qpdf changed data while writing:
+- 11 printed only warnings that qpdf itself describes as harmless or common: a missing cross-reference entry for the cross-reference stream, a wrong object count in the trailer, extra whitespace after `stream` (a stream that this shifts also gets a length warning, which is not on the list). The harness matches every warning line, not only the ones it stores, against these four message templates.
+- "object has offset 0" is not on the list, although qpdf calls it "a common error handled correctly": qpdf then reads that object as null. In the 4 corpus files with this warning (`0000160`, `0000665`, `testAnnotations.pdf`, `testMicrosoftIRMServices.pdf`) the object is not in the file at all (no `N 0 obj` in the body, and not in an object stream), so nothing was lost. But a synthetic file whose page content stream is in the body with an offset-0 entry is written with only this warning and a page without content, and `qpdf --check` passes the output.
+- 9 printed other warnings (10 with the default): those 4, and 5 in which qpdf changed or guessed data while writing:
   - `cc-main-2021-31/0000840.pdf`: "unable to recover stream data; treating stream as empty", so the output has an empty stream; also a duplicated trailer key `/Info`, of which qpdf keeps the last.
   - `UnknownFilter-PageContentStream.pdf`: tokens qpdf could not parse, kept as strings.
   - `CompactedPDFSyntaxTest.pdf`: an empty object read as null.
@@ -147,12 +148,12 @@ Three pages at 50 dpi cannot show most changes, so each output was also compared
   - `pdfjs/issue1293r.pdf`: the stream without `/Length`, whose 42 bytes qpdf recovered.
   - Default only, `pdfjs/issue11651.pdf`: a damaged Flate stream that qpdf rewrote without filtering "to avoid data loss".
 - The sampled pages of all of these are identical; the changes are on other pages, outside the page content, or too small to show at 50 dpi.
-- Refusing every write with a warning outside the harmless list, and every output with `--check` errors, leaves 452 of 458 files saved (451 with the default), with 0 output errors and 0 differing pages. Refusing every write with any warning would leave 438 (437) and also refuse the 15 files with only harmless warnings, `0000117` among them.
+- Refusing every write with a warning outside the harmless list, and every output with `--check` errors, leaves 448 of 458 files saved (447 with the default), with 0 output errors and 0 differing pages. Refusing every write with any warning would leave 438 (437) and also refuse the 11 files with only harmless warnings, `0000117` among them. An engine could save the 4 offset-0 files too by checking that the object really is missing from the file before accepting the warning.
 
 ### 5. Memory and time
 
-- Peak working set of the qpdf process (`GetProcessMemoryInfo` on the child): at most 74.8 MB, for the 2.2 MB Tika file with attachments that lopdf grew by 176 MB. The 124.6 MB file peaked at 25.6 MB (24.2 MB in the default run), so qpdf does not hold the whole file in memory. Peak / file size for the 36 files of 1 MB or more: median 4.2×, 95th percentile 16.6×, max 33.8×. The default run's figures are within 1.5 MB of these.
-- The slowest file took 14.2 s for all checks (17.0 s in the default run), the largest one. The whole run takes about 2 minutes.
+- Peak working set of the qpdf process (`GetProcessMemoryInfo` on the child): at most 74.7 MB, for the 2.2 MB Tika file with attachments that lopdf grew by 176 MB. The 124.6 MB file peaked at 25.7 MB (24.2 MB in the default run), so qpdf does not hold the whole file in memory. Peak / file size for the 36 files of 1 MB or more: median 4.3×, 95th percentile 16.6×, max 33.8×. The default run's figures are within 1.5 MB of these.
+- The slowest file, the largest one, took 14–18 s for all checks in four qpdf runs (17.6 s in the recorded one). The whole run takes about 2 minutes.
 - **v1 size cap (proposal, open).** qpdf's memory does not limit the size within the tested range. Proposal: a v1 cap of 128 MiB, just above the largest file tested (124.6 MB), confirmed or changed in the engine design. The engine's own reading will likely cost more than qpdf: if lopdf stays as the inspector, it took about 4× the file size for the largest file in the lopdf run.
 
 ## Notes for the engine
@@ -167,7 +168,7 @@ What the qpdf run and a reading of qpdf 12.4.2's manual and source found, as inp
 - Exit codes: 0 no warnings, 3 warnings only, 2 errors. Exit 2 can leave a partial output file (12.3.2: an empty file in one case, files that fail `--check` in others), so write to a temp file and delete it on any non-zero exit. Never pass `--warning-exit-0` or `--no-warn`.
 - A rebuilt cross-reference table shows as "Attempting to reconstruct cross-reference table". `--suppress-recovery` turns a broken table into exit 2 with no output, but then writes a stream with a wrong `/Length` as null (12.3.2), so a stream-length warning must never be allowed through.
 - `qpdf --check` checks more than a write does: most inputs that `--check` warns about are written without any warning, and Dialect-DictIsStream is `--check` exit 2 but write exit 0. Keep `--check` of the output as a separate step.
-- For refusals, match warnings against qpdf's own message templates, not exit codes alone. The messages that mean qpdf changed data, seen in this corpus: "unable to recover stream data; treating stream as empty", "inserting key /QPDFFake1" (12.3.2, synthetic), "treating as string", "empty object treated as null", "giving up on reading object", "re-processed without filtering".
+- For refusals, match every warning line against qpdf's own message templates, not exit codes alone, and do not take qpdf's "a common error handled correctly" at its word: after "object has offset 0" qpdf reads the object as null even when it is in the file (12.4.2, synthetic file). The messages that mean qpdf changed data, seen in this corpus: "unable to recover stream data; treating stream as empty", "inserting key /QPDFFake1" (12.3.2, synthetic), "treating as string", "empty object treated as null", "giving up on reading object", "re-processed without filtering".
 
 **Encryption**
 

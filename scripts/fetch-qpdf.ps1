@@ -44,7 +44,7 @@ $dest = Join-Path $repoRoot 'src-tauri/resources/qpdf'
 $marker = Join-Path $dest 'METAFORGE-PINNED-VERSION.txt'
 $pinLine = "$Version $Sha256"
 
-if (-not $Force -and (Test-Path -LiteralPath $marker) -and ((Get-Content -LiteralPath $marker -Raw).Trim() -eq $pinLine) -and (Test-Path -LiteralPath (Join-Path $dest 'bin/qpdf.exe'))) {
+if (-not $Force -and (Test-Path -LiteralPath $marker) -and ("$(Get-Content -LiteralPath $marker -Raw)".Trim() -eq $pinLine) -and (Test-Path -LiteralPath (Join-Path $dest 'bin/qpdf.exe'))) {
   "qpdf $Version is already installed in src-tauri/resources/qpdf (SHA-256 pin matches)."
   exit 0
 }
@@ -74,6 +74,9 @@ try {
     throw "Unexpected package layout: expected a single folder with bin/qpdf.exe inside $ZipName."
   }
 
+  # Remove the marker first and write it last, so an install that stops partway is never taken for a
+  # complete one on the next run.
+  if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker -Force }
   if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
   Copy-Item -LiteralPath $roots[0].FullName -Destination $dest -Recurse
   Set-Content -LiteralPath $marker -Value $pinLine -NoNewline -Encoding utf8NoBOM

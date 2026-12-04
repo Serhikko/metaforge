@@ -40,7 +40,7 @@ $dest = Join-Path $repoRoot 'src-tauri/resources/exiftool'
 $marker = Join-Path $dest 'METAFORGE-PINNED-VERSION.txt'
 $pinLine = "$Version $Sha256"
 
-if (-not $Force -and (Test-Path -LiteralPath $marker) -and ((Get-Content -LiteralPath $marker -Raw).Trim() -eq $pinLine) -and (Test-Path -LiteralPath (Join-Path $dest 'exiftool.exe'))) {
+if (-not $Force -and (Test-Path -LiteralPath $marker) -and ("$(Get-Content -LiteralPath $marker -Raw)".Trim() -eq $pinLine) -and (Test-Path -LiteralPath (Join-Path $dest 'exiftool.exe'))) {
   "ExifTool $Version is already installed in src-tauri/resources/exiftool (SHA-256 pin matches)."
   exit 0
 }
@@ -77,6 +77,9 @@ try {
     throw "Unexpected package layout: expected 'exiftool(-k).exe' and 'exiftool_files' inside exiftool-${Version}_64."
   }
 
+  # Remove the marker first and write it last, so an install that stops partway is never taken for a
+  # complete one on the next run.
+  if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker -Force }
   if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
   New-Item -ItemType Directory -Path $dest | Out-Null
   # The "(-k)" suffix makes the launcher wait for a key press; the documented install step renames it.
