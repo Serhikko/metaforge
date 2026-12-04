@@ -1,9 +1,11 @@
 # Session Handoff
 
 - **Last updated:** 2026-12-04
-- **Current Milestone:** M3 — Native OOXML Engine (`.docx`, `.xlsx`, `.pptx`) + Real Office Gate — **reopened, not complete.** A review of the first M3 pass (`0f80875`..`52b11cf`) found defects, fixed in `822d693`. A second, independent review of that fix found six more, fixed in `f90ee2d`. Every local check passes, but the M3 exit gate (Open XML SDK validation and the Microsoft 365 open-check) has not been re-run on the fixed engine.
-- **Branch:** `main`. Local `main` is ahead of `origin/main` by four commits; `origin/main` is at `52b11cf` (the first-pass M3 commits were pushed before the reviews). Pushing needs the project owner's approval.
-  - (this commit) `docs(m3): record the second review fixes and local check results`
+- **Current Milestone:** M3 — Native OOXML Engine (`.docx`, `.xlsx`, `.pptx`) + Real Office Gate — **reopened, not complete.** A review of the first M3 pass (`0f80875`..`52b11cf`) found defects, fixed in `822d693`. A second, independent review of that fix found six more, fixed in `f90ee2d`. A third review of `f90ee2d` found six more, fixed in `3ba607b`. Every local check passes, but the M3 exit gate (Open XML SDK validation and the Microsoft 365 open-check) has not been re-run on the fixed engine.
+- **Branch:** `main`. Local `main` is ahead of `origin/main` by six commits; `origin/main` is at `52b11cf` (the first-pass M3 commits were pushed before the reviews). Pushing needs the project owner's approval.
+  - (this commit) `docs(m3): record the third review fixes and local check results`
+  - `3ba607b` `fix(m3): resolve part names like discovery, find ECMA core properties and keep slide extensions`
+  - `a768197` `docs(m3): record the second review fixes and local check results`
   - `f90ee2d` `fix(m3): handle encoded part names, hidden end records, normalisation budget, repeated BOMs and slide comment links`
   - `568708f` `docs(m3): reopen M3 after review and record the fix state`
   - `822d693` `fix(m3): close OOXML review findings in parsing, cleanup graph and verification`
@@ -13,22 +15,30 @@
   - `a7660d5` `test(m3): add sanitized Microsoft 365 fixtures, CI PII check, integration tests and Office gate`
   - `0f80875` `feat(m3): implement native OOXML engine, magic-byte router and M2 save integration`
   - Base M2 commit: `0c8149f` (`docs: M2 is complete with CI green`).
-- **CI:** last green run is `47208148592` on `8614f8f` (pre-review engine, 2026-12-03). CI has not run on `822d693` or `f90ee2d`.
+- **CI:** last green run is `47208148592` on `8614f8f` (pre-review engine, 2026-12-03). CI has not run on `822d693`, `f90ee2d` or `3ba607b`.
 
 ## State
 - Toolchain: Rust `1.100.1` (`rust-toolchain.toml`), Node.js `v24.16.0`, `cargo-deny 0.22.2`, ExifTool `13.64` (SHA-256 verified in `src-tauri/resources/exiftool/`). Only the .NET 8 runtime is installed locally, not the SDK, so the Open XML SDK validator (`scripts/ooxml-validator/`) runs only in CI.
-- Dependencies: unchanged by both review fixes (`zip =9.9.0` deflate only, `quick-xml =0.42.0`, CI-only `DocumentFormat.OpenXml [3.5.1]`).
-- Verified locally on `f90ee2d` (Windows 11 / NTFS):
+- Dependencies: unchanged by all three review fixes (`zip =9.9.0` deflate only, `quick-xml =0.42.0`, CI-only `DocumentFormat.OpenXml [3.5.1]`).
+- Verified locally on `3ba607b` (Windows 11 / NTFS):
   - `npm run lint` — PASS
   - `npm run build` (`tsc --noEmit` + `vite build`) — PASS
   - `scripts/check-fixture-pii.ps1` — PASS (4 archives, 98 text/XML entries, 0 violations)
   - `cargo fmt --check` — PASS
   - `cargo clippy --all-targets --locked -- -D warnings` — PASS
-  - `cargo test --locked` — **201 passed, 0 failed, 0 ignored**: 147 unit tests in `metaforge_lib` (44 of them OOXML, 1 router), 28 M2 NTFS integration tests, 26 M3 OOXML integration tests
+  - `cargo test --locked` — **207 passed, 0 failed, 0 ignored**: 149 unit tests in `metaforge_lib` (46 of them OOXML, 1 router), 28 M2 NTFS integration tests, 30 M3 OOXML integration tests
   - `cargo deny --locked check` — PASS
   - `cargo run --locked --example ooxml_office_gate -- <dir>` — wrote and passed the pre-replace verification on all 9 gate outputs
-  - The three new integration tests for the second review (percent-encoded ZIP item names, orphan `core.xml`/`app.xml`, the PowerPoint fixture's slide comment link) were also run against the `822d693` engine and fail there, so they test the fixed behaviour.
-- Not run on `f90ee2d`: Open XML SDK validation (CI only), the Microsoft 365 open-check (`scripts/labs/check-ooxml-office.ps1`, drives Word/Excel/PowerPoint), and CI.
+  - The four new integration tests for the third review (ECMA-376 core-properties type, dangling core-properties relationship, relationship files named in another case, both spellings of a part name) were also run against the `f90ee2d` engine and fail there, so they test the fixed behaviour. The same was done for the second review's three new tests against `822d693`.
+- Not run on `3ba607b`: Open XML SDK validation (CI only), the Microsoft 365 open-check (`scripts/labs/check-ooxml-office.ps1`, drives Word/Excel/PowerPoint), and CI.
+
+## What the third review fixes changed (`3ba607b`)
+- **Part names in both spellings:** when the archive holds both `word/styles one.xml` and `word/styles%20one.xml`, pruning overrides and verifying relationships now resolve a name the way discovery does (decoded name first, then the name as written). Before, the override of the used part could be pruned together with the unused leftover, and verification could fail a correct output because the other spelling of a relationship target named the removed leftover.
+- **ECMA-376 1st edition core properties:** the core-properties relationship type of the 1st edition (`.../officeDocument/2006/relationships/metadata/core-properties`, any letter case) is now recognised. Such a `core.xml` is inspected, reported and edited in place; before, it was not inspected at all.
+- **Creating `core.xml` / `app.xml`:** a created part never overwrites an entry that another relationship uses (it gets a free name such as `docProps/core1.xml`), and a relationship of the same kind whose target is missing is replaced instead of kept next to the new one. Fresh Document is now covered by the same tests as Corporate Clean.
+- **Relationship files named in another case:** OPC part names are case-insensitive. The removed relationship ids are now recorded under the real part name, so a clean whose `.rels` is stored as, for example, `word/_rels/Document.xml.rels` removes the comment anchors, note drawings and slide comment links, and verification checks them.
+- **ZIP end record:** the hidden-signature check now looks only where another end record could start. Before, a valid archive could be refused when bytes of the end record itself (for example the central-directory offset) happened to read as a signature where no record could start.
+- **PowerPoint extension lists:** a slide's `<p:extLst>` entries wrapped in `mc:AlternateContent` are handled; only the extension holding the removed comment link is dropped and the rest are kept.
 
 ## What the second review fixes changed (`f90ee2d`)
 - **Percent-encoded ZIP item names:** some packaging libraries store a part named `/word/media/my%20logo.png` under the ZIP item name `word/media/my%20logo.png` rather than `word/media/my logo.png`. Relationship targets are now matched against the decoded name first and then the name as written, and `[Content_Types].xml` part names in both forms. Before, such a part was reported as unused and Corporate Clean deleted it while the relationship to it stayed, and the verifier did not notice. Relationships and overrides of removed parts are now pruned, and checked by verification, in both forms. The router uses the same lookup.
@@ -61,9 +71,10 @@
 - The Microsoft 365 open-check result recorded earlier (9/9 on Office build `16.0.20625`) was produced on the pre-review engine. It is the script's console output and was not stored in the repository. Excel opened the files with alerts off, so a silent repair would not have been reported.
 - The no-op byte-identity checks run on every part of the four checked-in fixtures. They are fixed-input tests; there are no property-based tests yet.
 - The percent-encoded ZIP item name case is tested with a synthetic package; no file from a library that stores encoded names is checked in.
+- The ECMA-376 1st edition core-properties type, both spellings of a part name and the dangling relationship are tested with synthetic packages; relationship files named in another case are tested by renaming entries of the checked-in fixtures. No real file with these traits is checked in.
 
 ## Not verified — do not claim these work
-- The fixed engine (`f90ee2d`) opened in real Word, Excel or PowerPoint, and its outputs under the Open XML SDK validator.
+- The fixed engine (`3ba607b`) opened in real Word, Excel or PowerPoint, and its outputs under the Open XML SDK validator.
 - Real LibreOffice-authored OOXML files (`soffice` not installed locally; non-standard prefixes, date-only/minute W3CDTF and non-1980 ZIP stamps are tested with programmatic packages).
 - Real Excel 365 threaded comments (`xl/threadedComments/*` + `xl/persons/*`); the relationship types are handled, but the checked-in Excel fixture only has a legacy note.
 - Office versions other than desktop Microsoft 365 build `16.0.20625`.
@@ -71,7 +82,7 @@
 - M2 items still unverified: FAT32 / exFAT / network shares, real Controlled Folder Access denial, real OneDrive online-only file, real sync client attributes, and compiling `platform/unix.rs`.
 
 ## Open decisions for the project owner
-1. **Push the review fixes.** `822d693`, `568708f`, `f90ee2d` and this handoff commit are local only. Pushing starts CI, which includes the Open XML SDK validation of the new outputs.
+1. **Push the review fixes.** `822d693`, `568708f`, `f90ee2d`, `a768197`, `3ba607b` and this handoff commit are local only. Pushing starts CI, which includes the Open XML SDK validation of the new outputs.
 2. **Unused files in Fresh Document.** Only Corporate Clean removes files the document does not use. Should Fresh Document remove them too?
 3. **Other named data streams on in-place overwrite.** `ReplaceFileW` keeps every named stream of the original. MetaForge lists them (`carried_streams`) and warns that it did not examine them, but does not remove them. Should Overwrite offer to remove streams other than the download marker?
 4. **A save is refused when the crash journal cannot be written** (so no untracked temp file is ever created). Confirm this is the wanted trade-off.
