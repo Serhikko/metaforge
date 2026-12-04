@@ -37,15 +37,18 @@ Inspected files (482), how many carry:
 Saved outputs (440):
    432  qpdf --check exit Some(0)
      8  qpdf --check exit Some(3)
-     0  page count differs from the input
+     8  of the copies with check warnings: qpdf --check on the original reports each of them at least as often (compared here, file names and numbers set aside)
+     0  of the copies with check warnings: a warning the original's check does not report as often, or not compared
+     8  outcomes that say content was already damaged (0 of them with a clean check); 0 copies with check warnings and no such note
+     0  page count differs from the input, or could not be read
      0  output still has a stripped key or trailer /Info, or qpdf could not read it
-  Rendered pages compared: 696
-   696  identical
+  Rendered pages compared: 877 (pages 1, 2 and last; every page, up to 300, of the copies with check warnings)
+   877  identical
      0  files left something in the engine's private folder
 
-Engine peak working set: 55.2 MB (for a 2.2 MB file)
-Slowest file: 9.8 s to inspect and strip (a 3.8 MB file)
-Total time over all files (incl. checks): 651 s
+Engine peak working set: 55.5 MB (for a 2.2 MB file)
+Slowest file: 7.7 s to inspect and strip (a 3.8 MB file)
+Total time over all files (incl. checks): 890 s
 
 Against the plain qpdf run: 440 saved by both; 18 saved by plain qpdf but refused by the engine; 0 saved only by the engine
     13  pdf_damaged: This PDF is damaged, or built in a way MetaForge cannot read exactly, so it was not changed. Saving it again from a PDF program may fix this.

@@ -341,6 +341,8 @@ fn verify_output(
     let failed = |_| AppError::VerificationFailed;
     let checked = qpdf.run(&["--check", output.name()], SMALL_OUTPUT_BYTES)?;
     let mut inherited_damage = false;
+    // `judge` refuses first: errors (exit 2), a failed allocation or another exit code never reach the
+    // comparison with the original.
     if judge(&checked, &[output.name()])
         .map_err(failed)?
         .needs_repair()
@@ -498,8 +500,8 @@ fn read_json(qpdf: &Qpdf, file: &PrivateTempFile) -> Result<(PdfJson, Judgement)
 fn json_error(error: JsonError) -> AppError {
     match error {
         JsonError::TooDeep => AppError::ArchiveLimitExceeded,
-        // qpdf finished and its run was accepted (a stopped run or an output over the cap fails earlier), so
-        // JSON that cannot be parsed comes from the file: qpdf copies some valid PDF numbers, such as
+        // qpdf finished and its run was accepted (a stopped run, a run out of memory or an output over the
+        // cap fails earlier), so JSON that cannot be parsed comes from the file: qpdf copies some valid PDF numbers, such as
         // `+.5`, into its JSON as they are, which is not valid JSON.
         JsonError::Malformed(_) => AppError::PdfDamaged,
         JsonError::Unexpected => AppError::PdfToolFailed,

@@ -7,10 +7,11 @@
 //! happened: the inspection's counts, and the saved output or the error code and message. The worker's
 //! peak memory is the engine's own (qpdf's JSON is parsed in MetaForge's process; qpdf runs separately).
 //!
-//! The driver then checks each output without the engine's help: `qpdf --check`, the page count, the
-//! output's qpdf JSON searched for any `/Metadata`, `/PieceInfo`, `/LastModified` or `/Thumb` key and a
-//! trailer `/Info`, and pages 1, 2 and last of input and output rendered with `pdftoppm` and compared
-//! pixel by pixel. With `--baseline <results.jsonl>` (from a `pdf_corpus_spike` run with qpdf as the
+//! The driver then checks each output without the engine's help: `qpdf --check` (when it reports
+//! warnings, also on the original, and every warning of the copy must be reported for the original at
+//! least as often), the page count, the output's qpdf JSON searched for any `/Metadata`, `/PieceInfo`,
+//! `/LastModified` or `/Thumb` key and a trailer `/Info`, and pages 1, 2 and last of input and output
+//! (every page of a copy with check warnings) rendered with `pdftoppm` and compared pixel by pixel. With `--baseline <results.jsonl>` (from a `pdf_corpus_spike` run with qpdf as the
 //! writer), the summary also lists the files plain qpdf saved but the engine refused, by reason.
 //!
 //! Results go to `<work-dir>/results.jsonl` and `<work-dir>/summary.txt`. Neither holds document text:
@@ -43,6 +44,8 @@ const REPORT_PREFIX: &str = "STRIP_WORKER_REPORT ";
 const WORKER_TIMEOUT: Duration = Duration::from_secs(600);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 const RENDER_DPI: &str = "50";
+/// Pages rendered for a copy saved with `qpdf --check` warnings (all of them, up to this many).
+const MAX_PAGES_RENDERED: u64 = 300;
 const STRIPPED_KEYS: [&str; 4] = ["/Metadata", "/PieceInfo", "/LastModified", "/Thumb"];
 
 // ------------------------------------------------------------------------------------------------
@@ -59,6 +62,9 @@ struct WorkerReport {
     strip: String,
     strip_message: Option<String>,
     warnings: usize,
+    /// Whether the outcome says some content was already damaged in the original (the engine accepted
+    /// `qpdf --check` warnings on the copy because the original's check reports them too).
+    damage_note: bool,
     out_bytes: Option<u64>,
     /// Files the engine left in its private folder (should always be 0).
     private_left: usize,
@@ -217,6 +223,10 @@ fn strip_one(
         Ok(outcome) => {
             report.strip = "ok".to_owned();
             report.warnings = outcome.warnings.len();
+            report.damage_note = outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains("already damaged in the original"));
             fs::rename(&outcome.output_path, output)?;
             report.out_bytes = fs::metadata(output).ok().map(|m| m.len());
         }
@@ -334,6 +344,9 @@ struct FileResult {
     pages_out: Option<u64>,
     /// Stripped keys (with counts) or a trailer `/Info` still found in the output's qpdf JSON.
     leftover_keys: Option<Vec<String>>,
+    /// For an output whose `qpdf --check` exits 3: `inherited` when the original's check reports each of
+    /// its warnings at least as often, `new: ...` with the ones it does not, or why it could not be compared.
+    check_vs_original: Option<String>,
     raster: Vec<PageCheck>,
     seconds: f64,
 }
@@ -366,6 +379,70 @@ fn qpdf_check(tools: &Tools, pdf: &Path) -> (Option<i32>, Option<String>) {
         Ok(ran) if ran.timed_out => (None, Some("qpdf timed out".to_owned())),
         Ok(ran) => (ran.code, qpdf_note(&ran, pdf, "<output>")),
         Err(e) => (None, Some(short(&e.to_string()))),
+    }
+}
+
+/// qpdf's warning and error lines about `pdf`, each with the file's path replaced and every run of digits
+/// replaced by `#` (qpdf renumbers objects and moves offsets when it writes), and how often each occurs.
+/// Written for this driver, apart from the engine's own comparison (`only_inherited_warnings`).
+fn check_kinds(ran: &Ran, pdf: &Path) -> BTreeMap<String, usize> {
+    let path = pdf.display().to_string();
+    let mut kinds = BTreeMap::new();
+    for line in ran.stderr.lines().chain(ran.stdout.lines()) {
+        let line = line.trim();
+        if !(line.starts_with("WARNING") || line.starts_with("ERROR")) {
+            continue;
+        }
+        let line = line
+            .replace(&path, "<file>")
+            .replace(&path.replace('\\', "/"), "<file>");
+        let mut kind = String::with_capacity(line.len());
+        let mut in_number = false;
+        for c in line.chars() {
+            if c.is_ascii_digit() {
+                if !in_number {
+                    kind.push('#');
+                }
+                in_number = true;
+            } else {
+                kind.push(c);
+                in_number = false;
+            }
+        }
+        bump(&mut kinds, kind);
+    }
+    kinds
+}
+
+/// Compares `qpdf --check` on a saved copy that has warnings with `qpdf --check` on its original: every
+/// warning of the copy must be reported for the original at least as often.
+fn compare_with_original(tools: &Tools, input: &Path, output: &Path, scratch: &Path) -> String {
+    let check = |pdf: &Path| {
+        run(
+            Command::new(&tools.qpdf).arg("--check").arg(pdf),
+            TOOL_TIMEOUT,
+        )
+    };
+    let (before, after) = match (check(input), check(output)) {
+        (Ok(before), Ok(after)) if !before.timed_out && !after.timed_out => (before, after),
+        _ => return "not-compared: qpdf did not finish".to_owned(),
+    };
+    if !matches!(before.code, Some(0 | 3)) || after.code != Some(3) {
+        return format!(
+            "not-compared: exits {:?} (original) and {:?} (copy)",
+            before.code, after.code
+        );
+    }
+    let original = check_kinds(&before, input);
+    let new: Vec<String> = check_kinds(&after, output)
+        .into_iter()
+        .filter(|(kind, count)| original.get(kind).is_none_or(|seen| count > seen))
+        .map(|(kind, count)| format!("{kind} x{count}"))
+        .collect();
+    if new.is_empty() {
+        "inherited".to_owned()
+    } else {
+        masked(&format!("new: {}", new.join(" | ")), scratch)
     }
 }
 
@@ -531,6 +608,7 @@ fn check_file(index: usize, file: &Path, corpus: &Path, work: &Path, tools: &Too
         pages_in: None,
         pages_out: None,
         leftover_keys: None,
+        check_vs_original: None,
         raster: Vec::new(),
         seconds: 0.0,
     };
@@ -560,7 +638,12 @@ fn check_file(index: usize, file: &Path, corpus: &Path, work: &Path, tools: &Too
             result.worker_status = match (&report, ran.code) {
                 (Some(_), Some(0)) => "ok".to_owned(),
                 (Some(_), code) => format!("reported-then-exit-{code:?}"),
-                (None, code) => format!("crash-exit-{code:?}: {}", short(ran.stderr.trim())),
+                // A panic message names its source file, which for a dependency is under the user
+                // profile (Cargo's registry).
+                (None, code) => format!(
+                    "crash-exit-{code:?}: {}",
+                    masked(ran.stderr.trim(), &scratch)
+                ),
             };
             result.worker = report;
         }
@@ -576,8 +659,16 @@ fn check_file(index: usize, file: &Path, corpus: &Path, work: &Path, tools: &Too
         let _ = fs::create_dir_all(&render_dir);
         let mut sample = BTreeSet::from([1]);
         if let Some(n) = result.pages_in.filter(|&n| n > 0) {
-            sample.insert(n.min(2));
-            sample.insert(n);
+            if result.qpdf_out == Some(3) {
+                // A copy saved with check warnings: every page, up to a limit.
+                sample.extend(1..=n.min(MAX_PAGES_RENDERED));
+            } else {
+                sample.insert(n.min(2));
+                sample.insert(n);
+            }
+        }
+        if result.qpdf_out == Some(3) {
+            result.check_vs_original = Some(compare_with_original(tools, file, &output, &scratch));
         }
         for page in sample {
             result
@@ -750,13 +841,46 @@ fn summarise(
     for (code, n) in &check_codes {
         line(format!("  {n:4}  {code}"));
     }
+    // Copies with check warnings, compared here with `qpdf --check` on their originals.
+    let warned: Vec<&&FileResult> = saved.iter().filter(|r| r.qpdf_out == Some(3)).collect();
+    let inherited = warned
+        .iter()
+        .filter(|r| r.check_vs_original.as_deref() == Some("inherited"))
+        .count();
+    let not_inherited: Vec<String> = warned
+        .iter()
+        .filter(|r| r.check_vs_original.as_deref() != Some("inherited"))
+        .map(|r| format!("{}: {:?}", r.file, r.check_vs_original))
+        .collect();
+    line(format!(
+        "  {inherited:4}  of the copies with check warnings: qpdf --check on the original reports each of them at least as often (compared here, file names and numbers set aside)"
+    ));
+    line(format!(
+        "  {:4}  of the copies with check warnings: a warning the original's check does not report as often, or not compared",
+        not_inherited.len()
+    ));
+    let noted = |note: bool, clean: bool| {
+        saved
+            .iter()
+            .filter(|r| {
+                r.worker.as_ref().is_some_and(|w| w.damage_note == note)
+                    && (r.qpdf_out == Some(0)) == clean
+            })
+            .count()
+    };
+    line(format!(
+        "  {:4}  outcomes that say content was already damaged ({} of them with a clean check); {} copies with check warnings and no such note",
+        noted(true, false) + noted(true, true),
+        noted(true, true),
+        noted(false, false)
+    ));
     let page_mismatch: Vec<&str> = saved
         .iter()
-        .filter(|r| r.pages_in != r.pages_out)
+        .filter(|r| r.pages_in.is_none() || r.pages_in != r.pages_out)
         .map(|r| r.file.as_str())
         .collect();
     line(format!(
-        "  {:4}  page count differs from the input",
+        "  {:4}  page count differs from the input, or could not be read",
         page_mismatch.len()
     ));
     let leftovers: Vec<String> = saved
@@ -782,7 +906,9 @@ fn summarise(
         }
     }
     let sampled: usize = pages.values().sum();
-    line(format!("  Rendered pages compared: {sampled}"));
+    line(format!(
+        "  Rendered pages compared: {sampled} (pages 1, 2 and last; every page, up to {MAX_PAGES_RENDERED}, of the copies with check warnings)"
+    ));
     for (status, n) in &pages {
         line(format!("  {n:4}  {status}"));
     }
@@ -881,6 +1007,10 @@ fn summarise(
             page_mismatch.iter().map(|f| (*f).to_owned()).collect(),
         ),
         ("Stripped keys left", leftovers),
+        (
+            "Copies whose check warnings the original's check does not account for",
+            not_inherited,
+        ),
         ("Pages that are not identical", differing),
     ] {
         let list: Vec<String> = list;

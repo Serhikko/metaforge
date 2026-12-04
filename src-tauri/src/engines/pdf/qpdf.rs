@@ -187,7 +187,14 @@ impl Judgement {
 ///
 /// Exit 2 (errors) is refused outright, as encrypted when qpdf asked for a password. Exits 0 and 3 return
 /// the [`Judgement`]; callers that write refuse any file that [`Judgement::needs_repair`].
+///
+/// A run that ran out of memory is a tool failure whatever its exit code: under the job object's memory
+/// cap qpdf reports a failed allocation as an ordinary warning (it reads the object as null and exits 3)
+/// or as an error (exit 2), so the file would otherwise be called damaged when it is only too large.
 pub(crate) fn judge(ran: &Ran, names: &[&str]) -> Result<Judgement, AppError> {
+    if ran.stderr.lines().any(out_of_memory) {
+        return Err(AppError::PdfToolFailed);
+    }
     match ran.code {
         0 | 3 => {}
         2 if ran
@@ -221,6 +228,14 @@ pub(crate) fn judge(ran: &Ran, names: &[&str]) -> Result<Judgement, AppError> {
         judgement.refused_warnings = 1;
     }
     Ok(judgement)
+}
+
+/// Whether a qpdf message says an allocation failed: the text of `std::bad_alloc` (MSVC's "bad allocation"),
+/// after "qpdf: " or after a warning's location ("...: treating object as null because of error during
+/// parsing: bad allocation", "error decoding stream data for object 4 0: bad allocation").
+fn out_of_memory(line: &str) -> bool {
+    let line = line.trim_end();
+    line.ends_with(": bad allocation") || line.contains("std::bad_alloc")
 }
 
 /// Whether a qpdf message is one of the structural slips that qpdf itself calls harmless or common and
@@ -312,7 +327,7 @@ pub(crate) fn only_inherited_warnings(
 
 /// The lines of a run other than harmless warnings and the closing summary, each with the file's name
 /// replaced and every run of digits replaced by `#`, and how often each occurs; `None` when qpdf rebuilt the
-/// cross-reference table.
+/// cross-reference table or ran out of memory (a check that did not read everything).
 fn warning_kinds(ran: &Ran, name: &str) -> Option<BTreeMap<String, usize>> {
     let mut kinds = BTreeMap::new();
     for line in ran.stderr.lines().map(str::trim_end) {
@@ -322,7 +337,7 @@ fn warning_kinds(ran: &Ran, name: &str) -> Option<BTreeMap<String, usize>> {
         {
             continue;
         }
-        if line.contains(RECONSTRUCTS) {
+        if line.contains(RECONSTRUCTS) || out_of_memory(line) {
             return None;
         }
         let mut kind = String::with_capacity(line.len());
@@ -436,6 +451,21 @@ mod tests {
         assert!(judged.reconstructed);
         assert_eq!(judged.refused_warnings, 2);
 
+        // A failed allocation (qpdf under the memory cap) is a tool failure, not damage, in both forms seen
+        // with qpdf 12.4.2.
+        let nulled = format!(
+            "WARNING: {NAME} (object 6 0, offset 15945252): treating object as null because of error during parsing: bad allocation\n{}\n",
+            SUCCEEDED_WITH_WARNINGS[1]
+        );
+        assert_eq!(
+            judge(&ran(3, &nulled), &[NAME]),
+            Err(AppError::PdfToolFailed)
+        );
+        assert_eq!(
+            judge(&ran(2, "qpdf: bad allocation\n"), &[NAME]),
+            Err(AppError::PdfToolFailed)
+        );
+
         // Exit 3 without a single message is not trusted.
         assert!(judge(&ran(3, ""), &[NAME]).unwrap().needs_repair());
         // A line qpdf does not normally print counts against the file.
@@ -520,5 +550,25 @@ mod tests {
         assert!(!only_inherited_warnings(&cut, OUT, &original, NAME));
         assert!(!only_inherited_warnings(&ran(3, ""), OUT, &original, NAME));
         assert!(!only_inherited_warnings(&copy, OUT, &ran(0, ""), NAME));
+
+        // The same messages with the wrong exit code, on either side, or an original whose messages were
+        // cut off or whose check ran out of memory.
+        let mut errors = copy.clone();
+        errors.code = 2;
+        assert!(!only_inherited_warnings(&errors, OUT, &original, NAME));
+        let mut original_errors = original.clone();
+        original_errors.code = 2;
+        assert!(!only_inherited_warnings(&copy, OUT, &original_errors, NAME));
+        let mut original_cut = original.clone();
+        original_cut.stderr_truncated = true;
+        assert!(!only_inherited_warnings(&copy, OUT, &original_cut, NAME));
+        let mut original_oom = original.clone();
+        original_oom.stderr.insert_str(
+            0,
+            &format!(
+                "WARNING: {NAME} (offset 5): error decoding stream data for object 9 0: bad allocation\n"
+            ),
+        );
+        assert!(!only_inherited_warnings(&copy, OUT, &original_oom, NAME));
     }
 }
