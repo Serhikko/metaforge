@@ -40,7 +40,7 @@ use crate::safety::replace::{
 use crate::safety::staging::{PrivateTempFile, StagedFile, StagingJournal, check_free_space};
 use json::{JsonError, Node, PdfJson, PdfObject, is_reference, update_document};
 pub use qpdf::Qpdf;
-use qpdf::{Judgement, judge};
+use qpdf::{Judgement, judge, only_inherited_warnings};
 
 /// Largest PDF the engine opens: the v1 cap proposed after the M4 spike (largest file tested 124.6 MB,
 /// qpdf peak memory 25.7 MB on it). Pending the project owner's confirmation (PLAN M4 checklist).
@@ -312,29 +312,45 @@ fn strip_private(
     let second_id = random_id()?;
     replace_second_id(output.path(), &first_id, &second_id)?;
 
-    let kept = verify_output(qpdf, &output, &doc, [&first_id, &second_id])?;
+    let verified = verify_output(qpdf, input, &output, &doc, [&first_id, &second_id])?;
     Ok(Stripped {
         output,
-        notes: strip_notes(&findings, &kept),
+        notes: strip_notes(&findings, &verified),
     })
 }
 
-/// Checks a Strip output before anything is written beside the original: qpdf finds no problem in it, it
-/// has the same number of pages, no `/Info`, exactly the new `/ID`, none of [`STRIPPED_KEYS`], and an
-/// Adobe extension level as it was. Returns what the output still carries.
+/// What [`verify_output`] found in a checked output.
+struct Verified {
+    /// What the output still carries.
+    kept: Findings,
+    /// `qpdf --check` reported problems in content the save copied unchanged, which it reports for the
+    /// original too ([`only_inherited_warnings`]).
+    inherited_damage: bool,
+}
+
+/// Checks a Strip output before anything is written beside the original: qpdf finds no problem in it that
+/// it does not also find in the original, it has the same number of pages, no `/Info`, exactly the new
+/// `/ID`, none of [`STRIPPED_KEYS`], and an Adobe extension level as it was.
 fn verify_output(
     qpdf: &Qpdf,
+    input: &PrivateTempFile,
     output: &PrivateTempFile,
     input_doc: &PdfJson,
     ids: [&str; 2],
-) -> Result<Findings, AppError> {
+) -> Result<Verified, AppError> {
     let failed = |_| AppError::VerificationFailed;
     let checked = qpdf.run(&["--check", output.name()], SMALL_OUTPUT_BYTES)?;
+    let mut inherited_damage = false;
     if judge(&checked, &[output.name()])
         .map_err(failed)?
         .needs_repair()
     {
-        return Err(AppError::VerificationFailed);
+        // The original is checked only now, so a clean output costs no second check.
+        let original = qpdf.run(&["--check", input.name()], SMALL_OUTPUT_BYTES)?;
+        if !only_inherited_warnings(&checked, output.name(), &original, input.name()) {
+            return Err(AppError::VerificationFailed);
+        }
+        inherited_damage = true;
     }
     let (doc, judgement) = read_json(qpdf, output).map_err(failed)?;
     if judgement.needs_repair() || doc.encrypted || doc.page_count != input_doc.page_count {
@@ -368,13 +384,23 @@ fn verify_output(
     if adbe_before.map(|(version, _)| version) != adbe_after.map(|(version, _)| version) {
         return Err(AppError::VerificationFailed);
     }
-    Ok(findings)
+    Ok(Verified {
+        kept: findings,
+        inherited_damage,
+    })
 }
 
 /// Sentences for the user about what Strip left in place or changed beyond metadata: `input` is what the
-/// original carried, `kept` what the cleaned copy still carries.
-fn strip_notes(input: &Findings, kept: &Findings) -> Vec<String> {
+/// original carried, `verified` what the check of the cleaned copy found.
+fn strip_notes(input: &Findings, verified: &Verified) -> Vec<String> {
+    let kept = &verified.kept;
     let mut notes = Vec::new();
+    if verified.inherited_damage {
+        notes.push(
+            "Some content in this PDF (such as a picture or a page's drawing) was already damaged in the original; it was copied unchanged."
+                .to_owned(),
+        );
+    }
     if kept.signed {
         notes
             .push("The digital signature in this PDF is not valid in the cleaned copy.".to_owned());
@@ -472,7 +498,11 @@ fn read_json(qpdf: &Qpdf, file: &PrivateTempFile) -> Result<(PdfJson, Judgement)
 fn json_error(error: JsonError) -> AppError {
     match error {
         JsonError::TooDeep => AppError::ArchiveLimitExceeded,
-        JsonError::Malformed(_) | JsonError::Unexpected => AppError::PdfToolFailed,
+        // qpdf finished and its run was accepted (a stopped run or an output over the cap fails earlier), so
+        // JSON that cannot be parsed comes from the file: qpdf copies some valid PDF numbers, such as
+        // `+.5`, into its JSON as they are, which is not valid JSON.
+        JsonError::Malformed(_) => AppError::PdfDamaged,
+        JsonError::Unexpected => AppError::PdfToolFailed,
     }
 }
 

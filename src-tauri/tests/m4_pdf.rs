@@ -863,3 +863,62 @@ fn long_document_information_is_cut_short_in_reports() {
     let output = fs::read(&outcome.output_path).unwrap();
     assert!(!contains(&output, "Value 99") && !contains(&output, "xxxxxxxx"));
 }
+
+#[test]
+fn strip_saves_files_whose_content_was_already_damaged() {
+    let Some(scratch) = Scratch::new("damaged-content") else {
+        return;
+    };
+    let mut objects = rich_objects();
+    // The picture says its data is compressed, but the data is not: qpdf's check reports this for the
+    // original and for the copy, which keeps the bytes unchanged.
+    objects[6] = objects[6].replace(
+        "/BitsPerComponent 8 /Metadata 8 0 R",
+        "/BitsPerComponent 8 /Filter /FlateDecode /Metadata 8 0 R",
+    );
+    assert!(objects[6].contains("/FlateDecode"));
+    let original = build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R");
+    let path = scratch.write("damaged-picture.pdf", &original);
+    assert!(!scratch.qpdf_check_passes(&path));
+
+    let id = scratch.add(&path);
+    let outcome = scratch.strip(id, false).unwrap();
+    let output = fs::read(&outcome.output_path).unwrap();
+    assert!(!contains(&output, "Jane Example"));
+    assert!(contains(&output, "/FlateDecode"));
+    // The one data byte, unchanged (qpdf writes `endstream` straight after a stream's data).
+    assert!(contains(&output, "/Length 1 >>\nstream\nBendstream"));
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains("already damaged in the original")),
+        "{:?}",
+        outcome.warnings
+    );
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn numbers_qpdf_cannot_describe_are_refused_as_unreadable() {
+    let Some(scratch) = Scratch::new("plus-sign") else {
+        return;
+    };
+    let mut objects = rich_objects();
+    // A real number with a plus sign is valid PDF, but qpdf copies it into its JSON as it is, and `+612.50`
+    // is not valid JSON.
+    objects[2] = objects[2].replace("/MediaBox [0 0 612.50 792]", "/MediaBox [0 0 +612.50 792]");
+    assert!(objects[2].contains("+612.50"));
+    let original = build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R");
+    let path = scratch.write("plus-sign.pdf", &original);
+    assert!(scratch.qpdf_check_passes(&path));
+    assert_eq!(scratch.inspect(&path).unwrap_err(), AppError::PdfDamaged);
+    let id = scratch.add(&path);
+    assert_eq!(
+        scratch.strip(id, false).unwrap_err().error,
+        AppError::PdfDamaged
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(scratch.docs_entries(), ["plus-sign.pdf"]);
+    scratch.assert_private_folder_empty();
+}

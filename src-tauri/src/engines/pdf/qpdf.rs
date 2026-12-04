@@ -15,6 +15,7 @@
 //! [`judge`] then reads qpdf's messages line by line: qpdf repairs damaged files silently where it can,
 //! and the engine must refuse a file rather than write qpdf's guess at it (`docs/M4_PDF_SPIKE.md`).
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -139,7 +140,7 @@ impl Qpdf {
 }
 
 /// What one qpdf run returned.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Ran {
     pub code: i32,
     pub stdout: Vec<u8>,
@@ -274,6 +275,74 @@ fn is_number(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Whether a `qpdf --check` of a saved copy (`output`) reports only problems that the same check of the original
+/// (`input`) also reports, at least as often.
+///
+/// The copy is written with `--stream-data=preserve`, so every stream keeps its bytes: damage inside a stream
+/// (a picture whose data cannot be decoded, a page whose drawing commands are malformed) and parts qpdf
+/// checks but copies unchanged (an unsorted name tree) are reported again for the copy without the copy
+/// having caused them. Lines are compared with the file names, offsets and object numbers taken out,
+/// because qpdf renumbers objects when it writes. Never accepted: a check that did not finish with warnings
+/// (exit other than 3), a rebuilt cross-reference table, messages cut off at the cap, or a warning with no
+/// message (the "exit 3 without any line" case of [`judge`]).
+pub(crate) fn only_inherited_warnings(
+    output: &Ran,
+    output_name: &str,
+    input: &Ran,
+    input_name: &str,
+) -> bool {
+    if output.code != 3
+        || !matches!(input.code, 0 | 3)
+        || output.stderr_truncated
+        || input.stderr_truncated
+    {
+        return false;
+    }
+    let (Some(after), Some(before)) = (
+        warning_kinds(output, output_name),
+        warning_kinds(input, input_name),
+    ) else {
+        return false;
+    };
+    !after.is_empty()
+        && after
+            .iter()
+            .all(|(kind, count)| before.get(kind).is_some_and(|seen| count <= seen))
+}
+
+/// The lines of a run other than harmless warnings and the closing summary, each with the file's name
+/// replaced and every run of digits replaced by `#`, and how often each occurs; `None` when qpdf rebuilt the
+/// cross-reference table.
+fn warning_kinds(ran: &Ran, name: &str) -> Option<BTreeMap<String, usize>> {
+    let mut kinds = BTreeMap::new();
+    for line in ran.stderr.lines().map(str::trim_end) {
+        if line.is_empty()
+            || SUCCEEDED_WITH_WARNINGS.contains(&line)
+            || harmless_warning(line, &[name])
+        {
+            continue;
+        }
+        if line.contains(RECONSTRUCTS) {
+            return None;
+        }
+        let mut kind = String::with_capacity(line.len());
+        let mut in_number = false;
+        for c in line.replace(name, "<file>").chars() {
+            if c.is_ascii_digit() {
+                if !in_number {
+                    kind.push('#');
+                }
+                in_number = true;
+            } else {
+                kind.push(c);
+                in_number = false;
+            }
+        }
+        *kinds.entry(kind).or_insert(0) += 1;
+    }
+    Some(kinds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,5 +444,81 @@ mod tests {
                 .unwrap()
                 .needs_repair()
         );
+    }
+
+    #[test]
+    fn accepts_check_warnings_only_when_the_original_has_them_too() {
+        const OUT: &str = "pdf-output.metaforge.tmp.fedcba9876543210";
+        let summary = SUCCEEDED_WITH_WARNINGS[1];
+        // As seen on the M4 corpus: a picture whose data cannot be decoded, and a page's drawing commands.
+        let original = ran(
+            3,
+            &format!(
+                "WARNING: {NAME} (offset 184415): error decoding stream data for object 11 0: Not a JPEG file\n\
+                 WARNING: {NAME} (offset 184415): stream will be re-processed without filtering to avoid data loss\n\
+                 WARNING: page object 4 0 stream 5 0 (content, offset 309): expected dictionary key but found non-name object; inserting key /QPDFFake1\n\
+                 WARNING: page object 4 0 stream 5 0 (content, offset 1782): expected dictionary key but found non-name object; inserting key /QPDFFake2\n\
+                 WARNING: {NAME}: xref entry for the xref stream itself is missing - a common error handled correctly by qpdf and most other applications\n\
+                 {summary}\n"
+            ),
+        );
+        // The copy: other offsets and object numbers, one fewer content warning, and a harmless line the
+        // original does not have.
+        let copy = ran(
+            3,
+            &format!(
+                "WARNING: {OUT} (offset 99): error decoding stream data for object 7 0: Not a JPEG file\n\
+                 WARNING: {OUT} (offset 99): stream will be re-processed without filtering to avoid data loss\n\
+                 WARNING: page object 2 0 stream 3 0 (content, offset 12): expected dictionary key but found non-name object; inserting key /QPDFFake1\n\
+                 WARNING: {OUT}: reported number of objects (5) is not one plus the highest object number (6)\n\
+                 {summary}\n"
+            ),
+        );
+        assert!(judge(&copy, &[OUT]).unwrap().needs_repair());
+        assert!(only_inherited_warnings(&copy, OUT, &original, NAME));
+
+        // A problem the original does not have, or has less often, is the copy's own.
+        let new_kind = ran(
+            3,
+            &format!("WARNING: {OUT} (offset 99): stream length mismatch\n{summary}\n"),
+        );
+        assert!(!only_inherited_warnings(&new_kind, OUT, &original, NAME));
+        let more_often = ran(
+            3,
+            &format!(
+                "WARNING: page object 2 0 stream 3 0 (content, offset 12): expected dictionary key but found non-name object; inserting key /QPDFFake1\n\
+                 WARNING: page object 2 0 stream 3 0 (content, offset 40): expected dictionary key but found non-name object; inserting key /QPDFFake1\n\
+                 WARNING: page object 2 0 stream 3 0 (content, offset 60): expected dictionary key but found non-name object; inserting key /QPDFFake1\n\
+                 {summary}\n"
+            ),
+        );
+        assert!(!only_inherited_warnings(&more_often, OUT, &original, NAME));
+
+        // Never accepted: errors, a rebuilt table, cut-off messages, a warning with no line, a clean original.
+        let failed = ran(2, &format!("qpdf: {OUT}: unable to find trailer\n"));
+        assert!(!only_inherited_warnings(&failed, OUT, &original, NAME));
+        let rebuilt = ran(
+            3,
+            &format!(
+                "WARNING: {OUT}: Attempting to reconstruct cross-reference table\n{summary}\n"
+            ),
+        );
+        let rebuilt_original = ran(
+            3,
+            &format!(
+                "WARNING: {NAME}: Attempting to reconstruct cross-reference table\n{summary}\n"
+            ),
+        );
+        assert!(!only_inherited_warnings(
+            &rebuilt,
+            OUT,
+            &rebuilt_original,
+            NAME
+        ));
+        let mut cut = copy.clone();
+        cut.stderr_truncated = true;
+        assert!(!only_inherited_warnings(&cut, OUT, &original, NAME));
+        assert!(!only_inherited_warnings(&ran(3, ""), OUT, &original, NAME));
+        assert!(!only_inherited_warnings(&copy, OUT, &ran(0, ""), NAME));
     }
 }

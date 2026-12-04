@@ -9,6 +9,7 @@ These scripts reproduce the results marked **[T]** in `docs/PLAN_REVIEW.md` (App
 | `run-office-lab.ps1` | Runs `office-lab.ps1` with a time limit, in case a hidden Office dialog blocks | — | — | — |
 | `check-ooxml-office.ps1` | The M3 Office open-check: builds MetaForge's nine gate outputs (`src-tauri/examples/ooxml_office_gate.rs`), opens each in Word, Excel or PowerPoint and checks its content, and checks that each application refuses four broken copies it would offer to repair | S5 | PowerShell 7+, the Rust toolchain, desktop Microsoft Office | under a minute after the build |
 | `fetch-pdf-corpus.mjs` + `pdf-corpus-manifest.tsv` | Downloads the 500 public PDFs of the M4 corpus spike (pinned commits, SHA-256 checked) into a folder you name; the spike itself is `src-tauri/examples/pdf_corpus_spike.rs`, which runs them through lopdf or qpdf as the writer | M4 (ADR-008) | Node.js 22 or later (it uses `zlib.crc32`; tested with 24), about 345 MB of disk; for the spike also the Rust toolchain, qpdf (`scripts/fetch-qpdf.ps1`) and `pdftoppm` | a few minutes to download; about 2 minutes per spike run |
+| `src-tauri/examples/pdf_strip_corpus.rs` | The M4 regression run: MetaForge's own PDF inspection and Strip (copy mode, through the M2 save pipeline, one worker process per file) over the same corpus, then an independent check of every saved copy (`qpdf --check`, page count, no stripped entry or trailer `/Info` left, pages 1, 2 and last rendered identical to the original), and a comparison with the plain qpdf spike run | M4 (PLAN §5.2) | as the spike, plus a finished qpdf spike run for `--baseline` | 2 to 4 minutes with 6 workers, after a minute of building |
 
 ## Run
 
@@ -48,6 +49,12 @@ pwsh -File scripts/fetch-qpdf.ps1
 cargo run --release --locked --example pdf_corpus_spike -- C:\pdf-corpus\corpus C:\pdf-corpus\work-qpdf --qpdf resources/qpdf/bin/qpdf.exe --pdftoppm C:\msys64\ucrt64\bin\pdftoppm.exe --writer qpdf --writer-arg --stream-data=preserve
 ```
 
+The Strip regression run, also from `src-tauri`, with the qpdf spike run above as the baseline (recorded in `expected-output/pdf-strip-corpus.txt`):
+
+```powershell
+cargo run --release --locked --example pdf_strip_corpus -- C:\pdf-corpus\corpus C:\pdf-corpus\work-strip --qpdf resources/qpdf/bin/qpdf.exe --pdftoppm C:\msys64\ucrt64\bin\pdftoppm.exe --jobs 6 --baseline C:\pdf-corpus\work-qpdf\results.jsonl
+```
+
 The fetch script exits with 0 when every file in the manifest is present with the right SHA-256; `--verify-only` checks without downloading and `--sources a,b` limits it to some sources. pdftoppm, and the qpdf 12.3.2 used as the checker in the lopdf run, came from MSYS2 (`pacman -S mingw-w64-ucrt-x86_64-qpdf mingw-w64-ucrt-x86_64-poppler`). `scripts/fetch-qpdf.ps1` installs the official qpdf 12.4.2 Windows build into the gitignored `src-tauri/resources/qpdf/` after checking its pinned SHA-256, and does nothing when that version is already there. The spike prints the summary to standard output and also writes `work/summary.txt` and `work/results.jsonl`; progress goes to the error stream.
 
 ## What the scripts touch
@@ -57,11 +64,11 @@ The fetch script exits with 0 when every file in the manifest is present with th
 - The output contains no names, paths or account ids: only header fields, element names, yes/no facts and timestamps.
 - If the Office lab is cut short, a `metaforge-office-lab-*` folder can be left in the temp directory. Its synthetic documents carry your Office user name, so delete it.
 - The Office open-check writes its outputs (made from the checked-in synthetic fixtures) and their broken copies to a new `mf-office-gate-*` folder in the temp directory, opens them through automation with alerts off, and deletes the folder at the end. It also refuses to start while Word, Excel or PowerPoint is open.
-- **The PDF corpus is the exception: it holds third-party documents**, from public test suites and a web crawl, which may contain personal data. The fetch script and the spike write only inside the folders you give them. Never put the PDFs, rendered pages or `results.jsonl` in the repository, never open them with anything but the spike's tools, and delete the folder when the work is done. The spike replaces local paths in the qpdf messages it records with `<input>` / `<output>`.
+- **The PDF corpus is the exception: it holds third-party documents**, from public test suites and a web crawl, which may contain personal data. The fetch script, the spike and the Strip run write only inside the folders you give them. Never put the PDFs, the cleaned copies, rendered pages or `results.jsonl` in the repository, never open them with anything but the spike's tools, and delete the folder when the work is done. The spike replaces local paths in the qpdf messages it records with `<input>` / `<output>`.
 
 ## Reading the output
 
-`expected-output/` holds recorded runs on Windows 11 build 26300 with Microsoft 365 build 16.0.20625: the NTFS and Office labs from 2026-12-02, and the Office open-check (`ooxml-office-gate.txt`, standard output only) from 2026-12-04 on commit `da87af5` (engine `3ba607b`). `pdf-corpus-spike.txt` is the PDF spike's summary from 2026-12-04 with lopdf 0.47.0 as the writer (checker qpdf 12.3.2 from MSYS2, pdftoppm 26.08.0), and `pdf-corpus-spike-qpdf.txt` the summary of the same day's run with qpdf 12.4.2 as writer and checker (`--writer qpdf --writer-arg --stream-data=preserve`, the command above). A re-run with the same tools gives the same counts; memory and time figures vary slightly.
+`expected-output/` holds recorded runs on Windows 11 build 26300 with Microsoft 365 build 16.0.20625: the NTFS and Office labs from 2026-12-02, and the Office open-check (`ooxml-office-gate.txt`, standard output only) from 2026-12-04 on commit `da87af5` (engine `3ba607b`). `pdf-corpus-spike.txt` is the PDF spike's summary from 2026-12-04 with lopdf 0.47.0 as the writer (checker qpdf 12.3.2 from MSYS2, pdftoppm 26.08.0), and `pdf-corpus-spike-qpdf.txt` the summary of the same day's run with qpdf 12.4.2 as writer and checker (`--writer qpdf --writer-arg --stream-data=preserve`, the command above). `pdf-strip-corpus.txt` is the Strip regression run's summary from 2026-12-04 (the command above, with that qpdf run as the baseline); the files it lists by name are the ones plain qpdf saved and MetaForge refused. A re-run with the same tools gives the same counts; memory and time figures vary slightly.
 
 In a re-run, the dates and times differ, and so does one generated file name (the PowerPoint comment part). Everything else should match on the same Windows and Office builds. A difference on another build is worth recording: none of these behaviours is guaranteed by documentation.
 
