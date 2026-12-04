@@ -1,5 +1,6 @@
 files: 500
-tools: qpdf at C:/msys64/ucrt64/bin/qpdf.exe, pdftoppm at C:/msys64/ucrt64/bin/pdftoppm.exe, render 50 dpi
+tools: checker qpdf version 12.3.2, renderer pdftoppm version 26.08.0, render 50 dpi
+writer: lopdf 0.47.0
 
 lopdf load: ok 497, error 3, caught panic 0; worker crash 0, timeout 0
 cross-reference repaired on load: offset corrected 2, rebuilt by scanning 14
@@ -16,7 +17,7 @@ encrypted (lopdf or qpdf): 28
     not clean: tika/testPDF_bad_page_303226.pdf [ok] load=ok recovery=Some("Reconstructed") 
     not clean: tika/testPDF_malformedXFA.pdf [ok] load=ok recovery=Some("Reconstructed") 
     not counted: qpdf --check errors on input 7, qpdf did not finish 0
-    qpdf reports errors but lopdf loads it: pdfassoc-safedocs/Dialects/Dialect-DictIsStream.pdf WARNING: <input>, stream object 4 0: Pages tree includes non-dictionary object; ignoring | ERROR: vector::_M_range_check: __n (which is 0) >= this->size() (which is 0) | qpdf: errors detected
+    qpdf --check reports errors but lopdf loads it: pdfassoc-safedocs/Dialects/Dialect-DictIsStream.pdf WARNING: <input>, stream object 4 0: Pages tree includes non-dictionary object; ignoring | ERROR: vector::_M_range_check: __n (which is 0) >= this->size() (which is 0) | qpdf: errors detected
 [2] escaping panics or crashes (worker died without a report): 0 (target 0); panics caught by catch_unwind: 0
 saved: 458; save error 0; skipped encrypted 28, skipped rebuilt cross-reference 11
 [3] qpdf --check errors on outputs: 1 (target 0), of which the input had none: 0; outputs with warnings only: 12; outputs not checked (qpdf failed or timed out): 0
@@ -87,14 +88,14 @@ files whose loaded objects reference an object that is not loaded: 25 (saved 8, 
     missing reference: py-pdf-sample-files/017-unreadable-meta-data/unreadablemetadata.pdf 41 reference(s), save=skipped-reconstructed
     missing reference: verapdf/Isartor test files/PDFA-1b/6.1 File structure/6.1.7 Stream objects/isartor-6-1-7-t02-fail-a.pdf 2 reference(s), save=ok
 with both further refusal rules: saved 449, refused in addition 9; of the saved, output qpdf errors 0, sampled pages differing 5
-[5] peak working set: max 503.7 MB, max growth while handling one file 499.5 MB; growth / file size for the 37 files of 1 MB or more: median 5.8x, 95th percentile 24.7x, max 79.8x
-    growth 499.5 MB (peak 503.7 MB) for 124.6 MB file: cc-main-2021-31/0000333.pdf
-    growth 176.4 MB (peak 180.5 MB) for 2.2 MB file: tika/testPDF_childAttachments.pdf
-    growth 162.6 MB (peak 166.8 MB) for 38.1 MB file: cc-main-2021-31/0000315.pdf
-    growth 120.0 MB (peak 124.7 MB) for 20.9 MB file: cc-main-2021-31/0000521.pdf
-    growth 94.4 MB (peak 98.6 MB) for 3.8 MB file: verapdf/Isartor test files/PDFA-1b/6.1 File structure/6.1.12 Implementation Limits/isartor-6-1-12-t01-fail-a.pdf
+[5] peak working set: max 503.7 MB, max growth while handling one file 499.5 MB; growth while handling one file / file size for the 37 files of 1 MB or more: median 5.8x, 95th percentile 24.7x, max 79.8x
+    growth while handling one file 499.5 MB (peak 503.7 MB) for 124.6 MB file: cc-main-2021-31/0000333.pdf
+    growth while handling one file 176.4 MB (peak 180.7 MB) for 2.2 MB file: tika/testPDF_childAttachments.pdf
+    growth while handling one file 162.7 MB (peak 166.9 MB) for 38.1 MB file: cc-main-2021-31/0000315.pdf
+    growth while handling one file 119.9 MB (peak 124.1 MB) for 20.9 MB file: cc-main-2021-31/0000521.pdf
+    growth while handling one file 94.6 MB (peak 98.8 MB) for 3.8 MB file: verapdf/Isartor test files/PDFA-1b/6.1 File structure/6.1.12 Implementation Limits/isartor-6-1-12-t01-fail-a.pdf
 largest input: 124.6 MB (cc-main-2021-31/0000333.pdf), peak 503.7 MB
-slowest file (all checks): 15.5 s (cc-main-2021-31/0000333.pdf)
+slowest file (all checks): 15.9 s (cc-main-2021-31/0000333.pdf)
 
 by source: files, valid unencrypted (qpdf exit 0), clean load of those, saved, output qpdf errors, sampled pages differing, caught panics, crashes or timeouts
     cc-main-2021-31: 211, 156, 156, 197, 0, 5, 0, 0

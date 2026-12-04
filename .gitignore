@@ -10,6 +10,7 @@ scripts/ooxml-validator/obj/
 
 # Bundled Third-Party Binaries (downloaded locally / in CI, not committed to Git)
 src-tauri/resources/exiftool/
+src-tauri/resources/qpdf/
 src-tauri/binaries/
 
 # OS & Editor Artifacts

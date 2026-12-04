@@ -1,0 +1,71 @@
+files: 500
+tools: checker qpdf version 12.4.2, renderer pdftoppm version 26.08.0, render 50 dpi
+writer: qpdf version 12.4.2 with arguments [--stream-data=preserve]
+
+qpdf write: read ok 494, error 6, qpdf crash 0; worker crash 0, timeout 0
+cross-reference repaired on load: offset corrected 0, rebuilt by scanning 14
+encrypted (lopdf or qpdf): 28
+
+[1] clean qpdf load on valid unencrypted PDFs (qpdf --check exit 0): 367/367 = 100.0% (target >= 98%)
+    also: clean qpdf load on unencrypted PDFs that qpdf passes with warnings (exit 3): 90/98 = 91.8%
+    not clean: cc-main-2021-31/0000900.pdf [ok] load=ok recovery=Some("Reconstructed") 
+    not clean: pdfassoc-pdf-differences/UnknownFilter/UnknownFilter-OutlineObjStm.pdf [ok] load=ok recovery=Some("Reconstructed") 
+    not clean: pdfjs/scan-bad.pdf [ok] load=ok recovery=Some("Reconstructed") 
+    not clean: pdfjs/xref_command_missing.pdf [ok] load=ok recovery=Some("Reconstructed") 
+    not clean: tika/testPDFFileEmbInAnnotation_noContents.pdf [ok] load=ok recovery=Some("Reconstructed") 
+    not clean: tika/testPDF_AdobeIllustrator.pdf [ok] load=ok recovery=Some("Reconstructed") 
+    not clean: tika/testPDF_bad_page_303226.pdf [ok] load=ok recovery=Some("Reconstructed") 
+    not clean: tika/testPDF_malformedXFA.pdf [ok] load=ok recovery=Some("Reconstructed") 
+    not counted: qpdf --check errors on input 7, qpdf did not finish 0
+    qpdf --check reports errors but qpdf loads it: pdfassoc-safedocs/Dialects/Dialect-DictIsStream.pdf WARNING: <input>, stream object 4 0: Pages tree includes non-dictionary object; ignoring | ERROR: file does not contain any pages | qpdf: errors detected
+[2] crashes (worker died without a report, or qpdf ended abnormally): 0 (target 0); timeouts 0; panics caught by catch_unwind in the strict reload: 0
+saved: 458; save error 0; skipped encrypted 28, skipped rebuilt cross-reference 8
+[3] qpdf --check errors on outputs: 1 (target 0), of which the input had none: 0; outputs with warnings only: 11; outputs not checked (qpdf failed or timed out): 0
+    output error: pdfassoc-safedocs/Dialects/Dialect-DictIsStream.pdf (input exit Some(2)) WARNING: <output>, stream object 4 0: Pages tree includes non-dictionary object; ignoring | ERROR: file does not contain any pages | qpdf: errors detected
+    outputs with warnings whose input qpdf passed cleanly: 0
+outputs that lopdf cannot reload in strict mode: 0
+page count changed: 0
+[4] sampled pages rendered and compared: 722; identical 722; differing 0 (target 0); output failed to render where input rendered 0; other render failures 0
+written with qpdf warnings: 20 (qpdf --check on their inputs: exit 0 0, 3 20, 2 0); of these, output qpdf errors 0, sampled pages differing 0
+    only warnings qpdf calls harmless (offset 0, missing xref-stream entry, wrong object count, whitespace after `stream`): 15; other warnings: 5
+    harmless: cc-main-2021-31/0000117.pdf (input check exit Some(3), 2 warning line(s)) WARNING: <input> (xref stream: object 34 0, offset 463): stream keyword followed by carriage return only
+    harmless: cc-main-2021-31/0000160.pdf (input check exit Some(3), 2 warning line(s)) WARNING: <input> (object 6 0): object has offset 0 - a common error handled correctly by qpdf and most other applications
+    harmless: cc-main-2021-31/0000665.pdf (input check exit Some(3), 2 warning line(s)) WARNING: <input> (object 7 0): object has offset 0 - a common error handled correctly by qpdf and most other applications
+    other: cc-main-2021-31/0000840.pdf (input check exit Some(3), 9 warning line(s)) WARNING: <input> (trailer, offset 366483): dictionary has duplicated key /Info; last occurrence overrides earlier ones | WARNING: <input> (trailer, offset 366483): dictionary has duplicated key /Info; last occurrence overrides earlier ones | WARNING: <input> (trailer, offset 366483): dictionary has duplicated key /Info; last occurrence overrides earlier ones
+    harmless: cc-main-2021-31/0000927.pdf (input check exit Some(3), 1 warning line(s)) WARNING: <input>: reported number of objects (62) is not one plus the highest object number (62)
+    other: pdfassoc-pdf-differences/UnknownFilter/UnknownFilter-PageContentStream.pdf (input check exit Some(3), 7 warning line(s)) WARNING: <input> (object 10 0, offset 11001): unexpected > | WARNING: <input> (object 10 0, offset 11004): unknown token while reading object; treating as string | WARNING: <input> (object 10 0, offset 11012): unknown token while reading object; treating as string
+    other: pdfassoc-pdf-differences/UnknownFilter/UnknownFilter-objstm.pdf (input check exit Some(3), 1 warning line(s)) WARNING: <input> (offset 1102): getStreamData called on unfilterable stream
+    other: pdfassoc-safedocs/CompactedSyntax/CompactedPDFSyntaxTest.pdf (input check exit Some(3), 1 warning line(s)) WARNING: <input> (object 2 0, offset 1564): empty object treated as null
+    other: pdfjs/issue1293r.pdf (input check exit Some(3), 3 warning line(s)) WARNING: <input> (object 5 0, offset 362): stream dictionary lacks /Length key | WARNING: <input> (object 5 0, offset 377): attempting to recover stream length | WARNING: <input> (object 5 0, offset 377): recovered stream length: 42
+    harmless: pdfjs/issue14814.pdf (input check exit Some(3), 1 warning line(s)) WARNING: <input>: xref entry for the xref stream itself is missing - a common error handled correctly by qpdf and most other applications
+    harmless: pdfjs/issue3025.pdf (input check exit Some(3), 1 warning line(s)) WARNING: <input>: reported number of objects (8) is not one plus the highest object number (1973)
+    harmless: pdfjs/issue5039.pdf (input check exit Some(3), 1 warning line(s)) WARNING: <input>: reported number of objects (95) is not one plus the highest object number (544)
+    harmless: tika/testAnnotations.pdf (input check exit Some(3), 1 warning line(s)) WARNING: <input> (object 7 0): object has offset 0 - a common error handled correctly by qpdf and most other applications
+    harmless: tika/testContentStreamSpaceGlyphs.pdf (input check exit Some(3), 1 warning line(s)) WARNING: <input>: xref entry for the xref stream itself is missing - a common error handled correctly by qpdf and most other applications
+    harmless: tika/testMicrosoftIRMServices.pdf (input check exit Some(3), 1 warning line(s)) WARNING: <input> (object 41 0): object has offset 0 - a common error handled correctly by qpdf and most other applications
+    harmless: tika/testPDF_deeplyEmbeddedAttachments.pdf (input check exit Some(3), 1 warning line(s)) WARNING: <input>: xref entry for the xref stream itself is missing - a common error handled correctly by qpdf and most other applications
+    harmless: tika/testPDF_diffTitles.pdf (input check exit Some(3), 1 warning line(s)) WARNING: <input>: xref entry for the xref stream itself is missing - a common error handled correctly by qpdf and most other applications
+    harmless: verapdf/Isartor test files/PDFA-1b/6.1 File structure/6.1.7 Stream objects/isartor-6-1-7-t01-fail-a.pdf (input check exit Some(3), 2 warning line(s)) WARNING: <input> (object 11 0, offset 68): stream keyword followed by extraneous whitespace
+    harmless: verapdf/PDF_A-2b/6.1 File structure/6.1.12 Permissions/veraPDF test suite 6-1-12-t01-pass-a.pdf (input check exit Some(3), 1 warning line(s)) WARNING: <input>: xref entry for the xref stream itself is missing - a common error handled correctly by qpdf and most other applications
+    harmless: verapdf/PDF_A-4/6.1 File structure/6.1.11 Permissions/veraPDF test suite 6-1-11-t01-pass-a.pdf (input check exit Some(3), 1 warning line(s)) WARNING: <input>: xref entry for the xref stream itself is missing - a common error handled correctly by qpdf and most other applications
+if every write with warnings were refused: saved 438; of the saved, output qpdf errors 1, outputs with warnings 10, sampled pages differing 0
+if writes with other warnings were refused: saved 453; of the saved, output qpdf errors 1, outputs with warnings 11, sampled pages differing 0
+    and outputs that qpdf --check reports errors in were refused too: saved 452; of the saved, output qpdf errors 0, outputs with warnings 11, sampled pages differing 0
+[5] peak working set of the qpdf process: max 74.8 MB, max qpdf peak 74.8 MB; qpdf peak / file size for the 36 files of 1 MB or more: median 4.2x, 95th percentile 16.6x, max 33.8x
+    qpdf peak 74.8 MB (peak 74.8 MB) for 2.2 MB file: tika/testPDF_childAttachments.pdf
+    qpdf peak 63.6 MB (peak 63.6 MB) for 3.8 MB file: verapdf/Isartor test files/PDFA-1b/6.1 File structure/6.1.12 Implementation Limits/isartor-6-1-12-t01-fail-a.pdf
+    qpdf peak 41.1 MB (peak 41.1 MB) for 20.9 MB file: cc-main-2021-31/0000521.pdf
+    qpdf peak 32.3 MB (peak 32.3 MB) for 4.9 MB file: cc-main-2021-31/0000425.pdf
+    qpdf peak 28.3 MB (peak 28.3 MB) for 9.7 MB file: cc-main-2021-31/0000280.pdf
+largest input: 124.6 MB (cc-main-2021-31/0000333.pdf), peak 25.6 MB
+slowest file (all checks): 14.2 s (cc-main-2021-31/0000333.pdf)
+
+by source: files, valid unencrypted (qpdf exit 0), clean load of those, saved, output qpdf errors, sampled pages differing, caught panics, crashes or timeouts
+    cc-main-2021-31: 211, 156, 156, 196, 0, 0, 0, 0
+    pdf20examples: 7, 7, 7, 7, 0, 0, 0, 0
+    pdfassoc-pdf-differences: 37, 30, 30, 34, 0, 0, 0, 0
+    pdfassoc-safedocs: 26, 17, 17, 21, 1, 0, 0, 0
+    pdfjs: 81, 60, 60, 75, 0, 0, 0, 0
+    py-pdf-sample-files: 41, 38, 38, 39, 0, 0, 0, 0
+    tika: 56, 28, 28, 47, 0, 0, 0, 0
+    verapdf: 41, 31, 31, 39, 0, 0, 0, 0

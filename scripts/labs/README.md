@@ -8,7 +8,7 @@ These scripts reproduce the results marked **[T]** in `docs/PLAN_REVIEW.md` (App
 | `office-lab.ps1` | What Word, Excel and PowerPoint write into the ZIP container and document properties, how the three timestamp layers behave across saves, and which inconsistent packages each application refuses to open | N1–N3, O1, O2, O5, O6, O8, O9, T2, S5, A.3–A.6 | PowerShell 7+, desktop Microsoft Office | about a minute |
 | `run-office-lab.ps1` | Runs `office-lab.ps1` with a time limit, in case a hidden Office dialog blocks | — | — | — |
 | `check-ooxml-office.ps1` | The M3 Office open-check: builds MetaForge's nine gate outputs (`src-tauri/examples/ooxml_office_gate.rs`), opens each in Word, Excel or PowerPoint and checks its content, and checks that each application refuses four broken copies it would offer to repair | S5 | PowerShell 7+, the Rust toolchain, desktop Microsoft Office | under a minute after the build |
-| `fetch-pdf-corpus.mjs` + `pdf-corpus-manifest.tsv` | Downloads the 500 public PDFs of the M4 corpus spike (pinned commits, SHA-256 checked) into a folder you name; the spike itself is `src-tauri/examples/pdf_corpus_spike.rs` | M4 (ADR-008) | Node.js 22 or later (it uses `zlib.crc32`; tested with 24), about 345 MB of disk; for the spike also the Rust toolchain, `qpdf` and `pdftoppm` | a few minutes to download; about 1.5 minutes for the spike |
+| `fetch-pdf-corpus.mjs` + `pdf-corpus-manifest.tsv` | Downloads the 500 public PDFs of the M4 corpus spike (pinned commits, SHA-256 checked) into a folder you name; the spike itself is `src-tauri/examples/pdf_corpus_spike.rs`, which runs them through lopdf or qpdf as the writer | M4 (ADR-008) | Node.js 22 or later (it uses `zlib.crc32`; tested with 24), about 345 MB of disk; for the spike also the Rust toolchain, qpdf (`scripts/fetch-qpdf.ps1`) and `pdftoppm` | a few minutes to download; about 2 minutes per spike run |
 
 ## Run
 
@@ -38,7 +38,17 @@ node scripts/labs/fetch-pdf-corpus.mjs C:\pdf-corpus
 cargo run --manifest-path src-tauri/Cargo.toml --release --locked --example pdf_corpus_spike -- C:\pdf-corpus\corpus C:\pdf-corpus\work --qpdf C:\msys64\ucrt64\bin\qpdf.exe --pdftoppm C:\msys64\ucrt64\bin\pdftoppm.exe
 ```
 
-The fetch script exits with 0 when every file in the manifest is present with the right SHA-256; `--verify-only` checks without downloading and `--sources a,b` limits it to some sources. qpdf and pdftoppm came from MSYS2 (`pacman -S mingw-w64-ucrt-x86_64-qpdf mingw-w64-ucrt-x86_64-poppler`). The spike prints the summary to standard output and also writes `work/summary.txt` and `work/results.jsonl`; progress goes to the error stream.
+That runs lopdf as the writer, as in the first spike. To have qpdf write the outputs, fetch the pinned qpdf build and add `--writer qpdf`; each `--writer-arg` passes one option to the writing qpdf. This is the configuration recorded in `expected-output/pdf-corpus-spike-qpdf.txt` (run from `src-tauri`, so the relative qpdf path works and no local path reaches the output):
+
+```powershell
+pwsh -File scripts/fetch-qpdf.ps1
+```
+
+```powershell
+cargo run --release --locked --example pdf_corpus_spike -- C:\pdf-corpus\corpus C:\pdf-corpus\work-qpdf --qpdf resources/qpdf/bin/qpdf.exe --pdftoppm C:\msys64\ucrt64\bin\pdftoppm.exe --writer qpdf --writer-arg --stream-data=preserve
+```
+
+The fetch script exits with 0 when every file in the manifest is present with the right SHA-256; `--verify-only` checks without downloading and `--sources a,b` limits it to some sources. pdftoppm, and the qpdf 12.3.2 used as the checker in the lopdf run, came from MSYS2 (`pacman -S mingw-w64-ucrt-x86_64-qpdf mingw-w64-ucrt-x86_64-poppler`). `scripts/fetch-qpdf.ps1` installs the official qpdf 12.4.2 Windows build into the gitignored `src-tauri/resources/qpdf/` after checking its pinned SHA-256, and does nothing when that version is already there. The spike prints the summary to standard output and also writes `work/summary.txt` and `work/results.jsonl`; progress goes to the error stream.
 
 ## What the scripts touch
 
@@ -51,7 +61,7 @@ The fetch script exits with 0 when every file in the manifest is present with th
 
 ## Reading the output
 
-`expected-output/` holds recorded runs on Windows 11 build 26300 with Microsoft 365 build 16.0.20625: the NTFS and Office labs from 2026-12-02, and the Office open-check (`ooxml-office-gate.txt`, standard output only) from 2026-12-04 on commit `da87af5` (engine `3ba607b`). `pdf-corpus-spike.txt` is the PDF spike's summary from 2026-12-04 (lopdf 0.47.0, qpdf 12.3.2, pdftoppm 26.08.0); a re-run with the same tools gives the same counts, and memory and time figures vary slightly.
+`expected-output/` holds recorded runs on Windows 11 build 26300 with Microsoft 365 build 16.0.20625: the NTFS and Office labs from 2026-12-02, and the Office open-check (`ooxml-office-gate.txt`, standard output only) from 2026-12-04 on commit `da87af5` (engine `3ba607b`). `pdf-corpus-spike.txt` is the PDF spike's summary from 2026-12-04 with lopdf 0.47.0 as the writer (checker qpdf 12.3.2 from MSYS2, pdftoppm 26.08.0), and `pdf-corpus-spike-qpdf.txt` the summary of the same day's run with qpdf 12.4.2 as writer and checker (`--writer qpdf --writer-arg --stream-data=preserve`, the command above). A re-run with the same tools gives the same counts; memory and time figures vary slightly.
 
 In a re-run, the dates and times differ, and so does one generated file name (the PowerPoint comment part). Everything else should match on the same Windows and Office builds. A difference on another build is worth recording: none of these behaviours is guaranteed by documentation.
 

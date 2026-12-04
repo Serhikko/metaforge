@@ -16,11 +16,19 @@
 //! pixel. Results go to `<work-dir>/results.jsonl` and `<work-dir>/summary.txt`; local paths are
 //! replaced with `<input>` / `<output>` in the qpdf messages they quote.
 //!
+//! With `--writer qpdf`, the worker has qpdf write the output instead (`qpdf [--writer-arg ...] <in>
+//! <out>`, run by the qpdf given with `--writer-qpdf`, or by `--qpdf` when that is not given). It
+//! refuses encrypted files (`qpdf --is-encrypted`) and files whose cross-reference table qpdf had to
+//! rebuild (qpdf says "Attempting to reconstruct cross-reference table"), and it counts an abnormal
+//! qpdf exit as a crash. The memory figures are then those of the qpdf process, and the output is
+//! still reloaded with lopdf in strict mode, as a parser independent of qpdf.
+//!
 //! This is evidence for the lopdf / qpdf decision, not part of the app. The corpus is listed in
 //! `scripts/labs/pdf-corpus-manifest.tsv`, and the findings are in `docs/M4_PDF_SPIKE.md`.
 //!
 //! ```text
 //! cargo run --release --example pdf_corpus_spike -- <corpus-dir> <work-dir> --qpdf <qpdf.exe> --pdftoppm <pdftoppm.exe> [--jobs N]
+//!     [--writer lopdf|qpdf] [--writer-qpdf <qpdf.exe>] [--writer-arg <qpdf option>]...
 //! ```
 
 use std::collections::{BTreeSet, VecDeque};
@@ -41,7 +49,11 @@ type AnyResult<T> = Result<T, Box<dyn Error>>;
 const REPORT_PREFIX: &str = "SPIKE_WORKER_REPORT ";
 const WORKER_TIMEOUT: Duration = Duration::from_secs(180);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Shorter than the worker's limit, so a qpdf write that hangs is reported by the worker.
+const QPDF_WRITE_TIMEOUT: Duration = Duration::from_secs(150);
 const RENDER_DPI: &str = "50";
+/// What qpdf prints when it rebuilds a cross-reference table by scanning the file.
+const QPDF_RECONSTRUCTS: &str = "Attempting to reconstruct cross-reference table";
 
 // ------------------------------------------------------------------------------------------------
 // Worker: one PDF per process
@@ -49,6 +61,14 @@ const RENDER_DPI: &str = "50";
 
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
 struct WorkerReport {
+    /// `lopdf` or `qpdf`: which library wrote the output.
+    writer: String,
+    /// The qpdf writer's exit code and its warning or error lines (local paths replaced).
+    writer_exit: Option<i32>,
+    writer_note: Option<String>,
+    /// Every `WARNING:` line of the qpdf write (local paths replaced; at most 60).
+    #[serde(default)]
+    writer_warnings: Vec<String>,
     load: String,
     load_error: Option<String>,
     encrypted: bool,
@@ -89,8 +109,26 @@ fn millis(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Reloads a written file with lopdf in strict mode and says how that went.
+fn strict_reload(buffer: &[u8]) -> String {
+    let strict = LoadOptions {
+        strict: true,
+        ..LoadOptions::default()
+    };
+    let reloaded = catch_unwind(AssertUnwindSafe(|| {
+        Document::load_mem_with_options(buffer, strict)
+    }));
+    match reloaded {
+        Err(payload) => format!("panic: {}", panic_text(payload.as_ref())),
+        Ok(Err(e)) => format!("error: {}", short(&e.to_string())),
+        Ok(Ok(again)) if again.xref_recovery.is_some() => "ok-with-recovery".to_owned(),
+        Ok(Ok(_)) => "ok".to_owned(),
+    }
+}
+
 fn run_worker(input: &Path, output: &Path) -> WorkerReport {
     let mut report = WorkerReport {
+        writer: "lopdf".to_owned(),
         save: "skipped".to_owned(),
         ..WorkerReport::default()
     };
@@ -177,19 +215,101 @@ fn run_worker(input: &Path, output: &Path) -> WorkerReport {
                     report.save_error = Some(short(&e.to_string()));
                 }
             }
-            let strict = LoadOptions {
-                strict: true,
-                ..LoadOptions::default()
-            };
-            let reloaded = catch_unwind(AssertUnwindSafe(|| {
-                Document::load_mem_with_options(&buffer, strict)
-            }));
-            report.reload_strict = Some(match reloaded {
-                Err(payload) => format!("panic: {}", panic_text(payload.as_ref())),
-                Ok(Err(e)) => format!("error: {}", short(&e.to_string())),
-                Ok(Ok(again)) if again.xref_recovery.is_some() => "ok-with-recovery".to_owned(),
-                Ok(Ok(_)) => "ok".to_owned(),
-            });
+            report.reload_strict = Some(strict_reload(&buffer));
+        }
+    }
+    report
+}
+
+/// The qpdf writer. Refuses encrypted files and files whose cross-reference table qpdf had to
+/// rebuild, as ADR-008 does for lopdf, and keeps every other file qpdf writes (with or without
+/// warnings; the summary shows what refusing those with warnings would change). The memory figures
+/// are those of the qpdf process that writes the file.
+fn run_qpdf_worker(input: &Path, output: &Path, qpdf: &Path, extra: &[String]) -> WorkerReport {
+    let mut report = WorkerReport {
+        writer: "qpdf".to_owned(),
+        save: "skipped".to_owned(),
+        ..WorkerReport::default()
+    };
+    let labels = [(input, "<input>"), (output, "<output>")];
+
+    // `--is-encrypted` exits with 0 for an encrypted file and 2 otherwise.
+    let started = Instant::now();
+    let encrypted = run(
+        Command::new(qpdf).arg("--is-encrypted").arg(input),
+        TOOL_TIMEOUT,
+    );
+    report.load_ms = millis(started);
+    if let Ok(ran) = &encrypted
+        && ran.code == Some(0)
+    {
+        report.load = "ok".to_owned();
+        report.encrypted = true;
+        report.save = "skipped-encrypted".to_owned();
+        return report;
+    }
+
+    let started = Instant::now();
+    let written = run(
+        Command::new(qpdf).args(extra).arg(input).arg(output),
+        QPDF_WRITE_TIMEOUT,
+    );
+    report.save_ms = millis(started);
+    let ran = match written {
+        Ok(ran) => ran,
+        Err(e) => {
+            report.load = "error".to_owned();
+            report.load_error = Some(short(&e.to_string()));
+            return report;
+        }
+    };
+    report.peak_working_set = ran.peak_working_set;
+    report.peak_private = ran.peak_private;
+    report.writer_exit = ran.code;
+    report.writer_note = qpdf_note(&ran, &labels);
+    report.writer_warnings = warning_lines(&ran, &labels);
+    if ran.stdout.contains(QPDF_RECONSTRUCTS) || ran.stderr.contains(QPDF_RECONSTRUCTS) {
+        report.xref_recovery = Some("Reconstructed".to_owned());
+    }
+    let refuse = |report: &mut WorkerReport, save: &str| {
+        let _ = fs::remove_file(output);
+        report.save = save.to_owned();
+    };
+    if ran.timed_out {
+        report.load = "timeout".to_owned();
+        report.save_error = Some("qpdf timed out".to_owned());
+        refuse(&mut report, "error");
+        return report;
+    }
+    match ran.code {
+        Some(0 | 3) if report.xref_recovery.is_some() => {
+            report.load = "ok".to_owned();
+            refuse(&mut report, "skipped-reconstructed");
+            return report;
+        }
+        Some(0 | 3) => report.load = "ok".to_owned(),
+        Some(2) => {
+            report.load = "error".to_owned();
+            report.load_error = report.writer_note.clone();
+            refuse(&mut report, "skipped");
+            return report;
+        }
+        other => {
+            report.load = "crash".to_owned();
+            report.load_error = Some(format!("qpdf ended with exit code {other:?}"));
+            refuse(&mut report, "skipped");
+            return report;
+        }
+    }
+    match fs::read(output) {
+        Ok(buffer) => {
+            report.out_bytes = Some(buffer.len() as u64);
+            report.save = "ok".to_owned();
+            report.reload_strict = Some(strict_reload(&buffer));
+        }
+        Err(e) => {
+            report.save = "write-error".to_owned();
+            report.save_error = Some(short(&e.to_string()));
         }
     }
     report
@@ -298,6 +418,38 @@ fn peak_memory() -> (Option<u64>, Option<u64>) {
     (None, None)
 }
 
+/// Peak working set and peak private bytes of a child process. The counters cover the process's whole
+/// life and can still be read after it has exited, as long as its handle is open.
+#[cfg(windows)]
+fn child_memory(child: &std::process::Child) -> (Option<u64>, Option<u64>) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+
+    let size = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).unwrap_or(u32::MAX);
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size,
+        ..PROCESS_MEMORY_COUNTERS::default()
+    };
+    // SAFETY: `child` owns its process handle and is borrowed for the whole call, so the handle is
+    // open; `counters` is a writable PROCESS_MEMORY_COUNTERS whose `cb` holds its size.
+    let ok = unsafe { GetProcessMemoryInfo(child.as_raw_handle(), &mut counters, size) };
+    if ok == 0 {
+        (None, None)
+    } else {
+        (
+            Some(counters.PeakWorkingSetSize as u64),
+            Some(counters.PeakPagefileUsage as u64),
+        )
+    }
+}
+
+#[cfg(not(windows))]
+fn child_memory(_child: &std::process::Child) -> (Option<u64>, Option<u64>) {
+    (None, None)
+}
+
 // ------------------------------------------------------------------------------------------------
 // Driver
 // ------------------------------------------------------------------------------------------------
@@ -305,6 +457,20 @@ fn peak_memory() -> (Option<u64>, Option<u64>) {
 struct Tools {
     qpdf: PathBuf,
     pdftoppm: PathBuf,
+    writer: Writer,
+}
+
+/// Which library writes the outputs: `lopdf` in the worker itself, or `qpdf` run by the worker.
+struct Writer {
+    name: String,
+    qpdf: PathBuf,
+    args: Vec<String>,
+}
+
+impl Writer {
+    fn is_lopdf(&self) -> bool {
+        self.name == "lopdf"
+    }
 }
 
 struct Ran {
@@ -312,6 +478,8 @@ struct Ran {
     stdout: String,
     stderr: String,
     timed_out: bool,
+    peak_working_set: Option<u64>,
+    peak_private: Option<u64>,
 }
 
 fn run(command: &mut Command, timeout: Duration) -> AnyResult<Ran> {
@@ -333,8 +501,17 @@ fn run(command: &mut Command, timeout: Duration) -> AnyResult<Ran> {
         buf
     });
     let started = Instant::now();
+    // The peak counters only grow, so the largest value read is the peak; reading them while the
+    // process runs as well as after it exits keeps a figure even if the last read fails.
+    let mut memory = (None, None);
+    let mut measure = |child: &std::process::Child| {
+        let (working_set, private) = child_memory(child);
+        memory = (memory.0.max(working_set), memory.1.max(private));
+    };
     let status = loop {
+        measure(&child);
         if let Some(status) = child.try_wait()? {
+            measure(&child);
             break Some(status);
         }
         if started.elapsed() > timeout {
@@ -351,6 +528,8 @@ fn run(command: &mut Command, timeout: Duration) -> AnyResult<Ran> {
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
         timed_out: status.is_none(),
+        peak_working_set: memory.0,
+        peak_private: memory.1,
     })
 }
 
@@ -380,25 +559,88 @@ struct FileResult {
     seconds: f64,
 }
 
-/// The first three warning or error lines of a qpdf run, with the file's path (which qpdf repeats in
-/// its messages) replaced by `label`, so the results hold no local paths.
-fn qpdf_note(ran: &Ran, pdf: &Path, label: &str) -> Option<String> {
+/// The first three warning or error lines of a qpdf run, with each file's path (which qpdf repeats in
+/// its messages) replaced by its label, so the results hold no local paths.
+fn qpdf_note(ran: &Ran, paths: &[(&Path, &str)]) -> Option<String> {
     let lines: Vec<&str> = ran
         .stdout
         .lines()
         .chain(ran.stderr.lines())
         .filter(|l| {
             let lower = l.to_ascii_lowercase();
-            lower.contains("error") || lower.contains("warning")
+            // `qpdf --check` ends a clean report with these two lines.
+            (lower.contains("error") || lower.contains("warning"))
+                && !lower.starts_with("no syntax or stream encoding errors found")
+                && !lower.starts_with("errors that qpdf cannot detect")
         })
         .take(3)
         .collect();
     if lines.is_empty() {
-        None
+        return None;
+    }
+    let mut text = lines.join(" | ");
+    for (path, label) in paths {
+        text = text.replace(&path.display().to_string(), label);
+    }
+    Some(short(&text))
+}
+
+/// Every `WARNING:` line of a qpdf run (at most 60), with local paths replaced by their labels.
+fn warning_lines(ran: &Ran, paths: &[(&Path, &str)]) -> Vec<String> {
+    ran.stdout
+        .lines()
+        .chain(ran.stderr.lines())
+        .filter(|l| l.starts_with("WARNING:"))
+        .take(60)
+        .map(|l| {
+            let mut text = l.to_owned();
+            for (path, label) in paths {
+                text = text.replace(&path.display().to_string(), label);
+            }
+            short(&text)
+        })
+        .collect()
+}
+
+/// Whether a qpdf warning is one of the structural slips that qpdf itself calls harmless and that
+/// leave every object's value unchanged: an xref stream without its own entry, an object listed at
+/// offset 0, a wrong object count in the trailer, or odd whitespace after the `stream` keyword.
+/// Anything else (a guessed stream length, a duplicated key, an emptied stream, a token read as a
+/// string, a rebuilt cross-reference table...) means qpdf decided what the file says, so the
+/// engine should refuse the file rather than write qpdf's reading of it.
+fn harmless_warning(line: &str) -> bool {
+    // "WARNING: <input>: message" or "WARNING: <input> (location): message"
+    let Some(rest) = line.strip_prefix("WARNING: <input>") else {
+        return false;
+    };
+    let message = if let Some(located) = rest.strip_prefix(" (") {
+        match located.split_once("): ") {
+            Some((_, message)) => message,
+            None => return false,
+        }
+    } else if let Some(message) = rest.strip_prefix(": ") {
+        message
     } else {
-        Some(short(
-            &lines.join(" | ").replace(&pdf.display().to_string(), label),
-        ))
+        return false;
+    };
+    const COMMON: &str = " - a common error handled correctly by qpdf and most other applications";
+    match message {
+        "stream keyword followed by carriage return only"
+        | "stream keyword followed by extraneous whitespace" => true,
+        _ if message == format!("xref entry for the xref stream itself is missing{COMMON}") => true,
+        _ if message == format!("object has offset 0{COMMON}") => true,
+        _ => {
+            // "reported number of objects (N) is not one plus the highest object number (M)"
+            message
+                .strip_prefix("reported number of objects (")
+                .and_then(|m| m.split_once(") is not one plus the highest object number ("))
+                .is_some_and(|(reported, highest)| {
+                    reported.chars().all(|c| c.is_ascii_digit())
+                        && highest
+                            .strip_suffix(')')
+                            .is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_digit()))
+                })
+        }
     }
 }
 
@@ -409,7 +651,7 @@ fn qpdf_check(tools: &Tools, pdf: &Path, label: &str) -> (Option<i32>, Option<St
     ) {
         Ok(ran) if ran.timed_out => (None, Some("qpdf timed out".to_owned())),
         Ok(ran) => {
-            let note = qpdf_note(&ran, pdf, label);
+            let note = qpdf_note(&ran, &[(pdf, label)]);
             (ran.code, note)
         }
         Err(e) => (None, Some(short(&e.to_string()))),
@@ -571,11 +813,20 @@ fn check_file(index: usize, file: &Path, corpus: &Path, work: &Path, tools: &Too
     };
 
     let worker = match std::env::current_exe() {
-        Ok(exe) => run(
-            Command::new(exe).arg("--worker").arg(file).arg(&output),
-            WORKER_TIMEOUT,
-        )
-        .map_err(|e| e.to_string()),
+        Ok(exe) => {
+            let mut command = Command::new(exe);
+            if tools.writer.is_lopdf() {
+                command.arg("--worker").arg(file).arg(&output);
+            } else {
+                command
+                    .arg("--worker-qpdf")
+                    .arg(file)
+                    .arg(&output)
+                    .arg(&tools.writer.qpdf)
+                    .args(&tools.writer.args);
+            }
+            run(&mut command, WORKER_TIMEOUT).map_err(|e| e.to_string())
+        }
         Err(e) => Err(e.to_string()),
     };
     match worker {
@@ -663,12 +914,23 @@ fn summarise(results: &[FileResult], tools: &Tools) -> String {
     }
     let count = |f: &dyn Fn(&FileResult) -> bool| results.iter().filter(|r| f(r)).count();
 
+    let name = tools.writer.name.as_str();
     line(format!("files: {total}"));
+    // Versions rather than paths, so the summary holds no local paths.
     line(format!(
-        "tools: qpdf at {}, pdftoppm at {}, render {RENDER_DPI} dpi",
-        tools.qpdf.display(),
-        tools.pdftoppm.display()
+        "tools: checker {}, renderer {}, render {RENDER_DPI} dpi",
+        tool_version(&tools.qpdf, "--version"),
+        tool_version(&tools.pdftoppm, "-v")
     ));
+    if tools.writer.is_lopdf() {
+        line("writer: lopdf 0.47.0".to_owned());
+    } else {
+        line(format!(
+            "writer: {} with arguments [{}]",
+            tool_version(&tools.writer.qpdf, "--version"),
+            tools.writer.args.join(" ")
+        ));
+    }
     line(String::new());
 
     // Load
@@ -678,12 +940,22 @@ fn summarise(results: &[FileResult], tools: &Tools) -> String {
     let crashed = count(&|r| {
         r.worker_status.starts_with("crash") || r.worker_status.starts_with("reported-then")
     });
-    let timeouts = count(&|r| r.worker_status == "timeout");
+    // A qpdf writer that ends abnormally (an exit code other than 0, 2 or 3) is the counterpart of an
+    // escaping panic.
+    let tool_crashed = count(&|r| worker(r).is_some_and(|w| w.load == "crash"));
+    let timeouts =
+        count(&|r| r.worker_status == "timeout" || worker(r).is_some_and(|w| w.load == "timeout"));
     let encrypted =
         |r: &FileResult| worker(r).is_some_and(|w| w.encrypted) || r.qpdf_encrypted == Some(true);
-    line(format!(
-        "lopdf load: ok {load_ok}, error {load_err}, caught panic {load_panic}; worker crash {crashed}, timeout {timeouts}"
-    ));
+    if tools.writer.is_lopdf() {
+        line(format!(
+            "lopdf load: ok {load_ok}, error {load_err}, caught panic {load_panic}; worker crash {crashed}, timeout {timeouts}"
+        ));
+    } else {
+        line(format!(
+            "qpdf write: read ok {load_ok}, error {load_err}, qpdf crash {tool_crashed}; worker crash {crashed}, timeout {timeouts}"
+        ));
+    }
     let recovered = |r: &FileResult, kind: &str| {
         worker(r).is_some_and(|w| w.xref_recovery.as_deref() == Some(kind))
     };
@@ -709,12 +981,14 @@ fn summarise(results: &[FileResult], tools: &Tools) -> String {
     line(String::new());
     for (label, exit, target) in [
         (
-            "[1] clean lopdf load on valid unencrypted PDFs (qpdf --check exit 0)",
+            format!("[1] clean {name} load on valid unencrypted PDFs (qpdf --check exit 0)"),
             0,
             " (target >= 98%)",
         ),
         (
-            "    also: clean lopdf load on unencrypted PDFs that qpdf passes with warnings (exit 3)",
+            format!(
+                "    also: clean {name} load on unencrypted PDFs that qpdf passes with warnings (exit 3)"
+            ),
             3,
             "",
         ),
@@ -759,7 +1033,7 @@ fn summarise(results: &[FileResult], tools: &Tools) -> String {
         .filter(|r| !encrypted(r) && r.qpdf_in == Some(2) && is_clean(r))
     {
         line(format!(
-            "    qpdf reports errors but lopdf loads it: {} {}",
+            "    qpdf --check reports errors but {name} loads it: {} {}",
             r.file,
             r.qpdf_in_note.clone().unwrap_or_default()
         ));
@@ -775,13 +1049,36 @@ fn summarise(results: &[FileResult], tools: &Tools) -> String {
                     .is_some_and(|x| x.starts_with("panic"))
         })
     });
-    line(format!(
-        "[2] escaping panics or crashes (worker died without a report): {crashed} (target 0); panics caught by catch_unwind: {caught}"
-    ));
+    if tools.writer.is_lopdf() {
+        line(format!(
+            "[2] escaping panics or crashes (worker died without a report): {crashed} (target 0); panics caught by catch_unwind: {caught}"
+        ));
+    } else {
+        line(format!(
+            "[2] crashes (worker died without a report, or qpdf ended abnormally): {} (target 0); timeouts {timeouts}; panics caught by catch_unwind in the strict reload: {caught}",
+            crashed + tool_crashed
+        ));
+    }
     for r in results.iter().filter(|r| {
         r.worker_status.starts_with("crash") || r.worker_status.starts_with("reported-then")
     }) {
         line(format!("    crash: {} [{}]", r.file, r.worker_status));
+    }
+    for r in results
+        .iter()
+        .filter(|r| worker(r).is_some_and(|w| w.load == "crash" || w.load == "timeout"))
+    {
+        if let Some(w) = worker(r) {
+            line(format!(
+                "    qpdf {}: {} {}",
+                w.load,
+                r.file,
+                w.load_error
+                    .clone()
+                    .or(w.save_error.clone())
+                    .unwrap_or_default()
+            ));
+        }
     }
     for r in results.iter().filter(|r| {
         worker(r).is_some_and(|w| {
@@ -929,6 +1226,262 @@ fn summarise(results: &[FileResult], tools: &Tools) -> String {
             r.file, p.page
         ));
     }
+    if tools.writer.is_lopdf() {
+        lopdf_losses(results, &mut line);
+    } else {
+        qpdf_warnings(results, &mut line);
+    }
+
+    // Criterion 5: memory. For lopdf, "growth" is the worker's peak working set minus its working set
+    // before it read the file, so it measures what loading, pruning, saving and reloading cost. For
+    // qpdf, it is the peak working set of the qpdf process that wrote the file.
+    let mut memory: Vec<(u64, u64, u64, &str)> = results
+        .iter()
+        .filter_map(|r| {
+            let w = worker(r)?;
+            let peak = w.peak_working_set?;
+            let growth = peak.saturating_sub(w.baseline_working_set.unwrap_or(0));
+            Some((growth, peak, r.bytes, r.file.as_str()))
+        })
+        .collect();
+    memory.sort_unstable_by_key(|m| std::cmp::Reverse(m.0));
+    let mut ratios: Vec<f64> = memory
+        .iter()
+        .filter(|(_, _, b, _)| *b >= 1024 * 1024)
+        .map(|(g, _, b, _)| *g as f64 / *b as f64)
+        .collect();
+    ratios.sort_unstable_by(|a, b| a.total_cmp(b));
+    let median = ratios.get(ratios.len() / 2).copied().unwrap_or(0.0);
+    let p95 = ratios.get(ratios.len() * 95 / 100).copied().unwrap_or(0.0);
+    let ratio_max = ratios.last().copied().unwrap_or(0.0);
+    let (whose, growth) = if tools.writer.is_lopdf() {
+        ("", "growth while handling one file")
+    } else {
+        (" of the qpdf process", "qpdf peak")
+    };
+    line(format!(
+        "[5] peak working set{whose}: max {:.1} MB, max {growth} {:.1} MB; {growth} / file size for the {} files of 1 MB or more: median {median:.1}x, 95th percentile {p95:.1}x, max {ratio_max:.1}x",
+        memory.iter().map(|m| m.1).max().map_or(0.0, megabytes),
+        memory.first().map_or(0.0, |m| megabytes(m.0)),
+        ratios.len()
+    ));
+    for (g, p, b, f) in memory.iter().take(5) {
+        line(format!(
+            "    {growth} {:.1} MB (peak {:.1} MB) for {:.1} MB file: {f}",
+            megabytes(*g),
+            megabytes(*p),
+            megabytes(*b)
+        ));
+    }
+    let largest = results.iter().max_by_key(|r| r.bytes);
+    if let Some(r) = largest {
+        line(format!(
+            "largest input: {:.1} MB ({}), peak {:.1} MB",
+            megabytes(r.bytes),
+            r.file,
+            worker(r)
+                .and_then(|w| w.peak_working_set)
+                .map_or(0.0, megabytes)
+        ));
+    }
+    let slowest = results
+        .iter()
+        .max_by(|a, b| a.seconds.total_cmp(&b.seconds));
+    if let Some(r) = slowest {
+        line(format!(
+            "slowest file (all checks): {:.1} s ({})",
+            r.seconds, r.file
+        ));
+    }
+
+    // Per source: the first folder under the corpus directory.
+    line(String::new());
+    line("by source: files, valid unencrypted (qpdf exit 0), clean load of those, saved, output qpdf errors, sampled pages differing, caught panics, crashes or timeouts".to_owned());
+    let mut sources: Vec<&str> = results.iter().map(|r| source_of(&r.file)).collect();
+    sources.sort_unstable();
+    sources.dedup();
+    for source in sources {
+        let group: Vec<&FileResult> = results
+            .iter()
+            .filter(|r| source_of(&r.file) == source)
+            .collect();
+        let in_group = |f: &dyn Fn(&FileResult) -> bool| group.iter().filter(|r| f(r)).count();
+        let valid = in_group(&|r| !encrypted(r) && r.qpdf_in == Some(0));
+        let clean = in_group(&|r| !encrypted(r) && r.qpdf_in == Some(0) && is_clean(r));
+        let saved = in_group(&|r| worker(r).is_some_and(|w| w.save == "ok"));
+        let out_errors = in_group(&|r| r.qpdf_out == Some(2));
+        let differing: usize = group
+            .iter()
+            .map(|r| {
+                r.raster
+                    .iter()
+                    .filter(|p| p.status == "differs" || p.status == "size-differs")
+                    .count()
+            })
+            .sum();
+        let panics = in_group(&|r| {
+            worker(r).is_some_and(|w| {
+                w.load == "panic"
+                    || w.save == "panic"
+                    || w.reload_strict
+                        .as_deref()
+                        .is_some_and(|x| x.starts_with("panic"))
+            })
+        });
+        let died = in_group(&|r| {
+            r.worker_status != "ok"
+                || worker(r).is_some_and(|w| w.load == "crash" || w.load == "timeout")
+        });
+        line(format!(
+            "    {source}: {}, {valid}, {clean}, {saved}, {out_errors}, {differing}, {panics}, {died}",
+            group.len()
+        ));
+    }
+    s
+}
+
+/// The first line a tool prints for its version option (qpdf prints it to standard output, pdftoppm
+/// to the error stream).
+fn tool_version(exe: &Path, flag: &str) -> String {
+    run(Command::new(exe).arg(flag), TOOL_TIMEOUT)
+        .ok()
+        .and_then(|ran| {
+            ran.stdout
+                .lines()
+                .chain(ran.stderr.lines())
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "unknown version".to_owned())
+}
+
+fn differing_pages(r: &FileResult) -> usize {
+    r.raster
+        .iter()
+        .filter(|p| p.status == "differs" || p.status == "size-differs")
+        .count()
+}
+
+/// What qpdf warned about while writing, split into the warnings `harmless_warning` accepts and the
+/// rest, and what each refusal rule would leave.
+fn qpdf_warnings(results: &[FileResult], line: &mut impl FnMut(String)) {
+    let written = |r: &&FileResult| r.worker.as_ref().is_some_and(|w| w.save == "ok");
+    let warnings = |r: &FileResult| -> Vec<String> {
+        r.worker
+            .as_ref()
+            .map(|w| w.writer_warnings.clone())
+            .unwrap_or_default()
+    };
+    let warned: Vec<&FileResult> = results
+        .iter()
+        .filter(written)
+        .filter(|r| r.worker.as_ref().is_some_and(|w| w.writer_exit == Some(3)))
+        .collect();
+    // A write with exit 3 but no WARNING line it could classify counts as "other".
+    let only_harmless = |r: &FileResult| {
+        let lines = warnings(r);
+        !lines.is_empty() && lines.iter().all(|l| harmless_warning(l))
+    };
+    let input_exit = |code: i32| warned.iter().filter(|r| r.qpdf_in == Some(code)).count();
+    line(format!(
+        "written with qpdf warnings: {} (qpdf --check on their inputs: exit 0 {}, 3 {}, 2 {}); of these, output qpdf errors {}, sampled pages differing {}",
+        warned.len(),
+        input_exit(0),
+        input_exit(3),
+        input_exit(2),
+        warned.iter().filter(|r| r.qpdf_out == Some(2)).count(),
+        warned.iter().map(|r| differing_pages(r)).sum::<usize>()
+    ));
+    line(format!(
+        "    only warnings qpdf calls harmless (offset 0, missing xref-stream entry, wrong object count, whitespace after `stream`): {}; other warnings: {}",
+        warned.iter().filter(|r| only_harmless(r)).count(),
+        warned.iter().filter(|r| !only_harmless(r)).count()
+    ));
+    for r in &warned {
+        let lines = warnings(r);
+        let shown: Vec<&String> = if only_harmless(r) {
+            lines.iter().take(1).collect()
+        } else {
+            lines
+                .iter()
+                .filter(|l| !harmless_warning(l))
+                .take(3)
+                .collect()
+        };
+        line(format!(
+            "    {}: {} (input check exit {:?}, {} warning line(s)) {}",
+            if only_harmless(r) {
+                "harmless"
+            } else {
+                "other"
+            },
+            r.file,
+            r.qpdf_in,
+            lines.len(),
+            shown
+                .iter()
+                .map(|l| l.as_str())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        ));
+    }
+    let leaves = |label: &str, kept: &[&FileResult], line: &mut dyn FnMut(String)| {
+        line(format!(
+            "{label}: saved {}; of the saved, output qpdf errors {}, outputs with warnings {}, sampled pages differing {}",
+            kept.len(),
+            kept.iter().filter(|r| r.qpdf_out == Some(2)).count(),
+            kept.iter().filter(|r| r.qpdf_out == Some(3)).count(),
+            kept.iter().map(|r| differing_pages(r)).sum::<usize>()
+        ));
+    };
+    let exit_zero: Vec<&FileResult> = results
+        .iter()
+        .filter(written)
+        .filter(|r| r.worker.as_ref().is_some_and(|w| w.writer_exit == Some(0)))
+        .collect();
+    leaves(
+        "if every write with warnings were refused",
+        &exit_zero,
+        &mut *line,
+    );
+    let allowed: Vec<&FileResult> = results
+        .iter()
+        .filter(written)
+        .filter(|r| {
+            r.worker.as_ref().is_some_and(|w| {
+                w.writer_exit == Some(0) || (w.writer_exit == Some(3) && only_harmless(r))
+            })
+        })
+        .collect();
+    leaves(
+        "if writes with other warnings were refused",
+        &allowed,
+        &mut *line,
+    );
+    // The engine's verification step runs `qpdf --check` on its output; an output it reports errors
+    // in (exit 2) is not saved.
+    let checked: Vec<&FileResult> = allowed
+        .iter()
+        .copied()
+        .filter(|r| r.qpdf_out != Some(2))
+        .collect();
+    leaves(
+        "    and outputs that qpdf --check reports errors in were refused too",
+        &checked,
+        &mut *line,
+    );
+}
+
+/// The lopdf-specific losses the spike found: streams without /Length, objects lopdf did not load,
+/// and references to them, with what two further refusal rules would change.
+fn lopdf_losses(results: &[FileResult], line: &mut impl FnMut(String)) {
+    fn worker(r: &FileResult) -> Option<&WorkerReport> {
+        r.worker.as_ref()
+    }
+    let count = |f: &dyn Fn(&FileResult) -> bool| results.iter().filter(|r| f(r)).count();
+    let encrypted =
+        |r: &FileResult| worker(r).is_some_and(|w| w.encrypted) || r.qpdf_encrypted == Some(true);
     let no_length: Vec<&FileResult> = results
         .iter()
         .filter(|r| worker(r).is_some_and(|w| w.streams_without_length.unwrap_or(0) > 0))
@@ -1023,104 +1576,6 @@ fn summarise(results: &[FileResult], tools: &Tools) -> String {
         kept.iter().filter(|r| r.qpdf_out == Some(2)).count(),
         kept_differing
     ));
-
-    // Criterion 5: memory. "Growth" is the worker's peak working set minus its working set before it
-    // read the file, so it measures what loading, pruning, saving and reloading cost.
-    let mut memory: Vec<(u64, u64, u64, &str)> = results
-        .iter()
-        .filter_map(|r| {
-            let w = worker(r)?;
-            let peak = w.peak_working_set?;
-            let growth = peak.saturating_sub(w.baseline_working_set.unwrap_or(0));
-            Some((growth, peak, r.bytes, r.file.as_str()))
-        })
-        .collect();
-    memory.sort_unstable_by_key(|m| std::cmp::Reverse(m.0));
-    let mut ratios: Vec<f64> = memory
-        .iter()
-        .filter(|(_, _, b, _)| *b >= 1024 * 1024)
-        .map(|(g, _, b, _)| *g as f64 / *b as f64)
-        .collect();
-    ratios.sort_unstable_by(|a, b| a.total_cmp(b));
-    let median = ratios.get(ratios.len() / 2).copied().unwrap_or(0.0);
-    let p95 = ratios.get(ratios.len() * 95 / 100).copied().unwrap_or(0.0);
-    let ratio_max = ratios.last().copied().unwrap_or(0.0);
-    line(format!(
-        "[5] peak working set: max {:.1} MB, max growth while handling one file {:.1} MB; growth / file size for the {} files of 1 MB or more: median {median:.1}x, 95th percentile {p95:.1}x, max {ratio_max:.1}x",
-        memory.iter().map(|m| m.1).max().map_or(0.0, megabytes),
-        memory.first().map_or(0.0, |m| megabytes(m.0)),
-        ratios.len()
-    ));
-    for (g, p, b, f) in memory.iter().take(5) {
-        line(format!(
-            "    growth {:.1} MB (peak {:.1} MB) for {:.1} MB file: {f}",
-            megabytes(*g),
-            megabytes(*p),
-            megabytes(*b)
-        ));
-    }
-    let largest = results.iter().max_by_key(|r| r.bytes);
-    if let Some(r) = largest {
-        line(format!(
-            "largest input: {:.1} MB ({}), peak {:.1} MB",
-            megabytes(r.bytes),
-            r.file,
-            worker(r)
-                .and_then(|w| w.peak_working_set)
-                .map_or(0.0, megabytes)
-        ));
-    }
-    let slowest = results
-        .iter()
-        .max_by(|a, b| a.seconds.total_cmp(&b.seconds));
-    if let Some(r) = slowest {
-        line(format!(
-            "slowest file (all checks): {:.1} s ({})",
-            r.seconds, r.file
-        ));
-    }
-
-    // Per source: the first folder under the corpus directory.
-    line(String::new());
-    line("by source: files, valid unencrypted (qpdf exit 0), clean load of those, saved, output qpdf errors, sampled pages differing, caught panics, crashes or timeouts".to_owned());
-    let mut sources: Vec<&str> = results.iter().map(|r| source_of(&r.file)).collect();
-    sources.sort_unstable();
-    sources.dedup();
-    for source in sources {
-        let group: Vec<&FileResult> = results
-            .iter()
-            .filter(|r| source_of(&r.file) == source)
-            .collect();
-        let in_group = |f: &dyn Fn(&FileResult) -> bool| group.iter().filter(|r| f(r)).count();
-        let valid = in_group(&|r| !encrypted(r) && r.qpdf_in == Some(0));
-        let clean = in_group(&|r| !encrypted(r) && r.qpdf_in == Some(0) && is_clean(r));
-        let saved = in_group(&|r| worker(r).is_some_and(|w| w.save == "ok"));
-        let out_errors = in_group(&|r| r.qpdf_out == Some(2));
-        let differing: usize = group
-            .iter()
-            .map(|r| {
-                r.raster
-                    .iter()
-                    .filter(|p| p.status == "differs" || p.status == "size-differs")
-                    .count()
-            })
-            .sum();
-        let panics = in_group(&|r| {
-            worker(r).is_some_and(|w| {
-                w.load == "panic"
-                    || w.save == "panic"
-                    || w.reload_strict
-                        .as_deref()
-                        .is_some_and(|x| x.starts_with("panic"))
-            })
-        });
-        let died = in_group(&|r| r.worker_status != "ok");
-        line(format!(
-            "    {source}: {}, {valid}, {clean}, {saved}, {out_errors}, {differing}, {panics}, {died}",
-            group.len()
-        ));
-    }
-    s
 }
 
 fn source_of(file: &str) -> &str {
@@ -1134,8 +1589,25 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
+/// Every value given after `name` (for options that can be repeated).
+fn arg_values(args: &[String], name: &str) -> Vec<String> {
+    args.windows(2)
+        .filter(|pair| pair.first().is_some_and(|a| a == name))
+        .filter_map(|pair| pair.get(1).cloned())
+        .collect()
+}
+
 fn main() -> AnyResult<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--worker-qpdf") {
+        let input = PathBuf::from(args.get(2).ok_or("missing input")?);
+        let output = PathBuf::from(args.get(3).ok_or("missing output")?);
+        let qpdf = PathBuf::from(args.get(4).ok_or("missing qpdf")?);
+        let extra = args.get(5..).unwrap_or_default();
+        let report = run_qpdf_worker(&input, &output, &qpdf, extra);
+        println!("{REPORT_PREFIX}{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("--worker") {
         let input = PathBuf::from(args.get(2).ok_or("missing input")?);
         let output = PathBuf::from(args.get(3).ok_or("missing output")?);
@@ -1153,9 +1625,22 @@ fn main() -> AnyResult<()> {
         "usage: pdf_corpus_spike <corpus-dir> <work-dir> --qpdf <exe> --pdftoppm <exe> [--jobs N]",
     )?);
     let work = PathBuf::from(args.get(2).ok_or("missing work dir")?);
+    let qpdf = PathBuf::from(arg_value(&args, "--qpdf").ok_or("missing --qpdf")?);
+    let writer = Writer {
+        name: arg_value(&args, "--writer").unwrap_or_else(|| "lopdf".to_owned()),
+        qpdf: arg_value(&args, "--writer-qpdf").map_or_else(|| qpdf.clone(), PathBuf::from),
+        args: arg_values(&args, "--writer-arg"),
+    };
+    if !matches!(writer.name.as_str(), "lopdf" | "qpdf") {
+        return Err("--writer must be lopdf or qpdf".into());
+    }
+    if writer.is_lopdf() && !writer.args.is_empty() {
+        return Err("--writer-arg only applies to --writer qpdf".into());
+    }
     let tools = Arc::new(Tools {
-        qpdf: PathBuf::from(arg_value(&args, "--qpdf").ok_or("missing --qpdf")?),
+        qpdf,
         pdftoppm: PathBuf::from(arg_value(&args, "--pdftoppm").ok_or("missing --pdftoppm")?),
+        writer,
     });
     let jobs: usize = arg_value(&args, "--jobs")
         .and_then(|j| j.parse().ok())

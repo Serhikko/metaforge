@@ -1,58 +1,61 @@
 # Session Handoff
 
 - **Last updated:** 2026-12-04
-- **Current Milestone:** M4 — PDF Corpus Spike & PDF Engine — **spike run, decision pending.** lopdf `0.47.0` was run over 500 public PDFs (`docs/M4_PDF_SPIKE.md`). It meets the load, panic and memory checks but not the raster check, because it stores real numbers as `f32`. Under ADR-008 this means the writer behind `PdfEngine` switches to bundled qpdf. No engine code exists yet.
-- **Branch:** `main`. `origin/main` is at `be95c10` (M3 complete; CI run `47247288091` green). Two commits are local until the project owner approves a push:
-  - (this commit) `docs(m4): record the lopdf corpus spike results and make the corpus reproducible`
+- **Current Milestone:** M4 — PDF Corpus Spike & PDF Engine — **spike done, writer decided: qpdf.** lopdf `0.47.0` failed the raster criterion (`f32` reals). The project owner confirmed ADR-008's fallback on 2026-12-04, and the same 500 PDFs were run with qpdf 12.4.2 writing the outputs: it meets the criteria with the refusal rules now in PLAN §5.2. No engine code exists yet; the next step is the `PdfEngine` design.
+- **Branch:** `main`. `origin/main` is at `be95c10` (M3 complete; CI run `47247288091` green). Three commits are local until the project owner approves a push:
+  - (this commit) `test(m4): run the PDF corpus with qpdf as the writer and record the decision`
+  - `e1f5fd7` `docs(m4): record the lopdf corpus spike results and make the corpus reproducible`
   - `c633a61` `test(m4): add the PDF corpus spike harness for the lopdf decision`
 - **M3:** complete (2026-12-04); see `docs/PLAN.md` M3 and the git history for the three review rounds. Its open items (LibreOffice fixtures, the "Not verified" list below) are unchanged.
 
 ## State
-- Toolchain: Rust `1.100.1`, Node.js `v24.16.0`, `cargo-deny 0.22.2`, ExifTool `13.64`. New for M4: qpdf `12.3.2` and poppler `pdftoppm` `26.08.0` from MSYS2 UCRT64 (`C:\msys64\ucrt64\bin`), used by the spike only.
-- Dependencies: `lopdf =0.47.0` (`default-features = false`) and the `Win32_System_ProcessStatus` feature of `windows-sys` are **dev-dependencies only**, for the spike example. The app does not use them. `cargo deny` passes with them.
+- Toolchain: Rust `1.100.1`, Node.js `v24.16.0`, `cargo-deny 0.22.2`, ExifTool `13.64`. For M4: the official qpdf `12.4.2` Windows build, installed by `pwsh -File scripts/fetch-qpdf.ps1` into the gitignored `src-tauri/resources/qpdf/` (SHA-256 pinned; re-run it on a fresh clone); qpdf `12.3.2` and poppler `pdftoppm` `26.08.0` from MSYS2 UCRT64 (`C:\msys64\ucrt64\bin`), used by the spike only.
+- Dependencies: `lopdf =0.47.0` (`default-features = false`) and the `Win32_System_ProcessStatus` feature of `windows-sys` are **dev-dependencies only**, for the spike example. The app does not use them.
+- The spike harness has a qpdf-writer mode: `--writer qpdf [--writer-qpdf <qpdf.exe>] [--writer-arg <option>]...`. The worker checks encryption with `qpdf --is-encrypted`, runs `qpdf <options> <in> <out>` with a 150-second limit, measures the qpdf process's peak memory, refuses a write that rebuilt the cross-reference table, records qpdf's warning lines, and reloads the output with lopdf in strict mode. The summary sorts the warnings into qpdf's own "harmless" list and the rest, and shows what each refusal rule would leave.
 - Verified locally on this commit (Windows 11 build 26300):
-  - `npm run lint` — PASS (the new `fetch-pdf-corpus.mjs` is linted too)
-  - `npm run build` — PASS
+  - `npm run lint` — PASS; `npm run build` — PASS
   - `scripts/check-fixture-pii.ps1` — PASS (4 archives, 98 entries, 0 violations)
-  - `cargo fmt --check` — PASS
-  - `cargo clippy --all-targets --locked -- -D warnings` — PASS (includes the spike example)
+  - `cargo fmt --check` — PASS; `cargo clippy --all-targets --locked -- -D warnings` — PASS (includes the spike example)
   - `cargo test --locked` — 207 passed, 0 failed (149 unit, 28 M2, 30 M3)
   - `cargo deny --locked check` — PASS
-  - `node scripts/labs/fetch-pdf-corpus.mjs <dest> --verify-only` — 500/500 files present with the manifest's SHA-256. Earlier the same day, a fresh download of the 289 GitHub files at the pinned commits matched the manifest, and two crawl files fetched again by range request were byte-identical.
-  - `cargo run --release --locked --example pdf_corpus_spike` over the corpus — finished in about 1.5 minutes; its summary is `scripts/labs/expected-output/pdf-corpus-spike.txt`.
+  - `pwsh -File scripts/fetch-qpdf.ps1` — installed qpdf 12.4.2 after the SHA-256 check (292 files, 83.3 MB)
+  - The spike over the corpus: qpdf writer with `--stream-data=preserve` (`scripts/labs/expected-output/pdf-corpus-spike-qpdf.txt`), qpdf writer with default stream handling, and lopdf again with the new summary labels (`pdf-corpus-spike.txt`; same counts as `e1f5fd7`'s run, slowest file 15.9 s instead of 15.5 s)
 
-## What the spike found (details in `docs/M4_PDF_SPIKE.md`)
-- **Criterion 1, clean load:** 365/367 = 99.5% (target ≥ 98%). Met.
-- **Criterion 2, panics:** 0 escaping, 0 caught, 0 crashes or timeouts. Met.
-- **Criterion 3, `qpdf --check` on outputs:** 1 error, on `Dialect-DictIsStream.pdf`, whose input has the same error. Not met as written.
-- **Criterion 4, rasters:** 6 of 723 sampled pages differ. Five are from `f32` rounding of page-box sizes (for example `841.889763779528 → 841.8898`); two controls show the rounding alone reproduces lopdf's output exactly, and a qpdf rewrite does not change the pixels. One is a stream without `/Length` that lopdf cut from 42 bytes to 1. Not met.
-- **Criterion 5, memory:** peak 503.7 MB for a 124.6 MB file; growth per file size median 5.8×, 95th percentile 24.7×, max 79.8×. Recorded; the v1 size cap waits for the writer choice.
-- **Also found:** `prune_objects()` leaves `max_id` alone, so `/Size` is wrong unless reset (fixed in the harness); lopdf can skip an object it cannot parse without an error, and the save then drops references to it (one veraPDF test file lost `/Metadata` and `/Contents`). Two refusal rules (stream without `/Length`; reference to an object not loaded) would remove those losses if lopdf stays in the save path; they cannot catch the `f32` cases.
+## What the qpdf run found (details in `docs/M4_PDF_SPIKE.md`)
+- Configuration recorded: `--stream-data=preserve` (`scripts/labs/expected-output/pdf-corpus-spike-qpdf.txt`); a second run with qpdf's default stream handling gave the same criteria results.
+- **Criterion 1:** 367/367 = 100%. **Criterion 2:** 0 qpdf crashes, 0 worker crashes, 0 timeouts, 0 panics in the lopdf reload. **Criterion 4:** 0 of 722 sampled pages differ, including the four files lopdf changed.
+- **Criterion 3:** 1 output error, the same inherited `Dialect-DictIsStream.pdf` error as in the lopdf run (qpdf writes it with exit 0; only `--check` sees it). Refusing outputs with `--check` errors makes it 0.
+- **Object-graph comparison** of 457 outputs with their inputs (outside the harness): 0 numbers changed, 0 of 26,473 decoded streams differ; 1 catalog XMP stream written decoded; 1 `/Extensions/ADBE/BaseVersion` rewritten (`/1.7` → `/1.5`), which `--min-version=1.7.5` avoids. The default stream handling re-encodes 710 streams in 7 files, so the engine uses `--stream-data=preserve`.
+- **Warnings:** 20 writes printed warnings, all from inputs `--check` also warns about; 15 only harmless ones; 5 others, some of which mean qpdf changed data (for example a stream "treated as empty"). Refusing those 5 and outputs with errors leaves 452 of 458 saved, with 0 errors and 0 differing pages.
+- **Memory:** qpdf peak 74.8 MB at most (lopdf: 503.7 MB); 25.6 MB for the 124.6 MB file. Proposed v1 size cap: 128 MiB (open).
+- **Notes for the engine** (end of `docs/M4_PDF_SPIKE.md`): exit codes and partial outputs, `/ID` (qpdf keeps the first string and derives the second from the time and output path), `--remove-info` keeping `/ModDate`, edits through `--update-from-json` (whole-object replacement, keep `/Size`, `u:`/`b:` strings, exact number text), encryption checks, packaging (separate program in a job object, MSVC runtime DLLs next to `qpdf.exe`, `THIRD-PARTY-NOTICES` list, signature checks on upgrade).
 
 ## Where things are
-- `docs/M4_PDF_SPIKE.md` — the report: results, controls, corpus sources and licences, method, how to reproduce, limits.
-- `src-tauri/examples/pdf_corpus_spike.rs` — the harness (worker process per file, `qpdf --check`, page counts, `pdftoppm` renders, memory).
-- `scripts/labs/fetch-pdf-corpus.mjs` + `scripts/labs/pdf-corpus-manifest.tsv` — download and SHA-256 check of the 500 files at pinned commits; `scripts/labs/README.md` explains both.
+- `docs/M4_PDF_SPIKE.md` — the report: both runs, controls, the object-graph comparison, notes for the engine, corpus sources and licences, method, how to reproduce, limits.
+- `src-tauri/examples/pdf_corpus_spike.rs` — the harness (worker process per file, lopdf or qpdf as writer, `qpdf --check`, page counts, `pdftoppm` renders, memory).
+- `scripts/fetch-qpdf.ps1` — download, SHA-256 check and install of qpdf 12.4.2 into `src-tauri/resources/qpdf/` (gitignored).
+- `scripts/labs/fetch-pdf-corpus.mjs` + `scripts/labs/pdf-corpus-manifest.tsv` — download and SHA-256 check of the 500 files at pinned commits; `scripts/labs/README.md` explains both runs.
 - The corpus itself (third-party documents, 345 MB) is outside the repository, in a `metaforge-pdf-corpus` folder in the project owner's user profile, with the spike's outputs and renders. **Never commit anything from it.** Delete it when M4 no longer needs it; the fetch script can rebuild it.
 
 ## Not verified — do not claim these work
-- Anything about a qpdf writer: the corpus has not been run with qpdf writing the outputs. The only qpdf rewrites tested are the three control files.
-- `/ID` regeneration, `/Info` and XMP edits, Cyrillic/CJK strings, signed and PDF/A handling: these belong to the engine, which does not exist yet.
+- Edits, Strip and `/ID` replacement with qpdf: only tested on synthetic files with qpdf 12.3.2 (and the `/ADBE` case with 12.4.2 on one file). The corpus run was a plain rewrite.
+- `qpdf --check` on the qpdf outputs comes from the same qpdf that wrote them; the independent checks are lopdf's strict reload and poppler's rendering, and the object-graph comparison uses qpdf's own reading.
+- Which MSVC runtime DLLs `qpdf.exe` needs at minimum (the zip ships eight); the exact versions of the libraries linked into `qpdf30.dll`; the GPG and Sigstore signatures of the 12.4.2 checksum file (checked during research only, not by the fetch script).
+- `/Info` and XMP edits, Cyrillic/CJK strings in real files, signed and PDF/A handling: these belong to the engine, which does not exist yet.
 - The ExifTool cross-check for PDFs.
 - Rendering at other resolutions, pages other than 1, 2 and last, and renderers other than poppler.
-- qpdf 12.4.2 or later (PLAN §5.2); only 12.3.2 was used.
 - M3 items still unverified: Word and PowerPoint gate outputs opened by hand; real documents beyond the checked-in fixtures cleaned and opened in Office; other kinds of damage Office may repair quietly; real LibreOffice-authored OOXML; real Excel 365 threaded comments; Office builds other than `16.0.20625`; real Strict, macro-enabled, signed, encrypted or RMS files.
 - M2 items still unverified: FAT32 / exFAT / network shares, real Controlled Folder Access denial, real OneDrive online-only file, real sync client attributes, and compiling `platform/unix.rs`.
 
 ## Open decisions for the project owner
-1. **PDF writer.** ADR-008's fallback applies: qpdf writes, lopdf may still read. The alternative is to amend the raster criterion (ADR-008 and PLAN §5.2) and keep lopdf with the `f32` limit documented. A qpdf writer also needs approval to download a qpdf Windows build (12.4.2 or later, Apache-2.0) to bundle.
-2. **Push** `c633a61` and this commit.
-3. **Unused files in Fresh Document.** Only Corporate Clean removes files the document does not use. Should Fresh Document remove them too?
-4. **Other named data streams on in-place overwrite.** `ReplaceFileW` keeps every named stream of the original. MetaForge lists them and warns, but does not remove them. Should Overwrite offer to remove streams other than the download marker?
-5. **A save is refused when the crash journal cannot be written.** Confirm this is the wanted trade-off.
+1. **Push** `c633a61`, `e1f5fd7` and this commit.
+2. **v1 PDF size cap.** Proposed 128 MiB (the largest file tested is 124.6 MB); confirm or change with the engine design.
+3. **lopdf as a reader.** Whether lopdf stays as a read-only inspector or qpdf's JSON does all reading; decided with the engine design.
+4. **Unused files in Fresh Document.** Only Corporate Clean removes files the document does not use. Should Fresh Document remove them too?
+5. **Other named data streams on in-place overwrite.** `ReplaceFileW` keeps every named stream of the original. MetaForge lists them and warns, but does not remove them. Should Overwrite offer to remove streams other than the download marker?
+6. **A save is refused when the crash journal cannot be written.** Confirm this is the wanted trade-off.
 
 ## Exact Next Step
-1. Get the project owner's decision on the PDF writer (ADR-008; read `docs/M4_PDF_SPIKE.md` first).
-2. If qpdf (the ADR-008 fallback): with approval, download and check a qpdf Windows build of 12.4.2 or later; add a qpdf-writer mode to `pdf_corpus_spike.rs` (full rewrite, no incremental update, with the same checks) and run the corpus again against criteria 3–5; set the v1 PDF size cap from the measured memory; then design `PdfEngine` around it (how edits reach qpdf, regenerating both `/ID` strings on Strip, `THIRD-PARTY-NOTICES`).
-3. If lopdf with an amended criterion: add the `max_id` reset and the two refusal rules to the engine's save path, document the `f32` limit in the README, and start `PdfEngine` on lopdf.
-4. With approval, push `main` and confirm CI is green.
+1. With approval, push `main` and confirm CI is green.
+2. Design `PdfEngine` around the qpdf writer (PLAN §5.2 save rules; "Notes for the engine" in `docs/M4_PDF_SPIKE.md`): the sidecar runner (job object, temp output, exit codes, warning templates), the read path (qpdf JSON with exact number text, or lopdf), Strip and Edit as `--update-from-json` patches, both `/ID` strings replaced on Strip, `/ADBE` kept with `--min-version`, and the size cap.
+3. Bundle qpdf: decide which DLLs ship (check with `dumpbin /dependents`), add the installer resources, and write the `THIRD-PARTY-NOTICES` entries.

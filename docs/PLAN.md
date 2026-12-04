@@ -43,7 +43,7 @@
    - Detect broadly across hidden leak surfaces; remove narrowly with full 4-layer graph cleanup verified against real Microsoft 365 automation.
    - Explicitly defined presets: **Corporate Clean** and **Fresh Document**.
 3. **Native PDF Metadata Engine (ADR-008)**
-   - Pinned `lopdf` behind a `PdfEngine` trait (gated by a time-boxed M4 corpus spike; `qpdf` Apache-2.0 sidecar is test oracle from day one and approved fallback writer if `lopdf` fails exit criteria).
+   - A `PdfEngine` trait whose writer is a bundled `qpdf` 12.4.2 (Apache-2.0) run as a separate program, also the test oracle. Decided 2026-12-04 after the M4 corpus spike, where `lopdf` failed the raster criterion (`docs/M4_PDF_SPIKE.md`).
    - Full rewrite removing unreachable objects, stale trailer keys, `/Info`, `/Metadata`, `/PieceInfo`, thumbnails, and regenerating `/ID` on strip; structural re-parse verification + ExifTool cross-check.
 4. **Universal Media Engine via Bundled ExifTool (ADR-001, ADR-007, ADR-012)**
    - Capability table generated from ExifTool `-listwf` at startup:
@@ -78,7 +78,7 @@
 | Microsoft 365 | Installed (`16.0.20625` x64) | Available for M3 local Office open-check (`scripts/labs/`) |
 | `rustc` / `cargo` | Installed 2026-12-02 (`rustup` 1.29.3 via winget; toolchain `1.100.1` pinned in `rust-toolchain.toml`); MSVC Build Tools 2022 + VS 2026 + Windows SDK 10.0.26100 present | Ready |
 | ExifTool Windows bundle | Fetched 2026-12-02 (13.64, SHA-256 verified) into gitignored `src-tauri/resources/exiftool/` | Re-run `scripts/fetch-exiftool.ps1` on a fresh clone |
-| `qpdf` (dev/CI oracle) | Installed 2026-12-04 for the M4 spike: qpdf `12.3.2` and poppler `pdftoppm` `26.08.0` from MSYS2 UCRT64 (`C:\msys64\ucrt64\bin`) | CI oracle not set up yet; PLAN §5.2 asks for qpdf 12.4.2 or later there |
+| `qpdf` (writer and dev/CI oracle) | qpdf `12.4.2` official Windows build fetched 2026-12-04 by `scripts/fetch-qpdf.ps1` into gitignored `src-tauri/resources/qpdf/` (SHA-256 verified). The first spike run used qpdf `12.3.2` from MSYS2 UCRT64 (`C:\msys64\ucrt64\bin`), which also provides poppler `pdftoppm` `26.08.0` for the raster checks | Re-run `scripts/fetch-qpdf.ps1` on a fresh clone; CI oracle not set up yet |
 
 ---
 
@@ -88,7 +88,7 @@
 metaforge/
 ├── .github/workflows/ci.yml    # windows-latest: fmt, clippy, cargo test, cargo-deny, tsc, build
 ├── LICENSE                     # MIT
-├── THIRD-PARTY-NOTICES         # ExifTool, bundled Perl runtime (and qpdf if adopted)
+├── THIRD-PARTY-NOTICES         # ExifTool, bundled Perl runtime, qpdf (once the PDF engine bundles it)
 ├── rust-toolchain.toml         # Exact pinned Rust channel (≥ 1.99)
 ├── docs/
 │   ├── PLAN.md                 # This locked spec
@@ -122,7 +122,7 @@ metaforge/
         ├── router.rs           # Strict magic-byte + OPC content-type router (rejects PDF+ZIP polyglots)
         ├── engines/
         │   ├── ooxml/          # Strict ZIP pre-validator, rel-type discovery, typed core/app/rels, streaming story filter
-        │   ├── pdf/            # PdfEngine trait + pinned lopdf impl + structural verifier (+ qpdf fallback if triggered)
+        │   ├── pdf/            # PdfEngine trait + qpdf writer (separate program) + structural verifier
         │   ├── exiftool/       # spawn_sidecar(), persistent reader + one-shot writer, catalogue, #[CSTR] encoder
         │   └── timestamps/     # Layer 1/2/3 reader, Windows no-atime open, set_times, precision & explanation rules
         └── safety/
@@ -186,16 +186,20 @@ metaforge/
 | Comments, `people.xml`, `custom.xml`, thumbnails, `rsids`, `docIds`, `absPath`, SharePoint `customXml` | Remove (4-layer cleanup; blocks if tracked changes exist unless overridden) | Leave comments/content untouched; normalise ZIP + remove `rsids`/`docIds` optional toggle |
 
 ### 5.2 Native PDF Engine (`T1`, `P1`–`P6`)
-- **Architecture:** Pinned `lopdf` behind a `PdfEngine` trait; `qpdf` (12.4.2+, Apache-2.0) serves as CI/dev test oracle from day one and is the owner-approved fallback writer if `lopdf` fails the M4 spike.
+- **Architecture:** A `PdfEngine` trait whose writer is a bundled **qpdf 12.4.2** (official Windows MSVC build, Apache-2.0, fetched and SHA-256-checked by `scripts/fetch-qpdf.ps1`), run as a separate program like ExifTool. Decided 2026-12-04: `lopdf` failed the M4 spike's raster criterion (`f32` reals) and the project owner confirmed ADR-008's fallback (`docs/M4_PDF_SPIKE.md`). qpdf is also the CI/dev test oracle (`qpdf --check`). Whether `lopdf` stays as a read-only inspector is part of the engine design. *(Originally: pinned `lopdf` as writer, qpdf as oracle and fallback.)*
 - **M4 Corpus Spike (Gate before engine code, ≤ 1–2 days):**
   - Run load → prune → save over a curated real-world corpus (100–300 diverse PDFs: Word/LibreOffice/LaTeX exports, scanned PDFs, PDF/A, signed, incremental updates, non-ASCII, large files; not committed).
   - **Exit Criteria:** ≥ 98% clean load on valid unencrypted PDFs, 0 escaping panics (behind `catch_unwind`), 0 `qpdf --check` errors on outputs, 0 visual page-raster diffs on sampled/rendered pages, acceptable peak memory (used to set v1 max PDF file-size cap).
   - If `lopdf` passes, ship `lopdf` and document its `f32` real-number precision limitation in README. If it fails, switch writer implementation behind `PdfEngine` to bundled `qpdf` (Apache-2.0, added to `THIRD-PARTY-NOTICES`).
-- **Mandatory Save Rules (Every Edit or Strip):**
-  - Remove stale trailer keys (`Prev`, `XRefStm`), call `prune_objects()`, never use `IncrementalDocument`.
-  - Use `lopdf::Object::string_literal` / `text_string()` & `decode_text_string()` for proper UTF-16BE / PDFDocEncoding (tested with Cyrillic & CJK).
+  - **Outcome (2026-12-04):** `lopdf` failed (6 of 723 sampled pages differ, 5 of them from `f32` rounding); qpdf 12.4.2 as writer met them with the refusal rules below (clean load 367/367, 0 crashes, 0 of 722 sampled pages differ, 0 numbers changed, 0 output `qpdf --check` errors once outputs with errors are refused, qpdf peak memory 74.8 MB at most). The project owner confirmed qpdf as writer the same day. See `docs/M4_PDF_SPIKE.md`.
+- **Mandatory Save Rules (Every Edit or Strip), qpdf writer.** Checked on the spike corpus and in qpdf's documentation and source (`docs/M4_PDF_SPIKE.md`, "Notes for the engine"); the engine's tests re-check them on 12.4.2:
+  - Full rewrite to a temp file (qpdf keeps only objects reachable from the trailer and always writes a single revision; `/Prev` and `/XRefStm` are dropped), with `--stream-data=preserve` so stream bytes are copied unchanged. Delete the temp file on any non-zero exit.
+  - Refuse: encrypted files (`--is-encrypted` exit 0); files whose cross-reference table qpdf rebuilds ("Attempting to reconstruct cross-reference table", or exit 2 under `--suppress-recovery`); any exit 2; any exit 3 with a warning outside the short list qpdf itself calls harmless (offset 0, missing xref-stream entry, wrong object count, whitespace after `stream`); and any output that `qpdf --check` reports errors in.
+  - Make edits with `--update-from-json`, built from qpdf's own JSON of the same file; keep every number's text exactly (never round-trip through `f64`); a replaced trailer must keep `/Size`.
+  - Write text strings as qpdf `u:` values (PDFDocEncoding or UTF-16BE, tested with Cyrillic & CJK); decode `b:` values when reading.
+  - Keep `/Extensions/ADBE` as it was: qpdf rewrites its `/BaseVersion` to the version it writes in the header, so when `/BaseVersion` is newer than the header pass `--min-version=<BaseVersion>.<ExtensionLevel>`.
   - On **Edit:** synchronize `/Info` and regenerate a minimal XMP packet (preserving PDF/A markers with warning).
-  - On **Strip:** remove `/Info`, catalog & per-object `/Metadata`, `/PieceInfo`, page thumbnails, and regenerate both `/ID` strings. Optional toggle to anonymize annotation authors.
+  - On **Strip:** remove `/Info`, catalog & per-object `/Metadata`, `/PieceInfo`, page thumbnails, and regenerate both `/ID` strings. Optional toggle to anonymize annotation authors. With qpdf: remove `/Info` through the trailer (`--remove-info` keeps `/ModDate`; `--remove-metadata` only removes the catalog's `/Metadata`), and set both `/ID` strings to fresh random values (qpdf's default keeps the first string and derives the second from the time and the output path).
   - **Detectors (Coverage Matrix):** `/Info`, `/ID`, catalog & per-object `/Metadata`/XMP history, annotations, `/PieceInfo`, embedded files, thumbnails, embedded JPEG EXIF/XMP (via ExifTool `-ee`), form values, scripts, hidden layers, digital signatures.
 - **Structural Verification (`P1`, replaces raw-byte scan):**
   - Re-parse written PDF and assert: (1) expected `/Info` keys only / absent, (2) no catalog `/Metadata` (report any per-object streams), (3) all objects reachable from trailer, (4) single revision, (5) search decoded strings & decompressed streams for removed values and report by *location* (`metadata structure` vs `page content`), (6) cross-check via ExifTool read-only parse (plus `qpdf --check` in CI).
@@ -266,7 +270,7 @@ metaforge/
 | ACL / Mark-of-the-Web loss on replace (`F1`) | `ReplaceFileW` for in-place overwrite; explicit `Zone.Identifier` carry + finding on Save-as-Copy; hard-link & read-only checks | Automated NTFS integration tests in M2 |
 | `zip` crate DoS / parser-differential bypass (`O3`, `O6`, `O7`) | Exact `zip` pin (`default-features = false`, deflate only), strict central-directory pre-validator, counting-reader byte caps (256 MB/part, 1 GB total), `cargo-deny` in CI | Malformed/duplicate-entry/zip-bomb fixture tests in M3 |
 | Office file corruption after clean (`O1`, `O8`–`O11`) | Relationship-type discovery, 4-layer graph cleanup, tracked-change block, `raw_copy_file` + 1980 stamps, pre-replace CRC invariant check | Microsoft 365 automation open-check + Open XML SDK validator in M3 |
-| PDF metadata surviving scrub (`T1`, `P1`, `P2`) | Full rewrite (`prune_objects()`, drop `Prev`/`XRefStm`, regen `/ID`), structural re-parse verification, ExifTool cross-check | M4 corpus spike + `qpdf --check` + ExifTool cross-check in CI |
+| PDF metadata surviving scrub (`T1`, `P1`, `P2`) | Full rewrite by qpdf (only reachable objects, single revision without `Prev`/`XRefStm`, regen `/ID`), structural re-parse verification, ExifTool cross-check | M4 corpus spike + `qpdf --check` + ExifTool cross-check in CI |
 | Unexpected outbound network / WebView profile leaks (`W8`) | `incognito: true`, wry default flags kept plus `--disable-background-networking --disable-component-update --disable-domain-reliability --no-pings` (M1), CSP `connect-src` limited to IPC, bundled local fonts. Accepted, disclosed exception: WebView2's required diagnostic data (ADR-015) | `scripts/check-network.ps1` (NetLog + TCP/UDP, fails on anything but the ADR-015 connection), `scripts/check-webview.ps1`; config pinned by `security_audit` tests |
 | Un-scrubbed backup files left on disk (`S3`, `F4`) | Session Undo cut from v1; ExifTool writes only to temp (`-overwrite_original`); journal-based start-up temp sweep | Integration tests checking zero leftover `*_original` / `*.tmp` |
 
@@ -313,10 +317,12 @@ metaforge/
     - [x] Open XML SDK validation (`scripts/ooxml-validator/`) re-run on the fixed engine: 9/9 cleaned and edited outputs pass with 0 errors on `d3e2591` (engine `3ba607b`, CI run `47238580261`, 2026-12-04); it needs the .NET SDK, which is only available in CI
     - [x] CI green on GitHub for the review-fix commits (run `47238580261` on `d3e2591`, 2026-12-04: 149 unit + 28 M2 + 30 M3 tests, fixture PII check, Open XML SDK validation)
 - [ ] **M4 — PDF Corpus Spike & PDF Engine**
-  - [ ] Run time-boxed `lopdf` corpus spike (100–300 real-world PDFs) against `qpdf --check`, `catch_unwind`, raster equality, and memory budget; lock `lopdf` vs `qpdf` fallback decision
+  - [x] Run time-boxed `lopdf` corpus spike (100–300 real-world PDFs) against `qpdf --check`, `catch_unwind`, raster equality, and memory budget; lock `lopdf` vs `qpdf` fallback decision
     - [x] Spike run 2026-12-04 over 500 public PDFs (211 from a web crawl, 289 from test suites; `docs/M4_PDF_SPIKE.md`, harness `src-tauri/examples/pdf_corpus_spike.rs`, corpus list `scripts/labs/pdf-corpus-manifest.tsv`): clean load 365/367 = 99.5%, 0 panics, 1 output `qpdf --check` error (copied from an input with the same error), 6 of 723 sampled pages differ (5 from lopdf's `f32` reals, 1 from a stream without `/Length`), peak memory 503.7 MB for a 124.6 MB file. lopdf does not meet the raster criterion, so ADR-008's qpdf fallback applies
-    - [ ] Decision: the project owner confirms the qpdf writer (ADR-008 fallback) or amends the raster criterion to accept lopdf; then the same corpus is run with the chosen writer, and the v1 PDF size cap is set from its memory use
-  - [ ] Implement `PdfEngine` (`/Info` + XMP sync edit, full-rewrite strip with `prune_objects()` & `/ID` regen, Cyrillic/CJK encoding, encrypted/signed/PDF-A handling)
+    - [x] Decision (2026-12-04): the project owner confirmed the qpdf writer (ADR-008 fallback). qpdf 12.4.2 (official Windows build, `scripts/fetch-qpdf.ps1`) re-run on the same corpus with `--stream-data=preserve`: clean load 367/367 = 100%, 0 crashes or timeouts, 1 output `qpdf --check` error (the same inherited one; 0 when outputs with errors are refused), 0 of 722 sampled pages differ, 0 numbers or decoded streams changed in an object-graph comparison of 457 outputs, qpdf peak memory 74.8 MB at most (25.6 MB for the 124.6 MB file); recorded in `scripts/labs/expected-output/pdf-corpus-spike-qpdf.txt`
+  - [ ] Implement `PdfEngine` (qpdf run as a separate program; `/Info` + XMP sync edit, full-rewrite strip & `/ID` regen, Cyrillic/CJK encoding, encrypted/signed/PDF-A handling; save rules in §5.2)
+    - [ ] v1 PDF size cap: proposed 128 MiB (largest file tested 124.6 MB), to be confirmed in the engine design
+    - [ ] Bundle qpdf (fetch script exists; installer packaging, MSVC runtime DLLs, `THIRD-PARTY-NOTICES`)
   - [ ] Implement structural verifier (`P1`) + ExifTool cross-check
   - [ ] **M4 Exit Gate:** Spike exit criteria met (or `qpdf` fallback integrated); zero `qpdf --check` errors; structural + ExifTool cross-check pass on Cyrillic/CJK/incremental/complex fixtures.
 - [ ] **M5 — ExifTool Sidecar Bridge & Media Engine**
