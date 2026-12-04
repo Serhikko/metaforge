@@ -1857,6 +1857,203 @@ fn core_and_app_parts_left_without_a_relationship_are_replaced_not_duplicated() 
     let after = inspect_bytes(&out);
     assert!(find_finding(&after, "ooxml_unreferenced_parts").is_none());
     assert_no_removable_findings(&after);
+
+    // Fresh Document does not remove unused files, so the new parts meet the old entries
+    // directly; they are replaced the same way.
+    let fixed_now = UNIX_EPOCH + Duration::from_secs(1_764_620_077);
+    let fresh = OoxmlEditRequest::fresh_document(OoxmlKind::Docx, fixed_now, false, false).unwrap();
+    let out = rewrite_and_verify(&raw, &fresh);
+    let (names, parts) = read_all_zip_parts(&out);
+    for part in ["docProps/core.xml", "docProps/app.xml"] {
+        assert_eq!(
+            names.iter().filter(|n| n.as_str() == part).count(),
+            1,
+            "{part}"
+        );
+    }
+    let text = |name: &str| String::from_utf8(parts[name].clone()).unwrap();
+    assert!(text("docProps/core.xml").contains("<cp:revision>1</cp:revision>"));
+    let ct_out = text("[Content_Types].xml");
+    assert_eq!(ct_out.matches("/docProps/core.xml").count(), 1);
+    assert_eq!(ct_out.matches("/docProps/app.xml").count(), 1);
+    let root_out = text("_rels/.rels");
+    assert!(root_out.contains("Target=\"docProps/core.xml\""));
+    assert!(root_out.contains("Target=\"docProps/app.xml\""));
+    assert!(find_finding(&inspect_bytes(&out), "ooxml_unreferenced_parts").is_none());
+}
+
+#[test]
+fn core_properties_under_the_ecma_relationship_type_are_found_and_edited_in_place() {
+    let body = "<w:p><w:r><w:t>Body</w:t></w:r></w:p>";
+    let core = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>Quarterly plan</dc:title><dc:creator>Pat Doe</dc:creator><cp:revision>7</cp:revision><dcterms:created xsi:type="dcterms:W3CDTF">2025-06-01T09:00:00Z</dcterms:created></cp:coreProperties>"#;
+    // ECMA-376 1st edition type, spelled with a lower-case "officedocument".
+    let root_rels = rels_xml(&format!(
+        r#"{}<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officedocument/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>{}"#,
+        rel("rId1", "officeDocument", "word/document.xml"),
+        rel("rId3", "extended-properties", "docProps/app.xml"),
+    ));
+    let raw = synthetic_docx(
+        body,
+        "",
+        "",
+        &[
+            ("_rels/.rels", root_rels.as_bytes()),
+            ("docProps/core.xml", core),
+        ],
+    );
+    let before = inspect_bytes(&raw);
+    assert_eq!(
+        before.core.as_ref().unwrap().creator.as_deref(),
+        Some("Pat Doe")
+    );
+    assert!(find_finding(&before, "ooxml_unreferenced_parts").is_none());
+
+    let out = rewrite_and_verify(&raw, &OoxmlEditRequest::corporate_clean(false));
+    let (names, parts) = read_all_zip_parts(&out);
+    assert_eq!(
+        names
+            .iter()
+            .filter(|n| n.starts_with("docProps/core"))
+            .count(),
+        1
+    );
+    let core_out = String::from_utf8(parts["docProps/core.xml"].clone()).unwrap();
+    assert!(core_out.contains("Quarterly plan"));
+    assert!(core_out.contains("2025-06-01T09:00:00Z"));
+    assert!(!core_out.contains("Pat Doe"));
+    assert!(core_out.contains("<cp:revision>1</cp:revision>"));
+    let root_out = String::from_utf8(parts["_rels/.rels"].clone()).unwrap();
+    assert_eq!(root_out.matches("core-properties").count(), 1);
+
+    // A part that is in use under some other relationship and happens to be named
+    // docProps/core.xml is never overwritten: the new core part gets a free name.
+    let root_rels = rels_xml(&format!(
+        r#"{}<Relationship Id="rId2" Type="http://example.invalid/relationships/vendor-data" Target="docProps/core.xml"/>"#,
+        rel("rId1", "officeDocument", "word/document.xml"),
+    ));
+    let vendor = br#"<?xml version="1.0" encoding="UTF-8"?><vendor xmlns="http://example.invalid/vendor">kept as is</vendor>"#;
+    let raw = synthetic_docx(
+        body,
+        "",
+        "",
+        &[
+            ("_rels/.rels", root_rels.as_bytes()),
+            ("docProps/core.xml", vendor),
+        ],
+    );
+    let out = rewrite_and_verify(&raw, &OoxmlEditRequest::corporate_clean(false));
+    let (_, parts) = read_all_zip_parts(&out);
+    assert_eq!(parts["docProps/core.xml"], vendor.to_vec());
+    assert!(
+        String::from_utf8(parts["docProps/core1.xml"].clone())
+            .unwrap()
+            .contains("<cp:revision>1</cp:revision>")
+    );
+    let root_out = String::from_utf8(parts["_rels/.rels"].clone()).unwrap();
+    assert!(root_out.contains("Target=\"docProps/core1.xml\""));
+    assert!(root_out.contains("vendor-data"));
+}
+
+#[test]
+fn a_dangling_core_properties_relationship_is_replaced_not_duplicated() {
+    let body = "<w:p><w:r><w:t>Body</w:t></w:r></w:p>";
+    let root_rels = rels_xml(&format!(
+        r#"{}<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/missing.xml"/>"#,
+        rel("rId1", "officeDocument", "word/document.xml"),
+    ));
+    let raw = synthetic_docx(body, "", "", &[("_rels/.rels", root_rels.as_bytes())]);
+    let out = rewrite_and_verify(&raw, &OoxmlEditRequest::corporate_clean(false));
+    let (_, parts) = read_all_zip_parts(&out);
+    let root_out = String::from_utf8(parts["_rels/.rels"].clone()).unwrap();
+    assert_eq!(root_out.matches("core-properties").count(), 1);
+    assert!(root_out.contains("Target=\"docProps/core.xml\""));
+    assert!(!root_out.contains("missing.xml"));
+}
+
+/// `bytes` rebuilt with the entry `from` stored as `to`.
+fn with_renamed_entry(bytes: &[u8], from: &str, to: &str) -> Vec<u8> {
+    let (order, parts) = read_all_zip_parts(bytes);
+    assert!(order.iter().any(|n| n == from), "{from} not in fixture");
+    let entries: Vec<(&str, &[u8])> = order
+        .iter()
+        .map(|n| (if n == from { to } else { n.as_str() }, parts[n].as_slice()))
+        .collect();
+    build_zip(&entries, DateTime::default())
+}
+
+#[test]
+fn relationship_files_named_in_another_case_are_cleaned_and_verified() {
+    // OPC part names are case-insensitive; ZIP reads are exact.
+    for (fixture, rels, renamed, part, gone) in [
+        (
+            "word_sample.docx",
+            "word/_rels/document.xml.rels",
+            "word/_rels/Document.xml.rels",
+            "word/document.xml",
+            "commentRangeStart",
+        ),
+        (
+            "excel_sample.xlsx",
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            "xl/worksheets/_rels/Sheet1.xml.rels",
+            "xl/worksheets/sheet1.xml",
+            "legacyDrawing",
+        ),
+        (
+            "ppt_sample.pptx",
+            "ppt/slides/_rels/slide1.xml.rels",
+            "ppt/slides/_rels/Slide1.xml.rels",
+            "ppt/slides/slide1.xml",
+            "commentRel",
+        ),
+    ] {
+        let raw = with_renamed_entry(&read_fixture(fixture), rels, renamed);
+        let req = OoxmlEditRequest::corporate_clean(true);
+        let out = rewrite_and_verify(&raw, &req);
+        let (_, parts) = read_all_zip_parts(&out);
+        let text = String::from_utf8(parts[part].clone()).unwrap();
+        assert!(!text.contains(gone), "{fixture}: {gone} left in {part}");
+        assert!(parts.contains_key(renamed), "{fixture}");
+    }
+}
+
+#[test]
+fn both_spellings_of_a_part_name_resolve_like_discovery() {
+    // The relationship names "styles one.xml" (a literal space); a leftover entry spelled
+    // "styles%20one.xml" is unused. The override "/word/styles%20one.xml" decodes to the used
+    // part, so it stays when the leftover is removed.
+    let styles = format!(r#"<w:styles xmlns:w="{W_NS}"/>"#);
+    let raw = synthetic_docx(
+        "<w:p><w:r><w:t>Body</w:t></w:r></w:p>",
+        &[
+            rel("rId1", "styles", "styles one.xml"),
+            rel("rId2", "image", "media/a%20b.png"),
+        ]
+        .concat(),
+        r#"<Override PartName="/word/styles%20one.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>"#,
+        &[
+            ("word/styles one.xml", styles.as_bytes()),
+            ("word/styles%20one.xml", b"leftover"),
+            ("word/media/a b.png", b"used picture"),
+            ("word/media/a%20b.png", b"leftover picture"),
+        ],
+    );
+    let before = inspect_bytes(&raw);
+    let unused = find_finding(&before, "ooxml_unreferenced_parts").expect("leftovers reported");
+    assert!(unused.location.contains("word/styles%20one.xml"));
+    assert!(unused.location.contains("word/media/a%20b.png"));
+
+    let out = rewrite_and_verify(&raw, &OoxmlEditRequest::corporate_clean(false));
+    let (names, parts) = read_all_zip_parts(&out);
+    assert!(names.contains(&"word/styles one.xml".to_owned()));
+    assert!(names.contains(&"word/media/a b.png".to_owned()));
+    assert!(!names.contains(&"word/styles%20one.xml".to_owned()));
+    assert!(!names.contains(&"word/media/a%20b.png".to_owned()));
+    let ct_out = String::from_utf8(parts["[Content_Types].xml"].clone()).unwrap();
+    assert!(ct_out.contains("/word/styles%20one.xml"));
+    let rels_out = String::from_utf8(parts["word/_rels/document.xml.rels"].clone()).unwrap();
+    assert!(rels_out.contains("media/a%20b.png"));
+    assert!(rels_out.contains("styles one.xml"));
 }
 
 #[test]
@@ -2020,23 +2217,32 @@ fn verify_gate_rejects_outputs_that_undo_the_requested_cleanup() {
 fn streamed_zip_with_data_descriptors_is_inspected_cleaned_and_verified() {
     let orig = read_fixture("word_sample.docx");
     let (order, parts) = read_all_zip_parts(&orig);
-    let mut writer = ZipWriter::new_stream(Vec::new());
-    let opts = SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .last_modified_time(DateTime::default());
-    for name in &order {
-        writer.start_file(name.as_str(), opts).unwrap();
-        writer.write_all(&parts[name]).unwrap();
+    // With 1980 times the untouched entries are copied as they are; with a 2025 time they are
+    // copied with a new time (no decompression), data descriptors included.
+    for time in [
+        DateTime::default(),
+        DateTime::from_date_and_time(2025, 3, 14, 15, 9, 26).unwrap(),
+    ] {
+        let mut writer = ZipWriter::new_stream(Vec::new());
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(time);
+        for name in &order {
+            writer.start_file(name.as_str(), opts).unwrap();
+            writer.write_all(&parts[name]).unwrap();
+        }
+        let streamed = writer.finish().unwrap().into_inner();
+        assert_ne!(streamed[6] & 0x08, 0, "entries must use data descriptors");
+
+        let rep = inspect_bytes(&streamed);
+        assert_eq!(rep.kind, OoxmlKind::Docx);
+        assert!(rep.core.as_ref().unwrap().creator.is_some());
+
+        let out = rewrite_and_verify(&streamed, &OoxmlEditRequest::corporate_clean(false));
+        let out_valid = validate_zip_container(&mut Cursor::new(&out)).unwrap();
+        assert!(out_valid.entries.iter().all(|e| e.is_office_clean()));
+        let cleaned = inspect_bytes(&out);
+        assert_eq!(cleaned.core.as_ref().unwrap().creator, None);
+        assert_no_removable_findings(&cleaned);
     }
-    let streamed = writer.finish().unwrap().into_inner();
-    assert_ne!(streamed[6] & 0x08, 0, "entries must use data descriptors");
-
-    let rep = inspect_bytes(&streamed);
-    assert_eq!(rep.kind, OoxmlKind::Docx);
-    assert!(rep.core.as_ref().unwrap().creator.is_some());
-
-    let out = rewrite_and_verify(&streamed, &OoxmlEditRequest::corporate_clean(false));
-    let cleaned = inspect_bytes(&out);
-    assert_eq!(cleaned.core.as_ref().unwrap().creator, None);
-    assert_no_removable_findings(&cleaned);
 }

@@ -514,12 +514,15 @@ fn find_valid_eocd(tail: &[u8], tail_start: u64, file_len: u64) -> Option<usize>
         }
     }
     let i = found?;
-    // Parsers that scan backwards for the first signature (without checking the comment length)
-    // would stop at a signature hidden after the start of the real one: in the comment, or
-    // overlapping the end record's own last fields and the comment.
-    let after = &tail[i + 1..];
-    let hides_signature = after.windows(4).any(|w| {
-        let sig = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+    // Parsers that scan backwards for the last signature (without checking the comment length)
+    // would stop at one that starts after the real record and still leaves room for a 22-byte
+    // record before the end of the file: in the comment, or overlapping the record's own last
+    // fields and the comment. A signature closer to the end than that cannot start a record, so
+    // it is not checked (an archive whose central-directory offset happens to read as a signature
+    // is valid).
+    let last_record_start = tail.len() - 22;
+    let hides_signature = (i + 1..=last_record_start).any(|j| {
+        let sig = read_u32(tail, j);
         sig == SIG_EOCD || sig == SIG_ZIP64_EOCD || sig == SIG_ZIP64_LOCATOR
     });
     if hides_signature { None } else { Some(i) }
@@ -1079,6 +1082,35 @@ mod tests {
         assert_eq!(
             validate_zip_container(&mut Cursor::new(&hidden)).unwrap_err(),
             AppError::MalformedPackage
+        );
+
+        // A central-directory offset that reads as a signature (0x06054B50) is part of the real
+        // record, not a second one: with no comment nothing can start after it.
+        let mut record = good[good.len() - 22..].to_vec();
+        record[16..20].copy_from_slice(&SIG_EOCD.to_le_bytes());
+        let tail_start: u64 = 0x0605_4B50 + 46;
+        assert_eq!(
+            find_valid_eocd(&record, tail_start, tail_start + 22),
+            Some(0)
+        );
+        // A 6-byte comment still leaves no room for a record to start there.
+        let mut short = record.clone();
+        short[20..22].copy_from_slice(&6u16.to_le_bytes());
+        short.extend_from_slice(&[0u8; 6]);
+        assert_eq!(
+            find_valid_eocd(&short, tail_start, tail_start + 28),
+            Some(0)
+        );
+        // With a 16-byte comment a record can start at that offset, so backwards scanners could
+        // take it (its own comment length, FF FF, overruns the file, so it is not a candidate
+        // that reaches the end): refused.
+        let mut with_room = record.clone();
+        with_room[20..22].copy_from_slice(&16u16.to_le_bytes());
+        with_room.extend_from_slice(&[0u8; 14]);
+        with_room.extend_from_slice(&[0xFF, 0xFF]);
+        assert_eq!(
+            find_valid_eocd(&with_room, tail_start, tail_start + 38),
+            None
         );
 
         // A signature that starts in the end record's own comment-length field ("PK" = 0x4B50)

@@ -18,6 +18,17 @@ pub const REL_OFFICE_DOCUMENT_STRICT: &str =
 
 pub const REL_CORE_PROPERTIES: &str =
     "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
+/// Core-properties relationship type of ECMA-376 1st edition (ISO/IEC 29500-1 15.2.12.1), still
+/// written by some tools; compared case-insensitively because it appears as both
+/// `officeDocument` and `officedocument`.
+pub const REL_CORE_PROPERTIES_OFFICE_DOCUMENT: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/metadata/core-properties";
+
+/// True for either core-properties relationship type.
+pub fn is_core_properties_rel(rel_type: &str) -> bool {
+    rel_type == REL_CORE_PROPERTIES
+        || rel_type.eq_ignore_ascii_case(REL_CORE_PROPERTIES_OFFICE_DOCUMENT)
+}
 pub const REL_EXTENDED_PROPERTIES_TRANSITIONAL: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties";
 pub const REL_EXTENDED_PROPERTIES_STRICT: &str =
@@ -362,19 +373,23 @@ pub fn find_target_entry<'v>(
     }
 }
 
-/// Both archive names a relationship target can mean: percent-decoded, and as written (the second
-/// only when it differs). Used to check targets against sets of removed names.
-pub fn target_name_forms(source_part: &str, target: &str) -> Vec<String> {
-    let mut forms = Vec::with_capacity(2);
-    if let Some(decoded) = resolve_target(source_part, target) {
-        forms.push(decoded);
+/// The archive entry an OPC part name (a `[Content_Types].xml` `PartName`, with or without the
+/// leading `/`) names, resolved like relationship targets: the percent-decoded name first, then
+/// the name exactly as written.
+pub fn find_part_entry<'v>(
+    validated: &'v ValidatedContainer,
+    part_name: &str,
+) -> Option<&'v ValidatedEntry> {
+    let written = part_name.trim_start_matches('/');
+    let decoded = percent_decode_path(written);
+    if let Some(entry) = validated.find_entry(&decoded) {
+        return Some(entry);
     }
-    if let Some(raw) = resolve_target_raw(source_part, target)
-        && !forms.contains(&raw)
-    {
-        forms.push(raw);
+    if decoded == written {
+        None
+    } else {
+        validated.find_entry(written)
     }
-    forms
 }
 
 fn resolve_target_with(source_part: &str, target: &str, decode: bool) -> Option<String> {
@@ -424,15 +439,6 @@ fn apply_segment(stack: &mut Vec<String>, seg: &str, decode: bool) -> Option<()>
             Some(())
         }
     }
-}
-
-/// True when the OPC part name `part_name` (`/word/media/a%20b.png`, with or without the leading
-/// `/`) names the archive entry `entry_name`, compared case-insensitively both percent-decoded and
-/// exactly as written.
-pub fn part_name_matches(part_name: &str, entry_name: &str) -> bool {
-    let written = part_name.trim_start_matches('/');
-    let entry = entry_name.trim_start_matches('/');
-    written.eq_ignore_ascii_case(entry) || percent_decode_path(written).eq_ignore_ascii_case(entry)
 }
 
 /// Percent-decodes an OPC part name such as a `[Content_Types].xml` `PartName`
@@ -542,28 +548,12 @@ mod tests {
             resolve_target_raw("word/document.xml", "../../escape.xml"),
             None
         );
-        assert_eq!(
-            target_name_forms("word/document.xml", "media/a%20b.png"),
-            vec![
-                "word/media/a b.png".to_owned(),
-                "word/media/a%20b.png".to_owned()
-            ]
-        );
-        assert_eq!(
-            target_name_forms("word/document.xml", "media/plain.png"),
-            vec!["word/media/plain.png".to_owned()]
-        );
-        assert!(part_name_matches(
-            "/word/media/a%20b.png",
-            "word/media/a b.png"
+        assert!(is_core_properties_rel(REL_CORE_PROPERTIES));
+        assert!(is_core_properties_rel(
+            "http://schemas.openxmlformats.org/officedocument/2006/relationships/metadata/core-properties"
         ));
-        assert!(part_name_matches(
-            "/word/media/a%20b.png",
-            "word/media/A%20B.png"
-        ));
-        assert!(!part_name_matches(
-            "/word/media/a%20b.png",
-            "word/media/ab.png"
+        assert!(!is_core_properties_rel(
+            REL_EXTENDED_PROPERTIES_TRANSITIONAL
         ));
     }
 

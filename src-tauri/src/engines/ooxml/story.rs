@@ -849,7 +849,7 @@ pub fn excel_sheet_legacy_drawing_ids(raw: &[u8]) -> Result<Vec<String>, AppErro
     Ok(ids)
 }
 
-/// An open `<p:extLst>` or `<p:ext>` while a slide is being read.
+/// An open `<p:extLst>`, or an element directly inside one, while a slide is being read.
 enum ExtFrame {
     List {
         start: usize,
@@ -858,7 +858,8 @@ enum ExtFrame {
         kept: usize,
         dropped: usize,
     },
-    Ext {
+    /// A `<p:ext>`, or anything else in the list such as an `<mc:AlternateContent>` wrapping one.
+    Child {
         start: usize,
         checkpoint: Checkpoint,
         level: usize,
@@ -869,14 +870,15 @@ enum ExtFrame {
 impl ExtFrame {
     fn level(&self) -> usize {
         match self {
-            Self::List { level, .. } | Self::Ext { level, .. } => *level,
+            Self::List { level, .. } | Self::Child { level, .. } => *level,
         }
     }
 }
 
-/// Removes from a PowerPoint slide every `<p:ext>` that holds a `<p188:commentRel r:id>` whose
-/// relationship id is in `remove_rids` (the modern comments part was removed), and the enclosing
-/// `<p:extLst>` when nothing else is left in it. PowerPoint reports a file as damaged when a
+/// Removes from a PowerPoint slide every `<p:extLst>` entry that holds a `<p188:commentRel r:id>`
+/// whose relationship id is in `remove_rids` (the modern comments part was removed): the `<p:ext>`,
+/// or the `<mc:AlternateContent>` wrapping it. The `<p:extLst>` goes too when nothing else is left
+/// in it; every other entry (any element) is kept. PowerPoint reports a file as damaged when a
 /// `commentRel` points at a relationship that no longer exists, and an empty `<p:ext>` is not allowed.
 pub fn transform_ppt_slide_remove_comment_rels(
     raw: &[u8],
@@ -907,34 +909,40 @@ pub fn transform_ppt_slide_remove_comment_rels(
                 let is_empty = matches!(event, Event::Empty(_));
                 let local_name = e.local_name();
                 let local = local_name.as_ref();
-                let is_pml = is_presentation_ns(&ns);
                 let parent_is_list = matches!(
                     frames.last(),
                     Some(ExtFrame::List { level, .. }) if *level == depth
                 );
-                if matches_ns(&ns, NS_P188) && local == "commentRel" {
-                    let rid = extract_rel_id(&reader, e)?;
-                    if rid.is_some_and(|id| remove_rids.contains(&id))
-                        && let Some(ExtFrame::Ext { drop, .. }) = frames
-                            .iter_mut()
-                            .rev()
-                            .find(|f| matches!(f, ExtFrame::Ext { .. }))
-                    {
-                        *drop = true;
-                    }
-                }
+                let drops_comment = matches_ns(&ns, NS_P188)
+                    && local == "commentRel"
+                    && extract_rel_id(&reader, e)?.is_some_and(|id| remove_rids.contains(&id));
                 if is_empty {
-                    if is_pml
-                        && local == "ext"
-                        && parent_is_list
-                        && let Some(ExtFrame::List { kept, .. }) = frames.last_mut()
-                    {
-                        *kept += 1;
+                    if parent_is_list {
+                        // An entry of the list that is a single empty element.
+                        if drops_comment {
+                            sp.remove(start, end)?;
+                        }
+                        if let Some(ExtFrame::List { kept, dropped, .. }) = frames.last_mut() {
+                            if drops_comment {
+                                *dropped += 1;
+                            } else {
+                                *kept += 1;
+                            }
+                        }
+                    } else if drops_comment {
+                        mark_innermost_child(&mut frames);
                     }
                     continue;
                 }
                 depth += 1;
-                if is_pml && local == "extLst" {
+                if parent_is_list {
+                    frames.push(ExtFrame::Child {
+                        start,
+                        checkpoint: sp.checkpoint(),
+                        level: depth,
+                        drop: false,
+                    });
+                } else if is_presentation_ns(&ns) && local == "extLst" {
                     frames.push(ExtFrame::List {
                         start,
                         checkpoint: sp.checkpoint(),
@@ -942,13 +950,11 @@ pub fn transform_ppt_slide_remove_comment_rels(
                         kept: 0,
                         dropped: 0,
                     });
-                } else if is_pml && local == "ext" && parent_is_list {
-                    frames.push(ExtFrame::Ext {
-                        start,
-                        checkpoint: sp.checkpoint(),
-                        level: depth,
-                        drop: false,
-                    });
+                }
+                // Marked after the element's own frame is open, so an entry that is itself a
+                // `commentRel` marks itself, not an enclosing one.
+                if drops_comment {
+                    mark_innermost_child(&mut frames);
                 }
             }
             Event::End(_) => {
@@ -956,15 +962,15 @@ pub fn transform_ppt_slide_remove_comment_rels(
                     && let Some(frame) = frames.pop()
                 {
                     match frame {
-                        ExtFrame::Ext {
-                            start: ext_start,
+                        ExtFrame::Child {
+                            start: child_start,
                             checkpoint,
                             drop,
                             ..
                         } => {
                             if drop {
                                 sp.rollback(checkpoint);
-                                sp.remove(ext_start, end)?;
+                                sp.remove(child_start, end)?;
                             }
                             if let Some(ExtFrame::List { kept, dropped, .. }) = frames.last_mut() {
                                 if drop {
@@ -994,6 +1000,18 @@ pub fn transform_ppt_slide_remove_comment_rels(
         }
     }
     sp.finish()
+}
+
+/// Marks the innermost open list entry as one to remove. A `commentRel` outside any extension
+/// list is left alone (verification then refuses the clean).
+fn mark_innermost_child(frames: &mut [ExtFrame]) {
+    if let Some(ExtFrame::Child { drop, .. }) = frames
+        .iter_mut()
+        .rev()
+        .find(|f| matches!(f, ExtFrame::Child { .. }))
+    {
+        *drop = true;
+    }
 }
 
 /// Every value of a relationship-id attribute (`r:id`, `r:embed`, `r:link`, `r:pict`...) in a
@@ -1720,6 +1738,40 @@ mod tests {
         assert_eq!(
             transform_ppt_slide_remove_comment_rels(slide.as_bytes(), &other).unwrap(),
             TransformOutcome::Unchanged
+        );
+    }
+
+    #[test]
+    fn ppt_comment_rel_removal_sees_entries_wrapped_in_alternate_content() {
+        let ids: HashSet<String> = HashSet::from(["rId3".to_owned()]);
+        let mc = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#;
+        let wrapped_creation = format!(
+            r#"<mc:AlternateContent {mc}><mc:Choice Requires="p14">{CREATION_EXT}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#
+        );
+        // Another entry wrapped in AlternateContent is kept, with the list.
+        let slide =
+            format!("<p:sld {PPT_NS}><p:extLst>{wrapped_creation}{COMMENT_EXT}</p:extLst></p:sld>");
+        let out =
+            modified(transform_ppt_slide_remove_comment_rels(slide.as_bytes(), &ids).unwrap());
+        assert_eq!(
+            out,
+            format!("<p:sld {PPT_NS}><p:extLst>{wrapped_creation}</p:extLst></p:sld>")
+        );
+
+        // A commentRel extension wrapped in AlternateContent goes with its wrapper, and the list
+        // goes when nothing else is in it.
+        let wrapped_comment = format!(
+            r#"<mc:AlternateContent {mc}><mc:Choice Requires="p188">{COMMENT_EXT}</mc:Choice><mc:Fallback/></mc:AlternateContent>"#
+        );
+        let slide =
+            format!("<p:sld {PPT_NS}><p:cSld/><p:extLst>{wrapped_comment}</p:extLst></p:sld>");
+        let out =
+            modified(transform_ppt_slide_remove_comment_rels(slide.as_bytes(), &ids).unwrap());
+        assert_eq!(out, format!("<p:sld {PPT_NS}><p:cSld/></p:sld>"));
+        assert!(
+            !part_relationship_references(out.as_bytes())
+                .unwrap()
+                .contains("rId3")
         );
     }
 

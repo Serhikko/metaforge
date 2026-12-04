@@ -11,7 +11,7 @@ use quick_xml::name::ResolveResult;
 use quick_xml::{NsReader, Writer, XmlVersion};
 use serde::{Deserialize, Serialize};
 
-use super::parts::{part_name_matches, percent_decode_path};
+use super::parts::percent_decode_path;
 use super::w3cdtf::OoxmlDate;
 use super::xml_guard::validate_and_decode_xml;
 use crate::error::AppError;
@@ -915,17 +915,29 @@ impl ContentTypes {
         Ok(out)
     }
 
-    /// Resolves the OPC content type for `part_path` (e.g. `"word/document.xml"`):
-    /// checks `<Override>` first (case-insensitive with leading `/`), then `<Default>` by extension.
+    /// Resolves the OPC content type for the archive entry `part_path` (e.g. `"word/document.xml"`):
+    /// an `<Override>` whose percent-decoded `PartName` names it, then one whose `PartName` as
+    /// written names it (the order relationship targets are resolved in), both case-insensitive,
+    /// then `<Default>` by extension.
     pub fn content_type_for(&self, part_path: &str) -> Option<&str> {
-        for entry in &self.entries {
-            if let ContentTypeEntry::Override {
-                part_name,
-                content_type,
-            } = entry
-                && part_name_matches(part_name, part_path)
-            {
-                return Some(content_type.as_str());
+        let entry = part_path.trim_start_matches('/');
+        for decode in [true, false] {
+            for item in &self.entries {
+                if let ContentTypeEntry::Override {
+                    part_name,
+                    content_type,
+                } = item
+                {
+                    let written = part_name.trim_start_matches('/');
+                    let name = if decode {
+                        percent_decode_path(written)
+                    } else {
+                        written.to_owned()
+                    };
+                    if name.eq_ignore_ascii_case(entry) {
+                        return Some(content_type.as_str());
+                    }
+                }
             }
         }
         let ext = part_path.rsplit_once('.')?.1;
@@ -942,19 +954,13 @@ impl ContentTypes {
         None
     }
 
-    /// Removes `<Override>` entries whose `PartName` names any removed part (case-insensitive, both
-    /// percent-decoded and as written).
-    /// Returns true if any entry was removed.
-    pub fn remove_overrides_for(&mut self, removed_lower: &HashSet<String>) -> bool {
+    /// Keeps only the `<Override>` entries whose `PartName` (as written) `keep` accepts. Returns
+    /// true if any entry was removed.
+    pub fn retain_overrides(&mut self, mut keep: impl FnMut(&str) -> bool) -> bool {
         let before = self.entries.len();
         self.entries.retain(|entry| match entry {
             ContentTypeEntry::Default { .. } => true,
-            ContentTypeEntry::Override { part_name, .. } => {
-                let written = part_name.trim_start_matches('/');
-                let decoded = percent_decode_path(written).to_ascii_lowercase();
-                !removed_lower.contains(&decoded)
-                    && !removed_lower.contains(&written.to_ascii_lowercase())
-            }
+            ContentTypeEntry::Override { part_name, .. } => keep(part_name),
         });
         self.entries.len() != before
     }
@@ -1432,12 +1438,35 @@ mod tests {
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
             )
         );
-        let mut removed = HashSet::new();
-        removed.insert("word/comments.xml".to_owned());
-        assert!(ct.remove_overrides_for(&removed));
+        assert!(ct.retain_overrides(|name| !name.eq_ignore_ascii_case("/word/Comments.xml")));
+        assert!(!ct.retain_overrides(|_| true));
         let out = ct.to_xml_bytes().unwrap();
         let text = std::str::from_utf8(&out).unwrap();
         assert!(!text.contains("comments.xml"));
         assert!(text.contains("document.xml"));
+    }
+
+    #[test]
+    fn content_type_lookup_prefers_the_decoded_part_name() {
+        let raw = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/w/a%20b.xml" ContentType="type/x"/>
+</Types>"#;
+        let ct = ContentTypes::parse(raw).unwrap();
+        assert_eq!(ct.content_type_for("w/a b.xml"), Some("type/x"));
+        assert_eq!(ct.content_type_for("w/A%20B.xml"), Some("type/x"));
+        assert_eq!(ct.content_type_for("w/other.xml"), Some("application/xml"));
+
+        // "/w/a%2520b.xml" decodes to the entry "w/a%20b.xml", which wins over the written form
+        // of "/w/a%20b.xml".
+        let both = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Override PartName="/w/a%20b.xml" ContentType="type/x"/>
+  <Override PartName="/w/a%2520b.xml" ContentType="type/y"/>
+</Types>"#;
+        let ct = ContentTypes::parse(both).unwrap();
+        assert_eq!(ct.content_type_for("w/a%20b.xml"), Some("type/y"));
+        assert_eq!(ct.content_type_for("w/a b.xml"), Some("type/x"));
     }
 }

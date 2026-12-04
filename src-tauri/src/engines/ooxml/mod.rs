@@ -53,8 +53,9 @@ use parts::{
     REL_OLE_OBJECT_TRANSITIONAL, REL_PIVOT_CACHE_DEF_STRICT, REL_PIVOT_CACHE_DEF_TRANSITIONAL,
     REL_PRINTER_SETTINGS_STRICT, REL_PRINTER_SETTINGS_TRANSITIONAL, REL_THUMBNAIL, REL_VBA_PROJECT,
     REL_VML_DRAWING_STRICT, REL_VML_DRAWING_TRANSITIONAL, REL_WORKSHEET_STRICT,
-    REL_WORKSHEET_TRANSITIONAL, classify_main_part, find_target_entry, is_comment_or_author_rel,
-    rels_path_for, resolve_target, target_name_forms,
+    REL_WORKSHEET_TRANSITIONAL, classify_main_part, find_part_entry, find_target_entry,
+    is_comment_or_author_rel, is_core_properties_rel, rels_path_for, resolve_target,
+    resolve_target_raw,
 };
 use presets::{FieldEdit, OoxmlEditRequest};
 use props::{AppProperties, ContentTypes, CoreProperties, CustomProperties, Relationships};
@@ -369,15 +370,9 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
 
     let is_docx = graph.kind == OoxmlKind::Docx;
     let mut remove_lower: HashSet<String> = HashSet::new();
-    let mut replace_parts: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut add_parts: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut modified_rels: HashMap<String, Relationships> = HashMap::new();
-    let mut ct_modified = false;
-    let mut ct = graph.content_types.clone();
+    let mut root = RootPartWrites::new(graph.content_types.clone());
     let mut expected_core = None;
     let mut expected_app = None;
-    // Entries written as new property parts; never removed as unused below.
-    let mut keep_lower: HashSet<String> = HashSet::new();
 
     // 1. Core properties edit (docProps/core.xml)
     if let Some(core_part) = &graph.core_part {
@@ -387,41 +382,25 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         let mut updated = orig.clone();
         apply_core_edits(&mut updated, request);
         if updated != orig {
-            replace_parts.insert(core_part.clone(), updated.to_xml_bytes()?);
+            root.replace_parts
+                .insert(core_part.clone(), updated.to_xml_bytes()?);
             expected_core = Some(updated);
         }
     } else if has_any_core_set(request) {
         let mut created_core = CoreProperties::default();
         apply_core_edits(&mut created_core, request);
-        let core_path = place_new_root_part(
+        root.add_part(
             &validated,
-            "docProps/core.xml",
-            created_core.to_xml_bytes()?,
-            &mut replace_parts,
-            &mut add_parts,
-            &mut ct,
-            &mut keep_lower,
+            &graph,
+            NewRootPart {
+                default_name: "docProps/core.xml",
+                rel_type: REL_CORE_PROPERTIES,
+                is_same_kind: is_core_properties_rel,
+                content_type: "application/vnd.openxmlformats-package.core-properties+xml",
+                bytes: created_core.to_xml_bytes()?,
+            },
         );
         expected_core = Some(created_core);
-        if let Some(root_rels_entry) = validated.find_entry("_rels/.rels") {
-            let root_key = root_rels_entry.name.clone();
-            let rels = modified_rels
-                .entry(root_key.clone())
-                .or_insert_with(|| graph.rels_files.get(&root_key).cloned().unwrap_or_default());
-            let next_id = next_unique_rel_id(rels);
-            rels.items.push(props::Relationship {
-                id: next_id,
-                rel_type: REL_CORE_PROPERTIES.to_owned(),
-                target: core_path.clone(),
-                target_mode: None,
-                extra_attrs: Vec::new(),
-            });
-        }
-        ct.entries.push(props::ContentTypeEntry::Override {
-            part_name: format!("/{core_path}"),
-            content_type: "application/vnd.openxmlformats-package.core-properties+xml".to_owned(),
-        });
-        ct_modified = true;
     }
 
     // 2. App properties edit (docProps/app.xml)
@@ -432,43 +411,34 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         let mut updated = orig.clone();
         apply_app_edits(&mut updated, request);
         if updated != orig {
-            replace_parts.insert(app_part.clone(), updated.to_xml_bytes()?);
+            root.replace_parts
+                .insert(app_part.clone(), updated.to_xml_bytes()?);
             expected_app = Some(updated);
         }
     } else if has_any_app_set(request) {
         let mut created_app = AppProperties::default();
         apply_app_edits(&mut created_app, request);
-        let app_path = place_new_root_part(
+        root.add_part(
             &validated,
-            "docProps/app.xml",
-            created_app.to_xml_bytes()?,
-            &mut replace_parts,
-            &mut add_parts,
-            &mut ct,
-            &mut keep_lower,
+            &graph,
+            NewRootPart {
+                default_name: "docProps/app.xml",
+                rel_type: REL_EXTENDED_PROPERTIES_TRANSITIONAL,
+                is_same_kind: is_extended_properties_rel,
+                content_type: "application/vnd.openxmlformats-officedocument.extended-properties+xml",
+                bytes: created_app.to_xml_bytes()?,
+            },
         );
         expected_app = Some(created_app);
-        if let Some(root_rels_entry) = validated.find_entry("_rels/.rels") {
-            let root_key = root_rels_entry.name.clone();
-            let rels = modified_rels
-                .entry(root_key.clone())
-                .or_insert_with(|| graph.rels_files.get(&root_key).cloned().unwrap_or_default());
-            let next_id = next_unique_rel_id(rels);
-            rels.items.push(props::Relationship {
-                id: next_id,
-                rel_type: REL_EXTENDED_PROPERTIES_TRANSITIONAL.to_owned(),
-                target: app_path.clone(),
-                target_mode: None,
-                extra_attrs: Vec::new(),
-            });
-        }
-        ct.entries.push(props::ContentTypeEntry::Override {
-            part_name: format!("/{app_path}"),
-            content_type: "application/vnd.openxmlformats-officedocument.extended-properties+xml"
-                .to_owned(),
-        });
-        ct_modified = true;
     }
+    let RootPartWrites {
+        mut replace_parts,
+        add_parts,
+        mut modified_rels,
+        mut ct,
+        mut ct_modified,
+        keep_lower,
+    } = root;
 
     // 3. Custom properties removal (blocked from auto-removal when MSIP_Label_* sensitivity labels exist, O5)
     if request.remove_custom_properties
@@ -659,13 +629,19 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
             });
             if !dropped_ids.is_empty() {
                 modified_rels.insert(rels_path.clone(), filtered);
-                if !source_part.is_empty() {
-                    removed_rel_ids.insert(source_part, dropped_ids);
+                // Keyed by the part's own archive name: OPC names are case-insensitive, so it can
+                // differ in case from the name derived from its `.rels`, and ZIP reads are exact.
+                if let Some(source) = validated.find_entry(&source_part) {
+                    removed_rel_ids.insert(source.name.clone(), dropped_ids);
                 }
             }
         }
-        // 13. Prune `[Content_Types].xml` overrides for removed parts (O8)
-        if ct.remove_overrides_for(&remove_lower) {
+        // 13. Prune `[Content_Types].xml` overrides for removed parts (O8): an override goes when
+        //     the entry its part name resolves to (decoded name first) was removed.
+        if ct.retain_overrides(|part_name| {
+            !find_part_entry(&validated, part_name)
+                .is_some_and(|e| remove_lower.contains(&e.name.to_ascii_lowercase()))
+        }) {
             ct_modified = true;
         }
     }
@@ -740,33 +716,148 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
     Ok((out_w, invariants))
 }
 
-/// Writes a package-level property part (`docProps/core.xml`, `docProps/app.xml`) that no root
-/// relationship reaches yet, and returns the archive name used. An entry another tool left under
-/// that name is replaced in place (and kept from removal as unused), and any `[Content_Types].xml`
-/// override for it is dropped, so the output never holds two entries or two overrides for one part.
-fn place_new_root_part(
-    validated: &ValidatedContainer,
-    default_name: &str,
+/// True for either extended-properties relationship type (Transitional or Strict).
+fn is_extended_properties_rel(rel_type: &str) -> bool {
+    rel_type == REL_EXTENDED_PROPERTIES_TRANSITIONAL || rel_type == REL_EXTENDED_PROPERTIES_STRICT
+}
+
+/// A package-level property part the rewrite creates because no package relationship reaches one.
+struct NewRootPart {
+    default_name: &'static str,
+    rel_type: &'static str,
+    /// Relationship types that name this kind of part.
+    is_same_kind: fn(&str) -> bool,
+    content_type: &'static str,
     bytes: Vec<u8>,
-    replace_parts: &mut HashMap<String, Vec<u8>>,
-    add_parts: &mut Vec<(String, Vec<u8>)>,
-    ct: &mut ContentTypes,
-    keep_lower: &mut HashSet<String>,
+}
+
+/// What steps 1 and 2 write for the package-level property parts; the rest of the rewrite plan is
+/// added to the same collections afterwards.
+struct RootPartWrites {
+    replace_parts: HashMap<String, Vec<u8>>,
+    add_parts: Vec<(String, Vec<u8>)>,
+    modified_rels: HashMap<String, Relationships>,
+    ct: ContentTypes,
+    ct_modified: bool,
+    /// Entries reused for a new property part; never removed as unused.
+    keep_lower: HashSet<String>,
+}
+
+impl RootPartWrites {
+    fn new(ct: ContentTypes) -> Self {
+        Self {
+            replace_parts: HashMap::new(),
+            add_parts: Vec::new(),
+            modified_rels: HashMap::new(),
+            ct,
+            ct_modified: false,
+            keep_lower: HashSet::new(),
+        }
+    }
+
+    /// Writes `part`:
+    /// - under `default_name` when no entry has that name; over an entry of that name that nothing
+    ///   refers to (left by another tool), which is then kept from removal as unused; or, when a
+    ///   part in use already has that name, under the first free `docProps/core1.xml`-style name,
+    ///   so no part in use is overwritten;
+    /// - with one package relationship of its kind: relationships of the same kind already in
+    ///   `_rels/.rels` point at nothing (a working one would have been found) and are dropped;
+    /// - with one `[Content_Types].xml` override: overrides already naming that name are dropped.
+    fn add_part(
+        &mut self,
+        validated: &ValidatedContainer,
+        graph: &DiscoveredGraph,
+        part: NewRootPart,
+    ) {
+        let name = free_root_part_name(validated, graph, part.default_name);
+        if validated.find_entry(&name).is_some() {
+            self.keep_lower.insert(name.to_ascii_lowercase());
+            self.replace_parts.insert(name.clone(), part.bytes);
+        } else {
+            self.add_parts.push((name.clone(), part.bytes));
+        }
+        if let Some(root_rels_entry) = validated.find_entry("_rels/.rels") {
+            let root_key = root_rels_entry.name.clone();
+            let rels = self
+                .modified_rels
+                .entry(root_key.clone())
+                .or_insert_with(|| graph.rels_files.get(&root_key).cloned().unwrap_or_default());
+            rels.items.retain(|rel| !(part.is_same_kind)(&rel.rel_type));
+            let next_id = next_unique_rel_id(rels);
+            rels.items.push(props::Relationship {
+                id: next_id,
+                rel_type: part.rel_type.to_owned(),
+                target: name.clone(),
+                target_mode: None,
+                extra_attrs: Vec::new(),
+            });
+        }
+        self.ct.retain_overrides(|part_name| {
+            let written = part_name.trim_start_matches('/');
+            !(written.eq_ignore_ascii_case(&name)
+                || parts::percent_decode_path(written).eq_ignore_ascii_case(&name))
+        });
+        self.ct.entries.push(props::ContentTypeEntry::Override {
+            part_name: format!("/{name}"),
+            content_type: part.content_type.to_owned(),
+        });
+        self.ct_modified = true;
+    }
+}
+
+/// `default_name` if no entry has it or the entry with it is not used by the document (its
+/// actual spelling is returned then); otherwise the first of `stem1.ext`, `stem2.ext`... that is
+/// free or unused.
+fn free_root_part_name(
+    validated: &ValidatedContainer,
+    graph: &DiscoveredGraph,
+    default_name: &str,
 ) -> String {
-    let name = match validated.find_entry(default_name) {
-        Some(existing) => {
-            replace_parts.insert(existing.name.clone(), bytes);
-            existing.name.clone()
+    let (stem, ext) = default_name
+        .rsplit_once('.')
+        .unwrap_or((default_name, "xml"));
+    let usable = |candidate: String| match validated.find_entry(&candidate) {
+        None => Some(candidate),
+        Some(entry)
+            if !graph
+                .reachable_lower
+                .contains(&entry.name.to_ascii_lowercase()) =>
+        {
+            Some(entry.name.clone())
         }
-        None => {
-            add_parts.push((default_name.to_owned(), bytes));
-            default_name.to_owned()
-        }
+        Some(_) => None,
     };
-    let lower = name.to_ascii_lowercase();
-    ct.remove_overrides_for(&HashSet::from([lower.clone()]));
-    keep_lower.insert(lower);
-    name
+    // At most one candidate per entry can be taken, so one of these is always usable.
+    (0..=validated.entries.len())
+        .map(|n| {
+            if n == 0 {
+                default_name.to_owned()
+            } else {
+                format!("{stem}{n}.{ext}")
+            }
+        })
+        .find_map(usable)
+        .unwrap_or_else(|| format!("{stem}{}.{ext}", validated.entries.len() + 1))
+}
+
+/// True when a name a relationship target or override part name resolves to, tried in the order
+/// discovery tries them (`candidates`: decoded first, then as written), is a part the rewrite
+/// deleted. Checked on the output, where deleted parts no longer exist, so a candidate that still
+/// exists means the reference resolves to a kept part.
+fn resolves_to_deleted(
+    out: &ValidatedContainer,
+    deleted_lower: &HashSet<String>,
+    candidates: [Option<String>; 2],
+) -> bool {
+    for name in candidates.into_iter().flatten() {
+        if out.find_entry(&name).is_some() {
+            return false;
+        }
+        if deleted_lower.contains(&name.to_ascii_lowercase()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Parts still reachable from the package relationships once `removed_lower` parts (and every
@@ -882,11 +973,11 @@ fn verify_staged_reader<R: Read + Seek>(
             if rel.is_external() {
                 continue;
             }
-            if target_name_forms(&source, &rel.target).iter().any(|name| {
-                invariants
-                    .deleted_lower
-                    .contains(&name.to_ascii_lowercase())
-            }) {
+            let candidates = [
+                resolve_target(&source, &rel.target),
+                resolve_target_raw(&source, &rel.target),
+            ];
+            if resolves_to_deleted(&validated, &invariants.deleted_lower, candidates) {
                 return Err(AppError::VerificationFailed);
             }
         }
@@ -896,12 +987,11 @@ fn verify_staged_reader<R: Read + Seek>(
     for entry in &graph.content_types.entries {
         if let props::ContentTypeEntry::Override { part_name, .. } = entry {
             let written = part_name.trim_start_matches('/');
-            let decoded = parts::percent_decode_path(written).to_ascii_lowercase();
-            if invariants.deleted_lower.contains(&decoded)
-                || invariants
-                    .deleted_lower
-                    .contains(&written.to_ascii_lowercase())
-            {
+            let candidates = [
+                Some(parts::percent_decode_path(written)),
+                Some(written.to_owned()),
+            ];
+            if resolves_to_deleted(&validated, &invariants.deleted_lower, candidates) {
                 return Err(AppError::VerificationFailed);
             }
         }
@@ -909,11 +999,14 @@ fn verify_staged_reader<R: Read + Seek>(
 
     // No kept part may still refer to a relationship id the rewrite removed from it.
     for (source, ids) in &invariants.removed_rel_ids {
-        if !source.to_ascii_lowercase().ends_with(".xml") || validated.find_entry(source).is_none()
-        {
+        let Some(entry) = validated.find_entry(source) else {
+            continue;
+        };
+        if !entry.name.to_ascii_lowercase().ends_with(".xml") {
             continue;
         }
-        let bytes = read_entry_bounded(&mut archive, source, &mut budget, MAX_XML_PART_BYTES)?;
+        let name = entry.name.clone();
+        let bytes = read_entry_bounded(&mut archive, &name, &mut budget, MAX_XML_PART_BYTES)?;
         if !part_relationship_references(&bytes)?.is_disjoint(ids) {
             return Err(AppError::VerificationFailed);
         }
@@ -1135,7 +1228,7 @@ fn discover_graph<R: Read + Seek>(
                 }
             } else if is_main_rel {
                 main_rel = Some((rel.rel_type.clone(), actual.clone()));
-            } else if is_root && rt == REL_CORE_PROPERTIES {
+            } else if is_root && is_core_properties_rel(rt) {
                 core_part = Some(actual.clone());
             } else if is_root
                 && (rt == REL_EXTENDED_PROPERTIES_TRANSITIONAL
