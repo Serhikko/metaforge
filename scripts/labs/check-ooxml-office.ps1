@@ -7,6 +7,11 @@
   temp directory, then opens every `.docx`, `.xlsx`, and `.pptx` file in desktop Word (`OpenAndRepair := False`),
   Excel, and PowerPoint via COM automation. Fails if any file fails to open, triggers an error, loses content,
   or retains removed comments.
+
+  It also opens four broken copies of the outputs, each of a kind that the application offers to repair when a
+  person opens it (Word and PowerPoint: comment parts missing; Excel: rows out of order, text in a number cell).
+  With the settings used here each application must refuse them. If one opens, the application may be repairing
+  files without saying so, and a file that needs a repair could pass this gate unnoticed, so the gate fails.
 #>
 $ErrorActionPreference = 'Stop'
 
@@ -27,6 +32,48 @@ function Check-Assert([bool]$cond, [string]$msg) {
   if (-not $cond) {
     Write-Output "FAIL: $msg"
     $script:failures++
+  }
+}
+
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$refused = 0
+
+# A copy of a gate output with some ZIP entries changed by $edit.
+function New-BrokenCopy([string]$fileName, [string]$copyName, [scriptblock]$edit) {
+  $dst = Join-Path $outDir $copyName
+  Copy-Item -LiteralPath (Join-Path $outDir $fileName) -Destination $dst
+  $zip = [IO.Compression.ZipFile]::Open($dst, [IO.Compression.ZipArchiveMode]::Update)
+  try { & $edit $zip } finally { $zip.Dispose() }
+  return $dst
+}
+
+function Get-EntryText($zip, [string]$name) {
+  $reader = New-Object IO.StreamReader($zip.GetEntry($name).Open())
+  try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+}
+
+function Set-EntryText($zip, [string]$name, [string]$text) {
+  $zip.GetEntry($name).Delete()
+  $writer = New-Object IO.StreamWriter($zip.CreateEntry($name).Open(), (New-Object Text.UTF8Encoding($false)))
+  try { $writer.Write($text) } finally { $writer.Dispose() }
+}
+
+function Remove-Entries($zip, [string]$pattern) {
+  $gone = @($zip.Entries | Where-Object { $_.FullName -match $pattern -and $_.FullName -notmatch '_rels/' })
+  if (-not $gone) { throw "no entry matches $pattern" }
+  $gone | ForEach-Object { $_.Delete() }
+}
+
+# $open opens and closes the broken copy; it must throw.
+function Test-Refused([string]$app, [string]$label, [scriptblock]$open) {
+  try {
+    & $open
+    Write-Output ("{0,-5} {1,-30} OPENED, but it must be refused" -f $app, $label)
+    $script:failures++
+  } catch {
+    $msg = (($_.Exception.Message -replace '\s+', ' ').Trim()).Replace($outDir, '<out>')
+    Write-Output ("{0,-5} {1,-30} REFUSED {2}" -f $app, $label, $msg)
+    $script:refused++
   }
 }
 
@@ -81,6 +128,12 @@ try {
   Test-WordFile 'word_date_only.docx' 1 'Northwind Research Lab' $false
   Test-WordFile 'word_tracked_anonymised.docx' 0 'Original clause' $true
 
+  $brokenWord = New-BrokenCopy 'word_fresh_doc.docx' 'broken_word_comments.docx' { param($z) Remove-Entries $z '^word/comments' }
+  Test-Refused 'WORD' 'broken: comment parts missing' {
+    $doc = $word.Documents.Open($brokenWord, $false, $true, $false, $m, $m, $m, $m, $m, $m, $m, $false, $false)
+    $doc.Close(0)
+  }
+
   $word.Quit(0); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($word); $word = $null
 
   # ---------- 2. Desktop Excel ----------
@@ -109,6 +162,24 @@ try {
 
   Test-ExcelFile 'excel_corporate_clean.xlsx' 0
   Test-ExcelFile 'excel_fresh_doc.xlsx' 1
+
+  $sheet = 'xl/worksheets/sheet1.xml'
+  $brokenRows = New-BrokenCopy 'excel_fresh_doc.xlsx' 'broken_excel_rows.xlsx' {
+    param($z)
+    $t = Get-EntryText $z $sheet
+    $a = $t.IndexOf('<sheetData>'); $k = $t.IndexOf('<row r="2"'); $b = $t.IndexOf('</sheetData>')
+    if ($a -lt 0 -or $k -lt $a -or $b -lt $k) { throw "rows 1 and 2 not found in $sheet" }
+    $a += '<sheetData>'.Length
+    Set-EntryText $z $sheet ($t.Substring(0, $a) + $t.Substring($k, $b - $k) + $t.Substring($a, $k - $a) + $t.Substring($b))
+  }
+  $brokenNumber = New-BrokenCopy 'excel_fresh_doc.xlsx' 'broken_excel_number.xlsx' {
+    param($z)
+    $t = Get-EntryText $z $sheet
+    if (-not $t.Contains('<v>42</v>')) { throw "B2 value not found in $sheet" }
+    Set-EntryText $z $sheet $t.Replace('<v>42</v>', '<v>forty-two</v>')
+  }
+  Test-Refused 'EXCEL' 'broken: rows out of order' { $wb = $xl.Workbooks.Open($brokenRows, 0, $true); $wb.Close($false) }
+  Test-Refused 'EXCEL' 'broken: text in a number cell' { $wb = $xl.Workbooks.Open($brokenNumber, 0, $true); $wb.Close($false) }
 
   $xl.Quit(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($xl); $xl = $null
 
@@ -139,13 +210,16 @@ try {
   Test-PptFile 'ppt_corporate_clean.pptx' 0
   Test-PptFile 'ppt_fresh_doc.pptx' 1
 
+  $brokenPpt = New-BrokenCopy 'ppt_fresh_doc.pptx' 'broken_ppt_comments.pptx' { param($z) Remove-Entries $z 'comment|author' }
+  Test-Refused 'PPT' 'broken: comment parts missing' { $pres = $pp.Presentations.Open($brokenPpt, -1, 0, 0); $pres.Close() }
+
   $pp.Quit(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($pp); $pp = $null
 
   if ($failures -gt 0) {
     Write-Error "Real Office open-check gate FAILED with $failures failure(s)."
     exit 1
   }
-  Write-Output ("REAL_OFFICE_GATE_PASSED=9/9 OFFICE_BUILD={0}" -f $officeBuild)
+  Write-Output ("REAL_OFFICE_GATE_PASSED=9/9 BROKEN_COPIES_REFUSED={0}/4 OFFICE_BUILD={1}" -f $refused, $officeBuild)
 } finally {
   if ($word) { try { $word.Quit(0) } catch {} }
   if ($xl) { try { $xl.Quit() } catch {} }

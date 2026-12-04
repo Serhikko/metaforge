@@ -1,0 +1,24 @@
+WROTE_VERIFIED word_noop.docx
+WROTE_VERIFIED word_corporate_clean.docx
+WROTE_VERIFIED word_fresh_doc.docx
+WROTE_VERIFIED word_date_only.docx
+WROTE_VERIFIED word_tracked_anonymised.docx
+WROTE_VERIFIED excel_corporate_clean.xlsx
+WROTE_VERIFIED excel_fresh_doc.xlsx
+WROTE_VERIFIED ppt_corporate_clean.pptx
+WROTE_VERIFIED ppt_fresh_doc.pptx
+Office Build: 16.0.20625
+WORD  word_noop.docx                 OPENED comments=1 revisions=0 text='Northwind Research Lab synthetic report bo'
+WORD  word_corporate_clean.docx      OPENED comments=0 revisions=0 text='Northwind Research Lab synthetic report bo'
+WORD  word_fresh_doc.docx            OPENED comments=1 revisions=0 text='Northwind Research Lab synthetic report bo'
+WORD  word_date_only.docx            OPENED comments=1 revisions=0 text='Northwind Research Lab synthetic report bo'
+WORD  word_tracked_anonymised.docx   OPENED comments=0 revisions=2 text='Original clause alpha and beta. Added synt'
+WORD  broken: comment parts missing  REFUSED The file appears to be corrupted.
+EXCEL excel_corporate_clean.xlsx     OPENED sheets=2 notes=0 A1='Metric' B2='42'
+EXCEL excel_fresh_doc.xlsx           OPENED sheets=2 notes=1 A1='Metric' B2='42'
+EXCEL broken: rows out of order      REFUSED Unable to get the Open property of the Workbooks class
+EXCEL broken: text in a number cell  REFUSED Unable to get the Open property of the Workbooks class
+PPT   ppt_corporate_clean.pptx       OPENED slides=1 comments=0 title='Northwind Quarterly Overview'
+PPT   ppt_fresh_doc.pptx             OPENED slides=1 comments=1 title='Northwind Quarterly Overview'
+PPT   broken: comment parts missing  REFUSED The file or directory is corrupted and unreadable. (0x80070570)
+REAL_OFFICE_GATE_PASSED=9/9 BROKEN_COPIES_REFUSED=4/4 OFFICE_BUILD=16.0.20625
