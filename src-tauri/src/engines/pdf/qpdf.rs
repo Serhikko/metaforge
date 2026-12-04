@@ -1,0 +1,354 @@
+//! Runs the bundled qpdf, MetaForge's PDF reader and writer (ADR-008 outcome, PLAN §5.2).
+//!
+//! qpdf runs as a separate program so that a crash, a hang or runaway memory use on a hostile file stays in
+//! that process. The launch follows the same rules as ExifTool's (CONVENTIONS §2):
+//!
+//! - No shell: the program is started directly with an argument vector.
+//! - The environment is cleared and rebuilt from a short allow-list ([`platform::child_process_env`]).
+//! - qpdf only ever sees MetaForge's own private copies: the working folder is the app-private temp folder
+//!   and every file is passed by its bare name, so neither the user's folders nor the Windows user name
+//!   (which is part of the app data path) appear in its arguments, its messages or the files it writes.
+//! - On Windows: no console window, and a job object that kills qpdf when MetaForge drops it, exits or
+//!   crashes, and that caps qpdf's memory.
+//! - Every run has a deadline and caps the output it reads.
+//!
+//! [`judge`] then reads qpdf's messages line by line: qpdf repairs damaged files silently where it can,
+//! and the engine must refuse a file rather than write qpdf's guess at it (`docs/M4_PDF_SPIKE.md`).
+
+use std::ffi::OsStr;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::error::AppError;
+use crate::platform::{self, KillOnCloseJob};
+
+/// One qpdf run may take this long. The slowest file in the M4 corpus took under 18 seconds to write.
+const RUN_TIMEOUT: Duration = Duration::from_secs(120);
+/// Memory one qpdf process may commit. qpdf peaked at 74.7 MB on the M4 corpus.
+const PROCESS_MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
+/// qpdf's messages are short; anything beyond this is cut off.
+const STDERR_CAP: u64 = 256 * 1024;
+
+/// The message qpdf adds after warnings when it still finished the operation.
+const SUCCEEDED_WITH_WARNINGS: &str =
+    "qpdf: operation succeeded with warnings; resulting file may have some problems";
+/// qpdf's message when it has to rebuild a damaged cross-reference table.
+const RECONSTRUCTS: &str = "Attempting to reconstruct cross-reference table";
+
+/// Where the bundled qpdf is and the private folder it works in.
+#[derive(Clone, Debug)]
+pub struct Qpdf {
+    program: PathBuf,
+    private_dir: PathBuf,
+}
+
+impl Qpdf {
+    /// `private_dir` must be an empty-at-start folder that belongs to MetaForge alone (the app's
+    /// `sidecar/tmp`): it is qpdf's working and temporary folder and holds the copies it reads and writes.
+    pub fn new(program: PathBuf, private_dir: PathBuf) -> Self {
+        Self {
+            program,
+            private_dir,
+        }
+    }
+
+    pub fn private_dir(&self) -> &Path {
+        &self.private_dir
+    }
+
+    /// Runs qpdf with `args` (file names relative to the private folder) and returns its exit code,
+    /// standard output (at most `stdout_cap` bytes) and messages.
+    pub(crate) fn run(&self, args: &[&str], stdout_cap: usize) -> Result<Ran, AppError> {
+        let job = KillOnCloseJob::with_process_memory_limit(PROCESS_MEMORY_LIMIT)
+            .map_err(|_| AppError::PdfToolUnavailable)?;
+        let mut command = Command::new(&self.program);
+        command
+            .args(args.iter().map(OsStr::new))
+            .env_clear()
+            .envs(platform::child_process_env(&self.private_dir))
+            .current_dir(&self.private_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(platform::CREATE_NO_WINDOW);
+        }
+        let mut child = command.spawn().map_err(|_| AppError::PdfToolUnavailable)?;
+        if job.assign(&child).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AppError::PdfToolUnavailable);
+        }
+
+        // Both pipes are drained at once so that neither can fill up and stall qpdf. A reader that reaches
+        // its cap stops, which closes the pipe: qpdf's next write then fails and it exits.
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let stdout_limit = u64::try_from(stdout_cap)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let stdout_reader = thread::spawn(move || read_capped(stdout, stdout_limit));
+        let stderr_reader = thread::spawn(move || read_capped(stderr, STDERR_CAP));
+
+        let deadline = Instant::now() + RUN_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(None) | Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        // Closing the job kills anything still running in it, which also ends the pipe readers.
+        drop(job);
+        let stdout = stdout_reader.join().unwrap_or_default();
+        let stderr =
+            String::from_utf8_lossy(&stderr_reader.join().unwrap_or_default()).into_owned();
+
+        let Some(code) = status.and_then(|status| status.code()) else {
+            return Err(AppError::PdfToolFailed);
+        };
+        if stdout.len() > stdout_cap {
+            return Err(AppError::ArchiveLimitExceeded);
+        }
+        if cfg!(debug_assertions) && !stderr.is_empty() {
+            // File names are MetaForge's private temp names, never the user's.
+            eprintln!("[metaforge] qpdf exit {code}: {}", first_lines(&stderr, 5));
+        }
+        Ok(Ran {
+            code,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+/// What one qpdf run returned.
+#[derive(Debug)]
+pub(crate) struct Ran {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+fn read_capped<R: Read>(source: Option<R>, cap: u64) -> Vec<u8> {
+    let Some(source) = source else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    let _ = source.take(cap).read_to_end(&mut bytes);
+    bytes
+}
+
+fn first_lines(text: &str, count: usize) -> String {
+    text.lines()
+        .take(count)
+        .map(|line| line.chars().take(200).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// How qpdf got on with a file, from its exit code and every line of its messages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Judgement {
+    /// Warnings outside the short list of harmless ones: qpdf decided something the file does not say.
+    pub refused_warnings: usize,
+    /// qpdf rebuilt the cross-reference table, so object positions are its guess.
+    pub reconstructed: bool,
+}
+
+impl Judgement {
+    /// Whether qpdf had to repair or guess at anything.
+    pub fn needs_repair(&self) -> bool {
+        self.refused_warnings > 0 || self.reconstructed
+    }
+}
+
+/// Reads a finished run. `names` are the private file names the run was given, which qpdf puts at the
+/// start of its warnings.
+///
+/// Exit 2 (errors) is refused outright, as encrypted when qpdf asked for a password. Exits 0 and 3 return
+/// the [`Judgement`]; callers that write refuse any file that [`Judgement::needs_repair`].
+pub(crate) fn judge(ran: &Ran, names: &[&str]) -> Result<Judgement, AppError> {
+    match ran.code {
+        0 | 3 => {}
+        2 if ran
+            .stderr
+            .lines()
+            .any(|line| line.ends_with(": invalid password")) =>
+        {
+            return Err(AppError::PdfEncrypted);
+        }
+        2 => return Err(AppError::PdfDamaged),
+        _ => return Err(AppError::PdfToolFailed),
+    }
+    let mut judgement = Judgement::default();
+    for line in ran.stderr.lines().map(str::trim_end) {
+        if line.is_empty() || line == SUCCEEDED_WITH_WARNINGS {
+            continue;
+        }
+        if line.contains(RECONSTRUCTS) {
+            judgement.reconstructed = true;
+        }
+        if !harmless_warning(line, names) {
+            judgement.refused_warnings += 1;
+        }
+    }
+    // Exit 3 means qpdf warned; a run that says so without any message is not trusted either.
+    if ran.code == 3 && judgement == Judgement::default() && !ran.stderr.contains("WARNING: ") {
+        judgement.refused_warnings = 1;
+    }
+    Ok(judgement)
+}
+
+/// Whether a qpdf message is one of the structural slips that qpdf itself calls harmless or common and
+/// that leave every object's value unchanged: an xref stream without its own entry, a wrong object count in
+/// the trailer, or odd whitespace after the `stream` keyword (a stream this shifts also gets a length
+/// warning, which is not accepted).
+///
+/// "object has offset 0" is not accepted although qpdf calls it common: qpdf then reads that object as
+/// null even when the object is in the file, so a page can lose its content. Anything else (a guessed
+/// stream length, a duplicated key, an emptied stream, a token read as a string, a rebuilt
+/// cross-reference table...) means qpdf decided what the file says.
+pub(crate) fn harmless_warning(line: &str, names: &[&str]) -> bool {
+    // "WARNING: <name>: message" or "WARNING: <name> (location): message"
+    let Some(rest) = line.strip_prefix("WARNING: ") else {
+        return false;
+    };
+    let Some(rest) = names.iter().find_map(|name| rest.strip_prefix(name)) else {
+        return false;
+    };
+    let message = if let Some(located) = rest.strip_prefix(" (") {
+        match located.split_once("): ") {
+            Some((_, message)) => message,
+            None => return false,
+        }
+    } else if let Some(message) = rest.strip_prefix(": ") {
+        message
+    } else {
+        return false;
+    };
+    const COMMON: &str = " - a common error handled correctly by qpdf and most other applications";
+    match message {
+        "stream keyword followed by carriage return only"
+        | "stream keyword followed by extraneous whitespace" => true,
+        _ if message.strip_suffix(COMMON)
+            == Some("xref entry for the xref stream itself is missing") =>
+        {
+            true
+        }
+        _ => {
+            // "reported number of objects (N) is not one plus the highest object number (M)"
+            message
+                .strip_prefix("reported number of objects (")
+                .and_then(|m| m.split_once(") is not one plus the highest object number ("))
+                .is_some_and(|(reported, highest)| {
+                    is_number(reported) && highest.strip_suffix(')').is_some_and(is_number)
+                })
+        }
+    }
+}
+
+fn is_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NAME: &str = "pdf-input.metaforge.tmp.0123456789abcdef";
+
+    fn ran(code: i32, stderr: &str) -> Ran {
+        Ran {
+            code,
+            stdout: Vec::new(),
+            stderr: stderr.to_owned(),
+        }
+    }
+
+    #[test]
+    fn accepts_only_the_harmless_warnings() {
+        for harmless in [
+            format!(
+                "WARNING: {NAME}: reported number of objects (12) is not one plus the highest object number (14)"
+            ),
+            format!(
+                "WARNING: {NAME} (offset 1234): stream keyword followed by carriage return only"
+            ),
+            format!(
+                "WARNING: {NAME} (object 5 0, offset 99): stream keyword followed by extraneous whitespace"
+            ),
+            format!(
+                "WARNING: {NAME}: xref entry for the xref stream itself is missing - a common error handled correctly by qpdf and most other applications"
+            ),
+        ] {
+            assert!(harmless_warning(&harmless, &[NAME]), "{harmless}");
+        }
+        for refused in [
+            format!("WARNING: {NAME}: file is damaged"),
+            format!("WARNING: {NAME}: Attempting to reconstruct cross-reference table"),
+            format!(
+                "WARNING: {NAME} (object 7 0): object has offset 0 - a common error handled correctly by qpdf and most other applications"
+            ),
+            format!(
+                "WARNING: {NAME} (object 4 0, offset 443): attempting to recover stream length"
+            ),
+            format!(
+                "WARNING: {NAME}: reported number of objects (x) is not one plus the highest object number (14)"
+            ),
+            // Another file's name, or none.
+            "WARNING: other.pdf: stream keyword followed by carriage return only".to_owned(),
+            "stream keyword followed by carriage return only".to_owned(),
+        ] {
+            assert!(!harmless_warning(&refused, &[NAME]), "{refused}");
+        }
+    }
+
+    #[test]
+    fn judges_exit_codes_and_every_line() {
+        assert_eq!(judge(&ran(0, ""), &[NAME]), Ok(Judgement::default()));
+        assert_eq!(
+            judge(
+                &ran(2, &format!("qpdf: {NAME}: invalid password\n")),
+                &[NAME]
+            ),
+            Err(AppError::PdfEncrypted)
+        );
+        assert_eq!(
+            judge(&ran(2, "qpdf: something failed\n"), &[NAME]),
+            Err(AppError::PdfDamaged)
+        );
+        assert_eq!(judge(&ran(1, ""), &[NAME]), Err(AppError::PdfToolFailed));
+
+        let harmless = format!(
+            "WARNING: {NAME}: reported number of objects (2) is not one plus the highest object number (3)\n{SUCCEEDED_WITH_WARNINGS}\n"
+        );
+        let judged = judge(&ran(3, &harmless), &[NAME]).unwrap();
+        assert!(!judged.needs_repair());
+
+        let rebuilt = format!(
+            "WARNING: {NAME}: file is damaged\nWARNING: {NAME}: Attempting to reconstruct cross-reference table\n{SUCCEEDED_WITH_WARNINGS}\n"
+        );
+        let judged = judge(&ran(3, &rebuilt), &[NAME]).unwrap();
+        assert!(judged.reconstructed);
+        assert_eq!(judged.refused_warnings, 2);
+
+        // Exit 3 without a single message is not trusted.
+        assert!(judge(&ran(3, ""), &[NAME]).unwrap().needs_repair());
+        // A line qpdf does not normally print counts against the file.
+        assert!(
+            judge(&ran(0, "unexpected text\n"), &[NAME])
+                .unwrap()
+                .needs_repair()
+        );
+    }
+}

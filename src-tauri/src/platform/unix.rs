@@ -216,6 +216,10 @@ impl KillOnCloseJob {
         Ok(Self)
     }
 
+    pub fn with_process_memory_limit(_bytes: usize) -> io::Result<Self> {
+        Ok(Self)
+    }
+
     pub fn assign(&self, _child: &Child) -> io::Result<()> {
         Ok(())
     }

@@ -37,8 +37,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::Time::{
@@ -1107,11 +1107,21 @@ pub fn ascii_path(path: &Path) -> Option<PathBuf> {
 }
 
 /// A Windows job object that kills every process in it when MetaForge drops it or exits for any reason,
-/// crashes included, so no ExifTool process outlives the app holding file handles (W4).
+/// crashes included, so no ExifTool or qpdf process outlives the app holding file handles (W4).
 pub struct KillOnCloseJob(OwnedHandle);
 
 impl KillOnCloseJob {
     pub fn new() -> io::Result<Self> {
+        Self::create(None)
+    }
+
+    /// Like [`Self::new`], and Windows also stops any process in the job from committing more than
+    /// `bytes` of memory: an allocation beyond that fails inside the process, which then exits.
+    pub fn with_process_memory_limit(bytes: usize) -> io::Result<Self> {
+        Self::create(Some(bytes))
+    }
+
+    fn create(process_memory_limit: Option<usize>) -> io::Result<Self> {
         // SAFETY: null security attributes and a null name are documented as valid for an anonymous job.
         let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if raw.is_null() {
@@ -1123,6 +1133,10 @@ impl KillOnCloseJob {
         // SAFETY: zeroed is a valid initial state for this C struct; the pointer and size describe it exactly.
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if let Some(bytes) = process_memory_limit {
+            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            limits.ProcessMemoryLimit = bytes;
+        }
         let ok = unsafe {
             SetInformationJobObject(
                 job.as_raw_handle() as HANDLE,

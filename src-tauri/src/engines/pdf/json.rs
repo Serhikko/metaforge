@@ -1,0 +1,475 @@
+//! qpdf's JSON (version 2), as the PDF engine reads it and writes edits back (`--update-from-json`).
+//!
+//! Every value that is not a dictionary or an array is kept as its exact JSON text ([`RawValue`]), so a
+//! number such as `612.50` goes back to qpdf as `612.50`: nothing is ever converted through `f64`
+//! (PLAN §5.2). PDF values appear in qpdf's JSON as:
+//!
+//! - names: `"/Name"`; indirect references: `"12 0 R"`;
+//! - strings: `"u:text"` (text qpdf could decode) or `"b:0a1b..."` (bytes as hex);
+//! - numbers, `true`, `false` and `null` as JSON values;
+//! - each object as `"obj:N G R": {"value": ...}` or `{"stream": {"dict": {...}}}` (no stream data is
+//!   requested), and the trailer as `"trailer": {"value": {...}}`.
+
+use std::collections::BTreeMap;
+
+use serde::de::IgnoredAny;
+use serde::ser::{SerializeMap, SerializeSeq, SerializeTuple};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::value::RawValue;
+
+/// Deepest dictionary/array nesting the engine reads. Real documents stay far below this; a deeper one is
+/// refused rather than risk a stack overflow on a hostile file.
+const MAX_DEPTH: usize = 64;
+
+#[derive(Debug, thiserror::Error)]
+pub enum JsonError {
+    #[error("qpdf's JSON could not be read")]
+    Malformed(#[from] serde_json::Error),
+    #[error("qpdf's JSON has an unexpected shape")]
+    Unexpected,
+    #[error("the PDF nests values too deeply")]
+    TooDeep,
+}
+
+/// One PDF as qpdf's JSON describes it (`--json=2 --json-key=encrypt --json-key=pages --json-key=qpdf
+/// --json-stream-data=none`).
+pub struct PdfJson {
+    /// qpdf's header object (`qpdf[0]`), passed back unchanged in an update.
+    pub header: Box<RawValue>,
+    pub pdf_version: String,
+    pub max_object_id: u64,
+    pub encrypted: bool,
+    pub page_count: usize,
+    /// Every object by its key (`"obj:N G R"` or `"trailer"`), as exact JSON text.
+    pub objects: BTreeMap<String, Box<RawValue>>,
+}
+
+#[derive(Deserialize)]
+struct RawDocument {
+    version: u32,
+    encrypt: RawEncrypt,
+    pages: Vec<IgnoredAny>,
+    qpdf: (Box<RawValue>, BTreeMap<String, Box<RawValue>>),
+}
+
+#[derive(Deserialize)]
+struct RawEncrypt {
+    encrypted: bool,
+}
+
+#[derive(Deserialize)]
+struct RawHeader {
+    jsonversion: u32,
+    pdfversion: String,
+    maxobjectid: u64,
+}
+
+impl PdfJson {
+    pub fn parse(bytes: &[u8]) -> Result<Self, JsonError> {
+        let document: RawDocument = serde_json::from_slice(bytes)?;
+        let (header, objects) = document.qpdf;
+        let parsed: RawHeader = serde_json::from_str(header.get())?;
+        if document.version != 2 || parsed.jsonversion != 2 || !objects.contains_key("trailer") {
+            return Err(JsonError::Unexpected);
+        }
+        Ok(Self {
+            header,
+            pdf_version: parsed.pdfversion,
+            max_object_id: parsed.maxobjectid,
+            encrypted: document.encrypt.encrypted,
+            page_count: document.pages.len(),
+            objects,
+        })
+    }
+
+    /// The object an indirect reference (`"N G R"`) points to, if the file has it.
+    pub fn object(&self, reference: &str) -> Option<Result<PdfObject, JsonError>> {
+        if !is_reference(reference) {
+            return None;
+        }
+        self.objects
+            .get(&format!("obj:{reference}"))
+            .map(|raw| PdfObject::parse(raw))
+    }
+
+    pub fn trailer(&self) -> Result<PdfObject, JsonError> {
+        let raw = self.objects.get("trailer").ok_or(JsonError::Unexpected)?;
+        PdfObject::parse(raw)
+    }
+
+    /// The document catalog (`/Root`), when the trailer points to one.
+    pub fn catalog(&self) -> Result<Option<PdfObject>, JsonError> {
+        let trailer = self.trailer()?;
+        let Some(root) = trailer
+            .dict()
+            .and_then(|d| d.get("/Root"))
+            .and_then(Node::as_text)
+        else {
+            return Ok(None);
+        };
+        self.object(&root).transpose()
+    }
+
+    /// `value`, or what it points to when it is an indirect reference (one level, as PDF allows).
+    pub fn resolve(&self, value: &Node) -> Result<Option<Node>, JsonError> {
+        match value.as_text() {
+            Some(text) if is_reference(&text) => match self.object(&text).transpose()? {
+                Some(PdfObject::Value(node)) => Ok(Some(node)),
+                Some(PdfObject::Stream { dict }) => Ok(Some(dict)),
+                None => Ok(None),
+            },
+            _ => Ok(Some(value.clone())),
+        }
+    }
+}
+
+/// Whether `text` has the form of an indirect reference: `N G R`.
+pub fn is_reference(text: &str) -> bool {
+    let mut parts = text.split(' ');
+    let number = |part: Option<&str>| {
+        part.is_some_and(|p| {
+            !p.is_empty() && p.len() <= 10 && p.bytes().all(|b| b.is_ascii_digit())
+        })
+    };
+    number(parts.next())
+        && number(parts.next())
+        && parts.next() == Some("R")
+        && parts.next().is_none()
+}
+
+/// A PDF value: dictionaries and arrays are opened up, everything else stays exact JSON text.
+#[derive(Clone, Debug)]
+pub enum Node {
+    Dict(BTreeMap<String, Node>),
+    Array(Vec<Node>),
+    Leaf(Box<RawValue>),
+}
+
+impl Node {
+    pub fn parse(raw: &RawValue) -> Result<Self, JsonError> {
+        Self::parse_at(raw, 0)
+    }
+
+    fn parse_at(raw: &RawValue, depth: usize) -> Result<Self, JsonError> {
+        if depth > MAX_DEPTH {
+            return Err(JsonError::TooDeep);
+        }
+        match raw.get().trim_start().as_bytes().first() {
+            Some(b'{') => {
+                let entries: BTreeMap<String, Box<RawValue>> = serde_json::from_str(raw.get())?;
+                let mut dict = BTreeMap::new();
+                for (key, value) in entries {
+                    dict.insert(key, Self::parse_at(&value, depth + 1)?);
+                }
+                Ok(Self::Dict(dict))
+            }
+            Some(b'[') => {
+                let items: Vec<Box<RawValue>> = serde_json::from_str(raw.get())?;
+                items
+                    .iter()
+                    .map(|item| Self::parse_at(item, depth + 1))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Self::Array)
+            }
+            _ => Ok(Self::Leaf(raw.to_owned())),
+        }
+    }
+
+    /// A JSON string leaf (as qpdf wrote it: a name, a reference, `u:` text or `b:` hex).
+    pub fn string(text: &str) -> Result<Self, JsonError> {
+        Ok(Self::Leaf(RawValue::from_string(serde_json::to_string(
+            text,
+        )?)?))
+    }
+
+    /// A number leaf from its exact text.
+    pub fn number(text: &str) -> Result<Self, JsonError> {
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(JsonError::Unexpected);
+        }
+        Ok(Self::Leaf(RawValue::from_string(text.to_owned())?))
+    }
+
+    pub fn as_dict(&self) -> Option<&BTreeMap<String, Node>> {
+        match self {
+            Self::Dict(dict) => Some(dict),
+            _ => None,
+        }
+    }
+
+    pub fn as_dict_mut(&mut self) -> Option<&mut BTreeMap<String, Node>> {
+        match self {
+            Self::Dict(dict) => Some(dict),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[Node]> {
+        match self {
+            Self::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    /// The decoded JSON string of a leaf, or `None` for anything else.
+    pub fn as_text(&self) -> Option<String> {
+        match self {
+            Self::Leaf(raw) if raw.get().starts_with('"') => serde_json::from_str(raw.get()).ok(),
+            _ => None,
+        }
+    }
+
+    /// The exact JSON text of a leaf.
+    pub fn raw_text(&self) -> Option<&str> {
+        match self {
+            Self::Leaf(raw) => Some(raw.get()),
+            _ => None,
+        }
+    }
+
+    /// Whether this is the PDF name `name` (given with its slash).
+    pub fn is_name(&self, name: &str) -> bool {
+        self.as_text().is_some_and(|text| text == name)
+    }
+
+    /// Removes every entry named in `keys` from this dictionary and from every dictionary nested inside it;
+    /// returns how many were removed.
+    pub fn remove_keys(&mut self, keys: &[&str]) -> usize {
+        match self {
+            Self::Dict(dict) => {
+                let before = dict.len();
+                dict.retain(|key, _| !keys.contains(&key.as_str()));
+                let mut removed = before - dict.len();
+                for value in dict.values_mut() {
+                    removed += value.remove_keys(keys);
+                }
+                removed
+            }
+            Self::Array(items) => items.iter_mut().map(|item| item.remove_keys(keys)).sum(),
+            Self::Leaf(_) => 0,
+        }
+    }
+
+    /// Calls `visit` for this dictionary and every dictionary nested inside it.
+    pub fn for_each_dict<'a>(&'a self, visit: &mut impl FnMut(&'a BTreeMap<String, Node>)) {
+        match self {
+            Self::Dict(dict) => {
+                visit(dict);
+                for value in dict.values() {
+                    value.for_each_dict(visit);
+                }
+            }
+            Self::Array(items) => {
+                for item in items {
+                    item.for_each_dict(visit);
+                }
+            }
+            Self::Leaf(_) => {}
+        }
+    }
+}
+
+impl Serialize for Node {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Dict(dict) => {
+                let mut map = serializer.serialize_map(Some(dict.len()))?;
+                for (key, value) in dict {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
+            Self::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+            Self::Leaf(raw) => raw.serialize(serializer),
+        }
+    }
+}
+
+/// One object of the file: a plain value, or a stream (only its dictionary is read or replaced; qpdf
+/// keeps a stream's data when an update gives only the dictionary).
+#[derive(Clone, Debug)]
+pub enum PdfObject {
+    Value(Node),
+    Stream { dict: Node },
+}
+
+#[derive(Deserialize)]
+struct RawObject {
+    value: Option<Box<RawValue>>,
+    stream: Option<RawStream>,
+}
+
+#[derive(Deserialize)]
+struct RawStream {
+    dict: Box<RawValue>,
+}
+
+impl PdfObject {
+    pub fn parse(raw: &RawValue) -> Result<Self, JsonError> {
+        let object: RawObject = serde_json::from_str(raw.get())?;
+        match (object.stream, object.value) {
+            (Some(stream), _) => Ok(Self::Stream {
+                dict: Node::parse(&stream.dict)?,
+            }),
+            (None, Some(value)) => Ok(Self::Value(Node::parse(&value)?)),
+            (None, None) => Ok(Self::Value(Node::Leaf(RawValue::from_string(
+                "null".to_owned(),
+            )?))),
+        }
+    }
+
+    /// The object's dictionary: its value when that is a dictionary, or its stream dictionary.
+    pub fn dict(&self) -> Option<&BTreeMap<String, Node>> {
+        match self {
+            Self::Value(node) | Self::Stream { dict: node } => node.as_dict(),
+        }
+    }
+
+    pub fn node(&self) -> &Node {
+        match self {
+            Self::Value(node) | Self::Stream { dict: node } => node,
+        }
+    }
+
+    pub fn node_mut(&mut self) -> &mut Node {
+        match self {
+            Self::Value(node) | Self::Stream { dict: node } => node,
+        }
+    }
+}
+
+impl Serialize for PdfObject {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct StreamDict<'a>(&'a Node);
+        impl Serialize for StreamDict<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("dict", self.0)?;
+                map.end()
+            }
+        }
+        let mut map = serializer.serialize_map(Some(1))?;
+        match self {
+            Self::Value(node) => map.serialize_entry("value", node)?,
+            Self::Stream { dict } => map.serialize_entry("stream", &StreamDict(dict))?,
+        }
+        map.end()
+    }
+}
+
+/// Builds the document qpdf's `--update-from-json` takes: the header of the JSON it was read from, and the
+/// objects to replace, each replaced whole.
+pub fn update_document(
+    header: &RawValue,
+    replacements: &BTreeMap<String, PdfObject>,
+) -> Result<Vec<u8>, JsonError> {
+    struct Body<'a>(&'a RawValue, &'a BTreeMap<String, PdfObject>);
+    impl Serialize for Body<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut tuple = serializer.serialize_tuple(2)?;
+            tuple.serialize_element(self.0)?;
+            tuple.serialize_element(self.1)?;
+            tuple.end()
+        }
+    }
+    let mut document = BTreeMap::new();
+    document.insert("qpdf", Body(header, replacements));
+    Ok(serde_json::to_vec(&document)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(text: &str) -> Box<RawValue> {
+        RawValue::from_string(text.to_owned()).unwrap()
+    }
+
+    #[test]
+    fn numbers_keep_their_exact_text() {
+        // Keys come back sorted; every number comes back as it was written.
+        let text = r#"{"/Big":123456789012345678901234567890,"/MediaBox":[0,0,612.50,792],"/Rotate":0.0000001}"#;
+        let node = Node::parse(&raw(text)).unwrap();
+        assert_eq!(serde_json::to_string(&node).unwrap(), text);
+    }
+
+    #[test]
+    fn removes_keys_at_every_depth() {
+        let text = r#"{"/Metadata":"5 0 R","/Kids":[{"/Metadata":"6 0 R","/A":1}],"/B":{"/PieceInfo":{}}}"#;
+        let mut node = Node::parse(&raw(text)).unwrap();
+        assert_eq!(node.remove_keys(&["/Metadata", "/PieceInfo"]), 3);
+        assert_eq!(
+            serde_json::to_string(&node).unwrap(),
+            r#"{"/B":{},"/Kids":[{"/A":1}]}"#
+        );
+    }
+
+    #[test]
+    fn refuses_values_nested_too_deeply() {
+        let deep = format!("{}{}", "[".repeat(MAX_DEPTH + 2), "]".repeat(MAX_DEPTH + 2));
+        assert!(matches!(Node::parse(&raw(&deep)), Err(JsonError::TooDeep)));
+        let fine = format!("{}{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+        assert!(Node::parse(&raw(&fine)).is_ok());
+    }
+
+    #[test]
+    fn reads_objects_and_streams_and_writes_them_back() {
+        let stream = PdfObject::parse(&raw(r#"{"stream":{"dict":{"/Length":9}}}"#)).unwrap();
+        assert!(matches!(stream, PdfObject::Stream { .. }));
+        assert_eq!(
+            serde_json::to_string(&stream).unwrap(),
+            r#"{"stream":{"dict":{"/Length":9}}}"#
+        );
+        let value = PdfObject::parse(&raw(r#"{"value":"u:text"}"#)).unwrap();
+        assert_eq!(value.node().as_text().as_deref(), Some("u:text"));
+        let null = PdfObject::parse(&raw(r#"{"value":null}"#)).unwrap();
+        assert_eq!(null.node().raw_text(), Some("null"));
+    }
+
+    #[test]
+    fn recognises_references() {
+        for good in ["1 0 R", "12345 2 R"] {
+            assert!(is_reference(good), "{good}");
+        }
+        for bad in ["1 0", "1 0 R ", "a 0 R", "1  0 R", "/Name", "u:1 0 R", ""] {
+            assert!(!is_reference(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn builds_an_update_document() {
+        let header = raw(r#"{"jsonversion":2,"pdfversion":"1.7","maxobjectid":3}"#);
+        let mut replacements = BTreeMap::new();
+        replacements.insert(
+            "trailer".to_owned(),
+            PdfObject::parse(&raw(r#"{"value":{"/Root":"1 0 R","/Size":4}}"#)).unwrap(),
+        );
+        let bytes = update_document(&header, &replacements).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            r#"{"qpdf":[{"jsonversion":2,"pdfversion":"1.7","maxobjectid":3},{"trailer":{"value":{"/Root":"1 0 R","/Size":4}}}]}"#
+        );
+    }
+
+    #[test]
+    fn parses_qpdf_document_shape() {
+        let text = r#"{"version":2,"parameters":{},"pages":[{"object":"3 0 R"}],
+            "encrypt":{"encrypted":false},
+            "qpdf":[{"jsonversion":2,"pdfversion":"1.6","maxobjectid":3},
+                    {"obj:1 0 R":{"value":{"/Type":"/Catalog","/Pages":"2 0 R"}},
+                     "trailer":{"value":{"/Root":"1 0 R","/Size":4}}}]}"#;
+        let doc = PdfJson::parse(text.as_bytes()).unwrap();
+        assert_eq!(doc.pdf_version, "1.6");
+        assert_eq!(doc.page_count, 1);
+        assert!(!doc.encrypted);
+        let catalog = doc.catalog().unwrap().unwrap();
+        assert!(catalog.dict().unwrap()["/Type"].is_name("/Catalog"));
+        assert!(PdfJson::parse(br#"{"version":1}"#).is_err());
+    }
+}

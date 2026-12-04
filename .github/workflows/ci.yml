@@ -58,6 +58,15 @@ jobs:
       - name: Fetch ExifTool (pinned version, SHA-256 verified)
         run: ./scripts/fetch-exiftool.ps1
 
+      - name: Cache the pinned qpdf package
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: src-tauri/resources/qpdf
+          key: qpdf-${{ hashFiles('scripts/fetch-qpdf.ps1') }}
+
+      - name: Fetch qpdf (pinned version, SHA-256 verified; the PDF engine tests need it)
+        run: ./scripts/fetch-qpdf.ps1
+
       - name: Check test fixtures for personal data leaks
         run: ./scripts/check-fixture-pii.ps1
 

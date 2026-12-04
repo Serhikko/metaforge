@@ -53,33 +53,13 @@ const PERL_VARIABLES_PINNED_EMPTY: &[&str] = &["PERL5LIB", "PERLLIB", "PERL5OPT"
 
 /// The complete environment the child sees.
 pub fn minimal_env(spec: &SidecarSpec) -> Vec<(OsString, OsString)> {
-    let mut env = Vec::new();
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut env = crate::platform::child_process_env(&spec.temp_dir);
+    // Present but empty: Win32 Perl only consults the registry for PERL* variables that are missing.
+    // (Not PERL_UNICODE: an empty value there means -CSDL and would change ExifTool's I/O encoding.)
     #[cfg(windows)]
-    {
-        let system_root =
-            std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
-        let mut path = system_root.clone();
-        path.push(r"\System32;");
-        path.push(&system_root);
-        env.push(("SystemRoot".into(), system_root.clone()));
-        env.push(("windir".into(), system_root));
-        env.push((
-            "SystemDrive".into(),
-            std::env::var_os("SystemDrive").unwrap_or_else(|| OsString::from("C:")),
-        ));
-        env.push(("PATH".into(), path));
-        env.push(("TEMP".into(), spec.temp_dir.clone().into_os_string()));
-        env.push(("TMP".into(), spec.temp_dir.clone().into_os_string()));
-        // Present but empty: Win32 Perl only consults the registry for PERL* variables that are missing.
-        // (Not PERL_UNICODE: an empty value there means -CSDL and would change ExifTool's I/O encoding.)
-        for name in PERL_VARIABLES_PINNED_EMPTY {
-            env.push(((*name).into(), OsString::new()));
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        env.push(("PATH".into(), OsString::from("/usr/bin:/bin")));
-        env.push(("TMPDIR".into(), spec.temp_dir.clone().into_os_string()));
+    for name in PERL_VARIABLES_PINNED_EMPTY {
+        env.push(((*name).into(), OsString::new()));
     }
     env
 }

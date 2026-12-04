@@ -2,4 +2,5 @@
 
 pub mod exiftool;
 pub mod ooxml;
+pub mod pdf;
 pub mod timestamps;

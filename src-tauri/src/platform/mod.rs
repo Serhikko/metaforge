@@ -3,6 +3,7 @@
 //!
 //! Windows is the v1 target; the Unix module keeps the crate compiling for the v1.1 ports (ADR-005).
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::path::Path;
 use std::time::SystemTime;
@@ -147,6 +148,36 @@ pub enum LocalTimeResolution {
     Nonexistent,
     /// The time-zone rules could not be read.
     Unavailable,
+}
+
+/// The whole environment a bundled helper program (ExifTool, qpdf) is started with: the system folders it
+/// needs to load Windows' own libraries, and `temp_dir` (an app-private folder) as its temporary folder.
+/// Nothing else from MetaForge's environment reaches it, so user variables cannot change its behaviour.
+pub fn child_process_env(temp_dir: &Path) -> Vec<(OsString, OsString)> {
+    let mut env = Vec::new();
+    #[cfg(windows)]
+    {
+        let system_root =
+            std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+        let mut path = system_root.clone();
+        path.push(r"\System32;");
+        path.push(&system_root);
+        env.push(("SystemRoot".into(), system_root.clone()));
+        env.push(("windir".into(), system_root));
+        env.push((
+            "SystemDrive".into(),
+            std::env::var_os("SystemDrive").unwrap_or_else(|| OsString::from("C:")),
+        ));
+        env.push(("PATH".into(), path));
+        env.push(("TEMP".into(), temp_dir.as_os_str().to_os_string()));
+        env.push(("TMP".into(), temp_dir.as_os_str().to_os_string()));
+    }
+    #[cfg(not(windows))]
+    {
+        env.push(("PATH".into(), OsString::from("/usr/bin:/bin")));
+        env.push(("TMPDIR".into(), temp_dir.as_os_str().to_os_string()));
+    }
+    env
 }
 
 /// True when `path` is `folder` itself or lies inside it, comparing whole path components without

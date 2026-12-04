@@ -97,6 +97,26 @@ pub enum AppError {
     },
     #[error("{0}")]
     InvalidProperty(String),
+    #[error(
+        "This PDF is encrypted (it has a password or permission restrictions). MetaForge does not change encrypted PDFs; remove the protection in a PDF program first."
+    )]
+    PdfEncrypted,
+    #[error(
+        "This PDF is damaged, or built in a way MetaForge cannot read exactly, so it was not changed. Saving it again from a PDF program may fix this."
+    )]
+    PdfDamaged,
+    #[error(
+        "This PDF is digitally signed. A cleaned copy would no longer carry a valid signature. Confirm to continue anyway."
+    )]
+    PdfSigned,
+    #[error(
+        "MetaForge's PDF component is missing or could not be started. Reinstalling MetaForge should fix this."
+    )]
+    PdfToolUnavailable,
+    #[error(
+        "MetaForge's PDF component did not finish with this file (it may be too large or too complex). Your original file was not modified."
+    )]
+    PdfToolFailed,
     #[error("Something went wrong inside MetaForge. Please report this.")]
     Internal,
 }
@@ -133,6 +153,11 @@ impl AppError {
             Self::UnsupportedFormat(_) => "unsupported_format",
             Self::TrackedChangesPresent { .. } => "tracked_changes_present",
             Self::InvalidProperty(_) => "invalid_property",
+            Self::PdfEncrypted => "pdf_encrypted",
+            Self::PdfDamaged => "pdf_damaged",
+            Self::PdfSigned => "pdf_signed",
+            Self::PdfToolUnavailable => "pdf_tool_unavailable",
+            Self::PdfToolFailed => "pdf_tool_failed",
             Self::Internal => "internal",
         }
     }

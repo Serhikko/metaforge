@@ -266,6 +266,51 @@ pub fn sweep_private_dirs(dirs: &[&Path]) -> SweepReport {
     report
 }
 
+/// A temporary file in one of MetaForge's private folders (never a user's folder), such as the copy of a
+/// document that a bundled tool reads, or the output it writes.
+///
+/// Its name follows the staging pattern, so [`sweep_private_dirs`] removes it at the next start if MetaForge
+/// stops before dropping it. Dropping it deletes the file.
+pub struct PrivateTempFile {
+    path: PathBuf,
+    name: String,
+}
+
+impl PrivateTempFile {
+    /// Creates a new, empty file in `dir` with `create_new` (never opening an existing file) and returns
+    /// it with a handle open for writing.
+    pub fn create(dir: &Path, name_hint: &str) -> Result<(Self, File), AppError> {
+        let stem = sanitize_hint(name_hint);
+        for _ in 0..16 {
+            let name = format!("{stem}{STAGING_MARKER}{}", random_hex_16()?);
+            let path = dir.join(&name);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => return Ok((Self { path, name }, file)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(map_place_error(error, &path)),
+            }
+        }
+        Err(AppError::Internal)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The file name alone: plain ASCII, so it can be passed to a tool whose working folder is `dir`
+    /// without the folder (which contains the Windows user name) ever appearing in its arguments or messages.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Drop for PrivateTempFile {
+    fn drop(&mut self) {
+        // A file still held open elsewhere stays until the next start-up sweep.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// A temporary output file staged in the target's folder and recorded in the crash journal.
 ///
 /// It owns the handle the output is written through. Dropping it deletes the file, so a failed or
