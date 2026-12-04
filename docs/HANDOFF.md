@@ -1,9 +1,11 @@
 # Session Handoff
 
 - **Last updated:** 2026-12-04
-- **Current Milestone:** M3 — Native OOXML Engine (`.docx`, `.xlsx`, `.pptx`) + Real Office Gate — **reopened, not complete.** A review of the first M3 pass (`0f80875`..`52b11cf`) found defects, fixed in `822d693`. A second, independent review of that fix found six more, fixed in `f90ee2d`. A third review of `f90ee2d` found six more, fixed in `3ba607b`. Every local check passes, and CI (including the Open XML SDK validation) is green on the fixed engine. The last M3 exit-gate item, the Microsoft 365 open-check, has not been re-run on the fixed engine.
-- **Branch:** `main`. `origin/main` is at `d3e2591` (pushed 2026-12-04 with the project owner's approval); this handoff commit is local until it is pushed. Pushing needs the project owner's approval.
-  - (this commit) `docs(m3): record green CI and Open XML SDK validation on the fixed engine`
+- **Current Milestone:** M3 — Native OOXML Engine (`.docx`, `.xlsx`, `.pptx`) + Real Office Gate — **complete (2026-12-04).** A review of the first M3 pass (`0f80875`..`52b11cf`) found defects, fixed in `822d693`. A second, independent review of that fix found six more, fixed in `f90ee2d`. A third review of `f90ee2d` found six more, fixed in `3ba607b`. The whole exit gate was re-run on the fixed engine: local checks, CI with the Open XML SDK validation, and the Microsoft 365 open-check. The LibreOffice fixtures item stays open, as it was when M3 was first marked complete. Next: **M4 — PDF Corpus Spike & PDF Engine**.
+- **Branch:** `main`. `origin/main` is at `d3e2591` (pushed 2026-12-04 with the project owner's approval). The three commits above it are local until they are pushed. Pushing needs the project owner's approval.
+  - (this commit) `docs(m3): M3 is complete after the Office open-check on the fixed engine`
+  - `c80556f` `test(m3): check that Office refuses broken copies in the open-check and record a run on the fixed engine`
+  - `da87af5` `docs(m3): record green CI and Open XML SDK validation on the fixed engine`
   - `d3e2591` `docs(m3): record the third review fixes and local check results`
   - `3ba607b` `fix(m3): resolve part names like discovery, find ECMA core properties and keep slide extensions`
   - `a768197` `docs(m3): record the second review fixes and local check results`
@@ -31,7 +33,14 @@
   - `cargo deny --locked check` — PASS
   - `cargo run --locked --example ooxml_office_gate -- <dir>` — wrote and passed the pre-replace verification on all 9 gate outputs
   - The four new integration tests for the third review (ECMA-376 core-properties type, dangling core-properties relationship, relationship files named in another case, both spellings of a part name) were also run against the `f90ee2d` engine and fail there, so they test the fixed behaviour. The same was done for the second review's three new tests against `822d693`.
-- Not run on `3ba607b`: the Microsoft 365 open-check (`scripts/labs/check-ooxml-office.ps1`, drives Word/Excel/PowerPoint).
+- Microsoft 365 open-check on the fixed engine (2026-12-04, built from `da87af5`, engine `3ba607b`, Office build `16.0.20625`, Windows 11 build 26300):
+  - `pwsh -File scripts/labs/check-ooxml-office.ps1` — PASS, exit code 0: `REAL_OFFICE_GATE_PASSED=9/9 BROKEN_COPIES_REFUSED=4/4`. All 9 outputs open with the expected comments, revisions (two, by `Author`, in the anonymised file), body text, cell values, slide title and speaker note. The standard output is recorded in `scripts/labs/expected-output/ooxml-office-gate.txt`.
+  - New in `c80556f`: the open-check also opens four broken copies of its outputs (Word and PowerPoint with comment parts missing; Excel with rows out of order, or with text in a number cell) and fails unless each application refuses them.
+- Repair behaviour, checked by hand the same day with throwaway scripts that are not in the repository:
+  - Opened by hand (the application started with the file name), each of those four kinds of broken file brings up the application's repair offer: Word "found unreadable content … recover the contents?", Excel "We found a problem with some content … try to recover?", PowerPoint "found a problem with content … can attempt to repair". With the open-check's automation settings, all four are refused instead.
+  - Two other broken workbooks (an unknown element in a sheet; a comments part missing behind its links) open through automation and also open by hand without any dialog. Word and PowerPoint also opened copies with an unknown element in the body or slide without any prompt, even with alerts on.
+  - The two cleaned workbooks open by hand without a dialog. All 9 outputs also open through automation with alerts on, each in its own process with a 40-second limit, without any prompt; two of the Word outputs (`word_corporate_clean.docx`, `word_tracked_anonymised.docx`) and both PowerPoint outputs were also opened that way with a visible window.
+  - One unexplained result: in one alerts-on automation run, the workbook with an unknown element did not return within 40 seconds. Three repeats and an open by hand showed no dialog, and the cause was not found.
 
 ## What the third review fixes changed (`3ba607b`)
 - **Part names in both spellings:** when the archive holds both `word/styles one.xml` and `word/styles%20one.xml`, pruning overrides and verifying relationships now resolve a name the way discovery does (decoded name first, then the name as written). Before, the override of the used part could be pruned together with the unused leftover, and verification could fail a correct output because the other spelling of a relationship target named the removed leftover.
@@ -69,13 +78,15 @@
 - **Detected only:** tracked changes, sensitivity labels and properties kept with them, bibliography and other customXml, external relationships, printer settings, PivotTable caches, external workbook links, embedded files (their own metadata is not cleaned), embedded media (EXIF is not stripped), VBA macros, hidden sheets, speaker notes, cached Word fields, unknown relationship types.
 
 ## Evidence notes
-- The Microsoft 365 open-check result recorded earlier (9/9 on Office build `16.0.20625`) was produced on the pre-review engine. It is the script's console output and was not stored in the repository. Excel opened the files with alerts off, so a silent repair would not have been reported.
+- The Microsoft 365 open-check result on the pre-review engine (9/9, 2026-12-03) was not stored. The run on the fixed engine is stored in `scripts/labs/expected-output/ooxml-office-gate.txt`.
+- The open-check opens files through automation with alerts off. That an application refuses, rather than quietly repairs, a file that needs a repair has been shown only for the four kinds of damage above, on one Office build.
 - The no-op byte-identity checks run on every part of the four checked-in fixtures. They are fixed-input tests; there are no property-based tests yet.
 - The percent-encoded ZIP item name case is tested with a synthetic package; no file from a library that stores encoded names is checked in.
 - The ECMA-376 1st edition core-properties type, both spellings of a part name and the dangling relationship are tested with synthetic packages; relationship files named in another case are tested by renaming entries of the checked-in fixtures. No real file with these traits is checked in.
 
 ## Not verified — do not claim these work
-- The fixed engine (`3ba607b`) opened in real Word, Excel or PowerPoint. Its 9 gate outputs pass the Open XML SDK validator in CI, which checks them against the schema, not whether Office opens them without a repair.
+- The Word and PowerPoint gate outputs opened by hand (they were opened only through automation). Real documents beyond the four checked-in fixtures cleaned by the fixed engine and opened in Office.
+- Whether Office quietly repairs, through automation, kinds of damage other than the ones tried.
 - Real LibreOffice-authored OOXML files (`soffice` not installed locally; non-standard prefixes, date-only/minute W3CDTF and non-1980 ZIP stamps are tested with programmatic packages).
 - Real Excel 365 threaded comments (`xl/threadedComments/*` + `xl/persons/*`); the relationship types are handled, but the checked-in Excel fixture only has a legacy note.
 - Office versions other than desktop Microsoft 365 build `16.0.20625`.
@@ -83,10 +94,11 @@
 - M2 items still unverified: FAT32 / exFAT / network shares, real Controlled Folder Access denial, real OneDrive online-only file, real sync client attributes, and compiling `platform/unix.rs`.
 
 ## Open decisions for the project owner
-1. **Unused files in Fresh Document.** Only Corporate Clean removes files the document does not use. Should Fresh Document remove them too?
-2. **Other named data streams on in-place overwrite.** `ReplaceFileW` keeps every named stream of the original. MetaForge lists them (`carried_streams`) and warns that it did not examine them, but does not remove them. Should Overwrite offer to remove streams other than the download marker?
-3. **A save is refused when the crash journal cannot be written** (so no untracked temp file is ever created). Confirm this is the wanted trade-off.
+1. **Push the M3 completion.** `da87af5`, `c80556f` and this handoff commit are local only.
+2. **Unused files in Fresh Document.** Only Corporate Clean removes files the document does not use. Should Fresh Document remove them too?
+3. **Other named data streams on in-place overwrite.** `ReplaceFileW` keeps every named stream of the original. MetaForge lists them (`carried_streams`) and warns that it did not examine them, but does not remove them. Should Overwrite offer to remove streams other than the download marker?
+4. **A save is refused when the crash journal cannot be written** (so no untracked temp file is ever created). Confirm this is the wanted trade-off.
 
 ## Exact Next Step
-1. Close Word, Excel and PowerPoint, then re-run `scripts/labs/check-ooxml-office.ps1` on the fixed engine. Save its output to `scripts/labs/expected-output/` and confirm that Excel did not repair either workbook (for example open with alerts on, or check the workbook name for a repair marker) and that PowerPoint opens the cleaned presentation without a repair prompt.
-2. If it passes, tick the remaining M3 exit-gate items in `docs/PLAN.md`, mark M3 complete, and move to **M4 — PDF Corpus Spike & PDF Engine** (`docs/PLAN.md` §5.2 and §8; read `ADR-005` and `ADR-012` first).
+1. With the project owner's approval, push `main` and confirm CI is green on the new head. CI does not run the Office open-check; it needs desktop Office.
+2. Start **M4 — PDF Corpus Spike & PDF Engine** (`docs/PLAN.md` §5.2 and §8; read `ADR-005` and `ADR-012` first).
