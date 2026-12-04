@@ -63,6 +63,10 @@ function Get-Shortened([string]$value) {
 
 $violations = New-Object System.Collections.Generic.List[string]
 $files = @(git -C $repoRoot ls-files -z) -join '' -split "`0" | Where-Object { $_ }
+if ($LASTEXITCODE -ne 0 -or -not $files) {
+  Write-Output 'Secret and personal-data check FAILED: git could not list the tracked files.'
+  exit 1
+}
 $scanned = 0
 foreach ($relative in $files) {
   $path = Join-Path $repoRoot $relative
@@ -117,4 +121,11 @@ if ($violations.Count -gt 0) {
   $violations | ForEach-Object { Write-Output "  $_" }
   exit 1
 }
+if ($scanned -eq 0) {
+  Write-Output 'Secret and personal-data check FAILED: no tracked text file was scanned.'
+  exit 1
+}
 Write-Output "Secret and personal-data check passed ($scanned tracked text file(s) scanned, 0 findings)."
+# Explicitly: `git config user.email` exits 1 when no address is set (as on CI runners), and a CI shell
+# that ends with `exit $LASTEXITCODE` would otherwise report that as a failure.
+exit 0

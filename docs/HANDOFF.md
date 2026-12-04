@@ -2,10 +2,7 @@
 
 - **Last updated:** 2026-12-04
 - **Current Milestone:** M4 — PDF Corpus Spike & PDF Engine — **engine slice 1 done and reviewed: inspection and Strip through qpdf.** The spike chose qpdf 12.4.2 as writer (ADR-008 fallback, confirmed by the project owner). `src-tauri/src/engines/pdf/` inspects PDFs and strips their metadata with the PLAN §5.2 save rules; a review of slice 1 found ten problems, all fixed in this commit. Edit, the remaining verifier checks, the Tauri commands/UI and the qpdf bundling are still to do.
-- **Branch:** `main`. `origin/main` is at `0db1499` (CI run on `2358f9e` green; `0db1499` is docs only). Local commits not yet pushed (each push needs the project owner's approval):
-  - `234d220` `chore(security): scan for secrets and personal data before every commit and in CI`
-  - `e6124e8` `feat(m4): inspect and strip PDFs through the bundled qpdf`
-  - this commit: `fix(m4): apply the review of the PDF engine`
+- **Branch:** `main`, pushed with the project owner's approval (each push needs it). Pushed 2026-12-04: `234d220` `chore(security): scan for secrets and personal data before every commit and in CI`, `e6124e8` `feat(m4): inspect and strip PDFs through the bundled qpdf`, `928a918` `fix(m4): apply the review of the PDF engine`. CI on `928a918` failed at the secrets step although the scan found nothing: the runner has no git `user.email`, `git config user.email` exited 1, and the script ended without `exit 0`, so the CI shell reported that exit code (reproduced locally). Fixed in this commit (`fix(ci): ...`), which also fails the check when git cannot list the files or nothing is scanned; its CI result is not recorded yet.
 - **M3:** complete (2026-12-04). Its open items (LibreOffice fixtures, the "Not verified" list below) are unchanged.
 
 ## State
@@ -30,7 +27,7 @@
 - qpdf stopped by the deadline or the memory cap: neither was triggered in a test (no hanging or memory-hungry input was built).
 - Strip on the 500-file spike corpus or on real documents; signed real documents, real PDF/A files, real encrypted files from other writers.
 - Checks 5 and 6 of the structural verifier (search for removed values in decoded strings and streams; ExifTool cross-check).
-- The qpdf fetch step in CI (added in `e6124e8`; the script has only run locally so far).
+- The M4 tests on the CI runner (the run on `928a918` stopped before `cargo test`; its qpdf fetch step, SHA-256 checked, passed).
 - Which MSVC runtime DLLs `qpdf.exe` needs at minimum; the versions of the libraries linked into `qpdf30.dll`; the GPG and Sigstore signatures of the 12.4.2 checksum file.
 - Rendering at other resolutions, pages other than 1, 2 and last, and renderers other than poppler (spike).
 - M3 items still unverified: Word and PowerPoint gate outputs opened by hand; real documents beyond the checked-in fixtures cleaned and opened in Office; other kinds of damage Office may repair quietly; real LibreOffice-authored OOXML; real Excel 365 threaded comments; Office builds other than `16.0.20625`; real Strict, macro-enabled, signed, encrypted or RMS files.
@@ -50,7 +47,6 @@
 5. **Unused files in Fresh Document.** Only Corporate Clean removes files the document does not use. Should Fresh Document remove them too?
 6. **Other named data streams on in-place overwrite.** `ReplaceFileW` keeps every named stream of the original. MetaForge lists them and warns, but does not remove them. Should Overwrite offer to remove streams other than the download marker?
 7. **A save is refused when the crash journal cannot be written.** Confirm this is the wanted trade-off.
-8. **Push** `234d220`, `e6124e8` and this commit.
 
 ## Exact Next Step
 1. Run Strip over the spike corpus as a regression check (extend `examples/pdf_corpus_spike.rs` or add a small example calling the engine): files saved vs refused and why (especially the text rule), `qpdf --check` on outputs, rasters of saved outputs against the originals.
