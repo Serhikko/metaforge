@@ -35,9 +35,6 @@ const MAX_VALUE_CHARS: usize = 4096;
 /// Most bytes read from an XMP packet. Packets with embedded thumbnails reach a few megabytes.
 const MAX_XMP_BYTES: usize = 16 * 1024 * 1024;
 
-/// Fewest hex digits of an original first `/ID` string Edit keeps: 16 bytes, the length PDF writers use.
-const MIN_KEPT_ID_HEX: usize = 32;
-
 /// Why Edit refuses a file whose `/Info` dictionary other parts of the file also use.
 const SHARED_INFO: &str = "This PDF's document information is stored in a way MetaForge cannot update safely, so it was not changed.";
 
@@ -181,18 +178,33 @@ fn edit_private(
         XmpTarget::Absent => None,
     };
 
-    let (first_id, id_kept) = first_id(&doc, !request.new_document_id)?;
-    let placeholder_id = random_id()?;
-    let update = edit_update(
-        &doc,
-        &old,
-        &entries,
-        &target,
-        packet.as_deref(),
-        [&first_id, &placeholder_id],
-    )?;
-    let (output, second_id) =
-        write_update(qpdf, input, &update, min_version.as_deref(), &first_id)?;
+    let (first_id, kept) = first_id(&doc, !request.new_document_id)?;
+    let write = |first: &str| -> Result<(PrivateTempFile, String), AppError> {
+        let update = edit_update(
+            &doc,
+            &old,
+            &entries,
+            &target,
+            packet.as_deref(),
+            [first, &random_id()?],
+        )?;
+        write_update(qpdf, input, &update, min_version.as_deref(), first)
+    };
+    // The second /ID string is found in the written bytes after the first ([`write_update`]). A kept
+    // original may also occur in stream data qpdf copies (an older copy of the same document), and is then
+    // replaced by a new one.
+    let (output, second_id, first_id, id) = match write(&first_id) {
+        Err(AppError::VerificationFailed) if kept => {
+            let fresh = random_id()?;
+            let (output, second_id) = write(&fresh)?;
+            (output, second_id, fresh, FirstId::CouldNotKeep)
+        }
+        written => {
+            let (output, second_id) = written?;
+            let id = if kept { FirstId::Kept } else { FirstId::New };
+            (output, second_id, first_id, id)
+        }
+    };
 
     let (written, verified) = verify_written(qpdf, input, &output, &doc, [&first_id, &second_id])?;
     verify_edit(
@@ -224,26 +236,86 @@ fn edit_private(
     };
     Ok(Checked {
         output,
-        notes: edit_notes(&verified, &xmp_note, id_kept, shared_xmp),
+        notes: edit_notes(&verified, &xmp_note, id, shared_xmp),
     })
 }
 
-/// Refuses a file whose trailer `/Info` points to an object that something else the file uses also points
-/// to (another entry, or the dictionary itself, directly or through its values). Changing it where it is
-/// would change that other part too, and a new dictionary would leave the old one, with every value Edit
-/// clears or replaces, in the copy.
+/// What happened to the original's first `/ID` string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstId {
+    Kept,
+    /// Asked for, or the original's could not be read exactly.
+    New,
+    /// The original's was to be kept but also occurs in copied stream data.
+    CouldNotKeep,
+}
+
+/// Refuses a file whose document information dictionary, or an object one of its values points to, is
+/// also pointed to by something else the file uses (another entry, or the dictionary itself through its
+/// values). Changing it where it is would change that other part too, and a new dictionary would leave the
+/// old one, with every value Edit clears or replaces, in the copy. An `/Info` that is not a dictionary of
+/// information (such as one pointing to the page tree) is not looked at: Edit keeps nothing of it.
 fn refuse_shared_info(doc: &PdfJson, pointers: &BTreeMap<&str, usize>) -> Result<(), AppError> {
     let trailer = doc.trailer().map_err(json_error)?;
-    let shared = trailer
-        .dict()
-        .and_then(|d| d.get("/Info"))
-        .and_then(Node::as_text)
-        .filter(|text| is_reference(text))
-        .is_some_and(|reference| pointers.get(reference.as_str()).is_some_and(|&n| n > 1));
-    if shared {
+    let Some(info) = trailer.dict().and_then(|d| d.get("/Info")).cloned() else {
+        return Ok(());
+    };
+    let reference = info.as_text().filter(|text| is_reference(text));
+    let object = match &reference {
+        Some(reference) => match doc.object(reference).transpose().map_err(json_error)? {
+            Some(object) => object,
+            None => return Ok(()),
+        },
+        None => PdfObject::Value(info),
+    };
+    let PdfObject::Value(Node::Dict(dict)) = &object else {
+        return Ok(());
+    };
+    if !dict.get("/Type").is_none_or(|t| t.is_name("/Info")) {
+        return Ok(());
+    }
+    let shared = |target: &str| pointers.get(target).is_some_and(|&n| n > 1);
+    let values = dict
+        .values()
+        .filter_map(Node::as_text)
+        .filter(|text| is_reference(text));
+    if reference
+        .into_iter()
+        .chain(values)
+        .any(|target| shared(&target))
+    {
         return Err(AppError::UnsupportedFormat(SHARED_INFO.to_owned()));
     }
     Ok(())
+}
+
+/// `node` with its `u:` text written so that qpdf stores exactly that text and its JSON reads it back the
+/// same: printable ASCII stays `u:` text, anything else becomes UTF-16BE with a byte-order mark
+/// (`b:feff...`). Left to qpdf, text that PDFDocEncoding can hold is stored in it, and qpdf's JSON shows
+/// such a string as `b:` hex once more than a fifth of its bytes are not ASCII (a short name with an
+/// accented letter).
+fn exact_text(node: &Node) -> Result<Node, JsonError> {
+    Ok(match node {
+        Node::Dict(dict) => Node::Dict(
+            dict.iter()
+                .map(|(key, value)| Ok((key.clone(), exact_text(value)?)))
+                .collect::<Result<_, JsonError>>()?,
+        ),
+        Node::Array(items) => Node::Array(items.iter().map(exact_text).collect::<Result<_, _>>()?),
+        Node::Leaf(_) => {
+            let text = node.as_text();
+            match text.as_deref().and_then(|t| t.strip_prefix("u:")) {
+                Some(text) if !text.bytes().all(|b| (0x20..=0x7E).contains(&b)) => {
+                    let mut hex = String::from("b:feff");
+                    for unit in text.encode_utf16() {
+                        hex.push_str(&format!("{unit:04x}"));
+                    }
+                    Node::string(&hex)?
+                }
+                _ => node.clone(),
+            }
+        }
+    })
 }
 
 /// How many `/Metadata` entries in the objects qpdf writes (`reachable`) point to `reference`.
@@ -458,9 +530,7 @@ fn show_stream(
 }
 
 /// The first `/ID` string for the copy, as lowercase hex, and whether it is the original's. The original's
-/// is kept when `keep` is set, qpdf's JSON gives its bytes exactly (`b:`), and it has 16 to 64 bytes (a
-/// shorter one could also occur in the stream data qpdf copies, where [`write_update`] would find it);
-/// otherwise it is new.
+/// is kept when `keep` is set and qpdf's JSON gives its bytes exactly (`b:`); otherwise it is new.
 fn first_id(doc: &PdfJson, keep: bool) -> Result<(String, bool), AppError> {
     if keep {
         let trailer = doc.trailer().map_err(json_error)?;
@@ -474,7 +544,7 @@ fn first_id(doc: &PdfJson, keep: bool) -> Result<(String, bool), AppError> {
             .as_deref()
             .and_then(|text| text.strip_prefix("b:"))
             .map(str::to_ascii_lowercase)
-            && (MIN_KEPT_ID_HEX..=128).contains(&hex.len())
+            && (2..=128).contains(&hex.len())
             && hex.len().is_multiple_of(2)
             && hex.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -509,7 +579,7 @@ fn edit_update(
         let target = old.in_place.clone().unwrap_or_else(|| new_object.clone());
         replacements.insert(
             format!("obj:{target}"),
-            PdfObject::Value(Node::Dict(entries.clone())),
+            PdfObject::Value(exact_text(&Node::Dict(entries.clone())).map_err(json_error)?),
         );
         Some(target)
     };
@@ -672,7 +742,7 @@ enum XmpNote {
 /// Sentences for the user about what Edit changed beyond the fields asked for, and what it left in place;
 /// `verified` is what the check of the copy found.
 /// `shared_xmp` counts the other `/Metadata` entries that hold the new packet.
-fn edit_notes(verified: &Verified, xmp: &XmpNote, id_kept: bool, shared_xmp: usize) -> Vec<String> {
+fn edit_notes(verified: &Verified, xmp: &XmpNote, id: FirstId, shared_xmp: usize) -> Vec<String> {
     let kept = &verified.kept;
     let mut notes = Vec::new();
     if verified.inherited_damage {
@@ -724,11 +794,16 @@ fn edit_notes(verified: &Verified, xmp: &XmpNote, id_kept: bool, shared_xmp: usi
             }
         }
     }
-    if id_kept {
-        notes.push(
+    match id {
+        FirstId::Kept => notes.push(
             "The copy keeps the original's permanent file identifier, which can link the two files."
                 .to_owned(),
-        );
+        ),
+        FirstId::CouldNotKeep => notes.push(
+            "MetaForge could not keep this PDF's permanent file identifier (the file also holds it elsewhere), so the copy has a new one."
+                .to_owned(),
+        ),
+        FirstId::New => {}
     }
     let other_metadata = kept
         .metadata_keys
@@ -888,12 +963,9 @@ mod tests {
         assert!(!kept && fresh.len() == 32);
         assert!(!first_id(&with(r#""u:text""#), true).unwrap().1);
         assert!(!first_id(&with(r#""b:""#), true).unwrap().1);
-        // A short identifier could also occur in copied stream data, so it is replaced.
-        assert!(!first_id(&with(r#""b:00ab""#), true).unwrap().1);
-        assert!(
-            !first_id(&with(&format!(r#""b:{}""#, "ab".repeat(15))), true)
-                .unwrap()
-                .1
+        assert_eq!(
+            first_id(&with(r#""b:00AB""#), true).unwrap(),
+            ("00ab".to_owned(), true)
         );
         assert!(
             first_id(&with(&format!(r#""b:{}""#, "ab".repeat(64))), true)
@@ -934,7 +1006,8 @@ mod tests {
         keys.sort_unstable();
         // The catalog, which holds text, is not rewritten.
         assert_eq!(keys, ["obj:2 0 R", "obj:3 0 R", "trailer"]);
-        assert_eq!(objects["obj:2 0 R"]["value"]["/Title"], "u:\u{0422}");
+        // Text other than printable ASCII is written as UTF-16BE, so qpdf stores exactly that.
+        assert_eq!(objects["obj:2 0 R"]["value"]["/Title"], "b:feff0422");
         assert_eq!(
             objects["obj:3 0 R"]["stream"],
             serde_json::json!({"dict":{"/Subtype":"/XML","/Type":"/Metadata"},"data":"PHgvPg=="})
@@ -1088,6 +1161,59 @@ mod tests {
                    "trailer":{"value":{"/Root":"1 0 R","/Info":"2 0 R","/Size":4}}"#
             ),
             Ok(())
+        );
+        // A value object that another part also uses would keep its text in the copy.
+        assert_eq!(
+            check(
+                r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/Bar":{"/T":"3 0 R"}}},
+                   "obj:2 0 R":{"value":{"/Title":"3 0 R","/Author":"u:A"}},
+                   "obj:3 0 R":{"value":"u:Secret Title"},
+                   "trailer":{"value":{"/Root":"1 0 R","/Info":"2 0 R","/Size":4}}"#
+            ),
+            refused
+        );
+        assert_eq!(
+            check(
+                r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/Bar":"3 0 R"}},
+                   "obj:3 0 R":{"value":"u:Secret Title"},
+                   "trailer":{"value":{"/Root":"1 0 R","/Info":{"/Title":"3 0 R"},"/Size":4}}"#
+            ),
+            refused
+        );
+        // An /Info that points to something other than document information keeps nothing of it.
+        assert_eq!(
+            check(
+                r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/Pages":"2 0 R"}},
+                   "obj:2 0 R":{"value":{"/Type":"/Pages","/Kids":[],"/Count":0}},
+                   "trailer":{"value":{"/Root":"1 0 R","/Info":"2 0 R","/Size":3}}"#
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn writes_text_so_that_qpdf_stores_it_exactly() {
+        let parse =
+            |text: &str| Node::parse(&RawValue::from_string(text.to_owned()).unwrap()).unwrap();
+        let written =
+            |text: &str| serde_json::to_string(&exact_text(&parse(text)).unwrap()).unwrap();
+        // Printable ASCII, names, numbers, references and bytes stay as they are.
+        assert_eq!(
+            written(r#""u:Plain (text) \\ 1""#),
+            r#""u:Plain (text) \\ 1""#
+        );
+        assert_eq!(written(r#""/Name""#), r#""/Name""#);
+        assert_eq!(written("612.50"), "612.50");
+        assert_eq!(written(r#""4 0 R""#), r#""4 0 R""#);
+        assert_eq!(written(r#""b:4a6f73e9""#), r#""b:4a6f73e9""#);
+        // Anything else becomes UTF-16BE: an accented letter, a tab, a character outside the BMP.
+        assert_eq!(written(r#""u:Jos\u00e9""#), r#""b:feff004a006f007300e9""#);
+        assert_eq!(written(r#""u:a\tb""#), r#""b:feff006100090062""#);
+        assert_eq!(written(r#""u:\ud83d\ude00""#), r#""b:feffd83dde00""#);
+        // Inside dictionaries and arrays too.
+        assert_eq!(
+            written(r#"{"/A":["u:\u00e9",1],"/B":"u:x"}"#),
+            r#"{"/A":["b:feff00e9",1],"/B":"u:x"}"#
         );
     }
 

@@ -1422,3 +1422,118 @@ fn edit_refuses_values_pdf_metadata_cannot_hold() {
     assert_eq!(scratch.docs_entries(), ["report.pdf"]);
     scratch.assert_private_folder_empty();
 }
+
+#[test]
+fn edit_writes_accented_text_exactly_and_keeps_utf16_values() {
+    let Some(scratch) = Scratch::new("edit-accents") else {
+        return;
+    };
+    let mut objects = edit_objects(false);
+    // A kept value stored as UTF-16, as many writers store text that is not ASCII: "Jos" + U+00E9.
+    objects[8] = objects[8].replace(
+        "<< /Department",
+        "<< /Keywords <FEFF004A006F007300E9> /Department",
+    );
+    let path = scratch.write(
+        "accents.pdf",
+        &build_pdf(
+            "1.7",
+            &objects,
+            &format!("/Root 1 0 R /Info 9 0 R /ID [<{ORIGINAL_ID}><{ORIGINAL_ID}>]"),
+        ),
+    );
+    let id = scratch.add(&path);
+    let author = "Jos\u{e9} M\u{fc}ller";
+    let title = "Caf\u{e9} \u{2014} Zo\u{eb}";
+    let request = PdfEditRequest {
+        title: set(title),
+        author: set(author),
+        ..PdfEditRequest::default()
+    };
+    let outcome = scratch.edit(id, &request).unwrap();
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+    let report = scratch.inspect(&outcome.output_path).unwrap();
+    assert_eq!(info_text(&report, "Title").as_deref(), Some(title));
+    assert_eq!(info_text(&report, "Author").as_deref(), Some(author));
+    assert_eq!(info_text(&report, "Keywords").as_deref(), Some("Jos\u{e9}"));
+    let output = fs::read(&outcome.output_path).unwrap();
+    let written = packets(&output);
+    assert_eq!(written.len(), 1);
+    let packet = String::from_utf8(written[0].clone()).unwrap();
+    assert!(packet.contains(title) && packet.contains(author));
+    assert!(packet.contains("<pdf:Keywords>Jos\u{e9}</pdf:Keywords>"));
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn edit_gives_a_new_identifier_when_the_old_one_also_occurs_in_copied_data() {
+    let Some(scratch) = Scratch::new("edit-id-copy") else {
+        return;
+    };
+    let mut objects = edit_objects(false);
+    // An uncompressed copy of an older revision's trailer, kept in a stream qpdf copies unchanged.
+    objects[0] = objects[0].replacen("<< /Type /Catalog", "<< /Type /Catalog /Extra 13 0 R", 1);
+    objects.push(stream(
+        "",
+        &format!("trailer << /ID [<{ORIGINAL_ID}><{ORIGINAL_ID}>] >>"),
+    ));
+    let path = scratch.write(
+        "old-copy.pdf",
+        &build_pdf(
+            "1.7",
+            &objects,
+            &format!("/Root 1 0 R /Info 9 0 R /ID [<{ORIGINAL_ID}><{ORIGINAL_ID}>]"),
+        ),
+    );
+    let id = scratch.add(&path);
+    let request = PdfEditRequest {
+        title: set("New title"),
+        ..PdfEditRequest::default()
+    };
+    let outcome = scratch.edit(id, &request).unwrap();
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+    let output = fs::read(&outcome.output_path).unwrap();
+    // The stream is unchanged, and the trailer has two new strings.
+    assert!(contains(
+        &output,
+        &format!("trailer << /ID [<{ORIGINAL_ID}><{ORIGINAL_ID}>] >>")
+    ));
+    // The last /ID in the file is the trailer's (qpdf writes it last).
+    let trailer_id = output.windows(6).rposition(|w| w == b"/ID [<").unwrap();
+    let (first, second) = ids(&output[trailer_id..]);
+    assert!(first != ORIGINAL_ID && second != ORIGINAL_ID && first != second);
+    assert!(has_warning(&outcome, "could not keep"));
+    assert!(!has_warning(&outcome, "keeps the original's permanent"));
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn edit_writes_new_information_when_info_points_to_something_else() {
+    let Some(scratch) = Scratch::new("edit-info-pages") else {
+        return;
+    };
+    // The trailer's /Info points to the page tree, which holds no document information.
+    let path = scratch.write(
+        "info-pages.pdf",
+        &build_pdf("1.7", &rich_objects(), "/Root 1 0 R /Info 2 0 R"),
+    );
+    let id = scratch.add(&path);
+    let request = PdfEditRequest {
+        title: set("Fresh title"),
+        ..PdfEditRequest::default()
+    };
+    let outcome = scratch.edit(id, &request).unwrap();
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+    let report = scratch.inspect(&outcome.output_path).unwrap();
+    assert_eq!(report.page_count, 1);
+    assert_eq!(
+        report
+            .info
+            .iter()
+            .map(|entry| entry.key.as_str())
+            .collect::<Vec<_>>(),
+        ["Title"]
+    );
+    assert_eq!(info_text(&report, "Title").as_deref(), Some("Fresh title"));
+    scratch.assert_private_folder_empty();
+}

@@ -1144,9 +1144,10 @@ fn random_id() -> Result<String, AppError> {
 /// Overwrites the second `/ID` string qpdf wrote with `second_hex`, in place.
 ///
 /// qpdf writes the ID as `/ID [<first><second>]` in lowercase hex, and writes no other `><` between two
-/// strings outside stream data, which it copies unchanged. `first_hex` is a random value MetaForge chose,
-/// or an original one of at least 16 bytes, so `<first_hex><` occurs exactly once in a correct output;
-/// anything else is refused.
+/// strings outside stream data, which it copies unchanged. When `first_hex` is a random value MetaForge
+/// chose, `<first_hex><` occurs exactly once in a correct output; anything else is refused
+/// ([`AppError::VerificationFailed`]). An original first string that Edit keeps may also occur in copied
+/// stream data (an older copy of the same document); Edit then writes the copy again with a new one.
 fn replace_second_id(path: &Path, first_hex: &str, second_hex: &str) -> Result<(), AppError> {
     let needle = format!("<{first_hex}><");
     let failed = |_| AppError::VerificationFailed;
