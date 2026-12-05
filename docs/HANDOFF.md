@@ -2,7 +2,7 @@
 
 - **Last updated:** 2026-12-05
 - **Current Milestone:** M4 — PDF Corpus Spike & PDF Engine — **inspection, Strip and Edit done through qpdf 12.4.2, each run over the 500-file spike corpus.** Edit (`src-tauri/src/engines/pdf/edit.rs`, `xmp.rs`) sets or clears the eight `/Info` fields, keeps the catalog XMP in step with a minimal packet (PDF/A identification kept with a warning), and shares Strip's save pipeline and output checks. Comment-author anonymisation, verifier checks 5 and 6, the Tauri commands/UI and the qpdf bundling are still to do.
-- **Branch:** `main`. Pushed with the project owner's approval (each push needs it) up to `4d1065d` (CI green on `f1c77fd`, run `47418091802`). **Local, not pushed, CI not run yet:** `3a0470f` `feat(m4): add PDF Edit with /Info and XMP kept in step`, `70cedbc` `fix(m4): apply the review of PDF Edit`, `f0be21c` `fix(m4): write Edit's text exactly and apply the second review`, `1303041` `fix(m4): accept document information whose values share one object`, and the docs commit that adds this file.
+- **Branch:** `main`. Pushed with the project owner's approval (each push needs it) up to `b0fc703` `docs(m4): record PDF Edit, its corpus runs and the next steps`, after `3a0470f` `feat(m4): add PDF Edit with /Info and XMP kept in step`, `70cedbc` `fix(m4): apply the review of PDF Edit`, `f0be21c` `fix(m4): write Edit's text exactly and apply the second review` and `1303041` `fix(m4): accept document information whose values share one object`. CI green on `b0fc703` (run `47492172102`: 190 unit, 28 M2, 30 M3 and 32 M4 tests, the same 280 as locally, with qpdf 12.4.2 restored from the CI cache and its SHA-256 checked on the runner). This commit only records that push and run in this file.
 - **M3:** complete (2026-12-04). Its open items (LibreOffice fixtures, the "Not verified" list below) are unchanged.
 
 ## State
@@ -59,8 +59,7 @@
 9. **A save is refused when the crash journal cannot be written.** Confirm this is the wanted trade-off.
 
 ## Exact Next Step
-1. Push the local Edit commits once the project owner approves, and check CI on them.
-2. The optional toggle that anonymises annotation authors on Strip (PLAN §5.2, "On Strip"), with its own tests.
-3. Bring the Edit corpus probe into the repository as `src-tauri/examples/pdf_edit_corpus.rs`, with its summary in `scripts/labs/expected-output/`, like the Strip run.
-4. Verifier checks 5 and 6.
-5. Bundle qpdf (DLL list via `dumpbin /dependents`, installer resources, `THIRD-PARTY-NOTICES`), then Tauri commands and UI for PDF inspect, Strip and Edit.
+1. The optional toggle that anonymises annotation authors on Strip (PLAN §5.2, "On Strip"), with its own tests.
+2. Bring the Edit corpus probe into the repository as `src-tauri/examples/pdf_edit_corpus.rs`, with its summary in `scripts/labs/expected-output/`, like the Strip run.
+3. Verifier checks 5 and 6.
+4. Bundle qpdf (DLL list via `dumpbin /dependents`, installer resources, `THIRD-PARTY-NOTICES`), then Tauri commands and UI for PDF inspect, Strip and Edit.
