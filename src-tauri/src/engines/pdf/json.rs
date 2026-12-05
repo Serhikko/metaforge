@@ -114,8 +114,9 @@ impl PdfJson {
     pub fn resolve(&self, value: &Node) -> Result<Option<Node>, JsonError> {
         match value.as_text() {
             Some(text) if is_reference(&text) => match self.object(&text).transpose()? {
-                Some(PdfObject::Value(node)) => Ok(Some(node)),
-                Some(PdfObject::Stream { dict }) => Ok(Some(dict)),
+                Some(PdfObject::Value(node))
+                | Some(PdfObject::Stream { dict: node })
+                | Some(PdfObject::StreamData { dict: node, .. }) => Ok(Some(node)),
                 None => Ok(None),
             },
             _ => Ok(Some(value.clone())),
@@ -331,7 +332,15 @@ impl Serialize for Node {
 #[derive(Clone, Debug)]
 pub enum PdfObject {
     Value(Node),
-    Stream { dict: Node },
+    Stream {
+        dict: Node,
+    },
+    /// A stream an update gives new data: its dictionary (which must describe `data` as it is, so no
+    /// `/Filter` for plain bytes) and the bytes. qpdf sets `/Length` itself. Never read from qpdf's JSON.
+    StreamData {
+        dict: Node,
+        data: Vec<u8>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -359,41 +368,75 @@ impl PdfObject {
 
     /// The object's dictionary: its value when that is a dictionary, or its stream dictionary.
     pub fn dict(&self) -> Option<&BTreeMap<String, Node>> {
-        match self {
-            Self::Value(node) | Self::Stream { dict: node } => node.as_dict(),
-        }
+        self.node().as_dict()
     }
 
     pub fn node(&self) -> &Node {
         match self {
-            Self::Value(node) | Self::Stream { dict: node } => node,
+            Self::Value(node)
+            | Self::Stream { dict: node }
+            | Self::StreamData { dict: node, .. } => node,
         }
     }
 
     pub fn node_mut(&mut self) -> &mut Node {
         match self {
-            Self::Value(node) | Self::Stream { dict: node } => node,
+            Self::Value(node)
+            | Self::Stream { dict: node }
+            | Self::StreamData { dict: node, .. } => node,
         }
+    }
+
+    pub fn is_stream(&self) -> bool {
+        !matches!(self, Self::Value(_))
     }
 }
 
 impl Serialize for PdfObject {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        struct StreamDict<'a>(&'a Node);
-        impl Serialize for StreamDict<'_> {
+        struct StreamBody<'a>(&'a Node, Option<&'a [u8]>);
+        impl Serialize for StreamBody<'_> {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                let mut map = serializer.serialize_map(Some(1))?;
+                let mut map = serializer.serialize_map(None)?;
                 map.serialize_entry("dict", self.0)?;
+                if let Some(data) = self.1 {
+                    map.serialize_entry("data", &base64(data))?;
+                }
                 map.end()
             }
         }
         let mut map = serializer.serialize_map(Some(1))?;
         match self {
             Self::Value(node) => map.serialize_entry("value", node)?,
-            Self::Stream { dict } => map.serialize_entry("stream", &StreamDict(dict))?,
+            Self::Stream { dict } => map.serialize_entry("stream", &StreamBody(dict, None))?,
+            Self::StreamData { dict, data } => {
+                map.serialize_entry("stream", &StreamBody(dict, Some(data)))?;
+            }
         }
         map.end()
     }
+}
+
+/// Standard base64 with padding (RFC 4648), the form qpdf's JSON takes stream data in.
+pub fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let triple = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, &b)| acc | (u32::from(b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(
+                    ALPHABET[((triple >> (18 - 6 * i)) & 0x3F) as usize],
+                ));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// Builds the document qpdf's `--update-from-json` takes: the header of the JSON it was read from, and the
@@ -483,6 +526,30 @@ mod tests {
         for bad in ["1 0", "1 0 R ", "a 0 R", "1  0 R", "/Name", "u:1 0 R", ""] {
             assert!(!is_reference(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn encodes_base64() {
+        for (bytes, encoded) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+            (&[0xFF, 0xFE, 0x00, 0x3F], "//4APw=="),
+        ] {
+            assert_eq!(base64(bytes), encoded);
+        }
+        let stream = PdfObject::StreamData {
+            dict: Node::parse(&raw(r#"{"/Type":"/Metadata"}"#)).unwrap(),
+            data: b"<x/>".to_vec(),
+        };
+        assert_eq!(
+            serde_json::to_string(&stream).unwrap(),
+            r#"{"stream":{"dict":{"/Type":"/Metadata"},"data":"PHgvPg=="}}"#
+        );
     }
 
     #[test]

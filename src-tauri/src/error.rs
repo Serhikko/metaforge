@@ -106,7 +106,7 @@ pub enum AppError {
     )]
     PdfDamaged,
     #[error(
-        "This PDF is digitally signed. A cleaned copy would no longer carry a valid signature. Confirm to continue anyway."
+        "This PDF is digitally signed. A changed copy would no longer carry a valid signature. Confirm to continue anyway."
     )]
     PdfSigned,
     #[error(

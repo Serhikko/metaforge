@@ -4,14 +4,19 @@
 //! need qpdf installed by `scripts/fetch-qpdf.ps1`: they are skipped without it locally and fail without it
 //! in CI.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use metaforge_lib::engines::FieldEdit;
+use metaforge_lib::engines::pdf::xmp::{self, Field, PdfaId};
 use metaforge_lib::engines::pdf::{
-    InfoValue, PdfReport, PdfStripRequest, Qpdf, inspect_pdf, inspect_pdf_reader, save_pdf_strip,
+    InfoValue, PdfEditRequest, PdfReport, PdfStripRequest, Qpdf, inspect_pdf, inspect_pdf_reader,
+    save_pdf_edit, save_pdf_strip,
 };
+use metaforge_lib::engines::timestamps::typed_time::TypedTime;
 use metaforge_lib::error::AppError;
 use metaforge_lib::registry::{FileId, FileRegistry, Registration};
 use metaforge_lib::safety::replace::{ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps};
@@ -98,6 +103,21 @@ impl Scratch {
             },
             SaveMode::Copy {
                 suffix: "_clean".to_owned(),
+            },
+            TargetOsTimestamps::default(),
+            false,
+        )
+    }
+
+    fn edit(&self, id: FileId, request: &PdfEditRequest) -> Result<ReplaceOutcome, SaveError> {
+        save_pdf_edit(
+            &self.qpdf,
+            &self.journal,
+            &self.registry,
+            id,
+            request,
+            SaveMode::Copy {
+                suffix: "_edited".to_owned(),
             },
             TargetOsTimestamps::default(),
             false,
@@ -250,6 +270,78 @@ fn ids(bytes: &[u8]) -> (String, String) {
     let (first, rest) = rest.split_once("><").unwrap();
     let (second, _) = rest.split_once('>').unwrap();
     (first.to_owned(), second.to_owned())
+}
+
+/// An XMP packet as PDF programs write it: document information, a PDF/A claim when `pdfa` is true, and
+/// editing history that Edit does not keep. The keywords and the creating application are only here.
+fn xmp_text(pdfa: bool) -> String {
+    let claim = if pdfa {
+        " xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\" pdfaid:part=\"1\" pdfaid:conformance=\"B\""
+    } else {
+        ""
+    };
+    let bom = char::from_u32(0xFEFF).unwrap();
+    format!(
+        "<?xpacket begin=\"{bom}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+         <x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+         <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+         xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\" \
+         xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\"{claim} \
+         pdf:Keywords=\"alpha, beta\" xmp:CreatorTool=\"Fictional Editor 2.0\">\n\
+         <dc:creator><rdf:Seq><rdf:li>Jane Example</rdf:li></rdf:Seq></dc:creator>\n\
+         <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Old title</rdf:li></rdf:Alt></dc:title>\n\
+         <xmpMM:DocumentID>uuid:fictional-0001</xmpMM:DocumentID>\n\
+         </rdf:Description></rdf:RDF></x:xmpmeta>\n\
+         <?xpacket end=\"w\"?>"
+    )
+}
+
+/// The rich document with a full XMP packet, an extra `/Info` entry, and no name in the picture's XMP.
+fn edit_objects(pdfa: bool) -> Vec<String> {
+    let mut objects = rich_objects();
+    objects[4] = stream("/Type /Metadata /Subtype /XML", &xmp_text(pdfa));
+    objects[7] = stream(
+        "/Type /Metadata /Subtype /XML",
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><owner>Picture Owner</owner></x:xmpmeta>",
+    );
+    objects[8] = objects[8].replace("<< /Author", "<< /Department (Fictional Unit) /Author");
+    objects
+}
+
+fn edit_pdf(pdfa: bool) -> Vec<u8> {
+    build_pdf(
+        "1.7",
+        &edit_objects(pdfa),
+        &format!("/Root 1 0 R /Info 9 0 R /ID [<{ORIGINAL_ID}><{ORIGINAL_ID}>]"),
+    )
+}
+
+fn set(value: &str) -> FieldEdit<String> {
+    FieldEdit::Set {
+        value: value.to_owned(),
+    }
+}
+
+/// The XMP packets in a file written by qpdf (it stores the packet Edit gives it as it is).
+fn packets(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let begin = b"<?xpacket begin=".as_slice();
+    let end = b"<?xpacket end=\"w\"?>".as_slice();
+    let mut found = Vec::new();
+    let mut rest = bytes;
+    while let Some(start) = rest.windows(begin.len()).position(|w| w == begin) {
+        let tail = &rest[start..];
+        let stop = tail.windows(end.len()).position(|w| w == end).unwrap() + end.len();
+        found.push(tail[..stop].to_vec());
+        rest = &tail[stop..];
+    }
+    found
+}
+
+fn has_warning(outcome: &ReplaceOutcome, text: &str) -> bool {
+    outcome
+        .warnings
+        .iter()
+        .any(|warning| warning.contains(text))
 }
 
 fn info_text(report: &PdfReport, key: &str) -> Option<String> {
@@ -529,6 +621,14 @@ fn encrypted_files_are_shown_but_not_changed() {
             scratch.strip(id, false).unwrap_err().error,
             AppError::PdfEncrypted
         );
+        let request = PdfEditRequest {
+            title: set("New title"),
+            ..PdfEditRequest::default()
+        };
+        assert_eq!(
+            scratch.edit(id, &request).unwrap_err().error,
+            AppError::PdfEncrypted
+        );
         assert_eq!(fs::read(path).unwrap(), before);
     }
     assert_eq!(
@@ -552,6 +652,14 @@ fn damaged_files_are_shown_but_not_changed() {
     let id = scratch.add(&path);
     assert_eq!(
         scratch.strip(id, false).unwrap_err().error,
+        AppError::PdfDamaged
+    );
+    let request = PdfEditRequest {
+        title: set("New title"),
+        ..PdfEditRequest::default()
+    };
+    assert_eq!(
+        scratch.edit(id, &request).unwrap_err().error,
         AppError::PdfDamaged
     );
     assert_eq!(scratch.docs_entries(), ["damaged.pdf"]);
@@ -592,6 +700,22 @@ fn signed_files_need_confirmation() {
             .any(|w| w.contains("digital signature"))
     );
     assert!(scratch.qpdf_check_passes(&outcome.output_path));
+
+    let mut request = PdfEditRequest {
+        title: set("New title"),
+        ..PdfEditRequest::default()
+    };
+    assert_eq!(
+        scratch.edit(id, &request).unwrap_err().error,
+        AppError::PdfSigned
+    );
+    request.allow_breaking_signature = true;
+    let outcome = scratch.edit(id, &request).unwrap();
+    assert!(has_warning(&outcome, "not valid in the edited copy"));
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+    let report = scratch.inspect(&outcome.output_path).unwrap();
+    assert_eq!(info_text(&report, "Title").as_deref(), Some("New title"));
+    assert!(report.is_signed);
 }
 
 #[test]
@@ -920,5 +1044,329 @@ fn numbers_qpdf_cannot_describe_are_refused_as_unreadable() {
     );
     assert_eq!(fs::read(&path).unwrap(), original);
     assert_eq!(scratch.docs_entries(), ["plus-sign.pdf"]);
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn edit_sets_fields_and_writes_a_matching_xmp_packet() {
+    let Some(scratch) = Scratch::new("edit") else {
+        return;
+    };
+    let original = edit_pdf(true);
+    let path = scratch.write("report.pdf", &original);
+    let id = scratch.add(&path);
+    let title = "\u{041E}\u{0442}\u{0447}\u{0451}\u{0442}";
+    let subject = "\u{62A5}\u{544A}";
+    let request = PdfEditRequest {
+        title: set(title),
+        author: FieldEdit::Clear,
+        subject: set(subject),
+        created: FieldEdit::Set {
+            value: TypedTime::parse_iso("2021-03-04T05:06:07+01:00").unwrap(),
+        },
+        ..PdfEditRequest::default()
+    };
+    let outcome = scratch.edit(id, &request).unwrap();
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        original,
+        "the original must not change"
+    );
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+    let output = fs::read(&outcome.output_path).unwrap();
+
+    let report = scratch.inspect(&outcome.output_path).unwrap();
+    assert_eq!(info_text(&report, "Title").as_deref(), Some(title));
+    assert_eq!(info_text(&report, "Subject").as_deref(), Some(subject));
+    assert_eq!(info_text(&report, "Author"), None);
+    assert_eq!(
+        info_text(&report, "CreationDate").as_deref(),
+        Some("D:20210304050607+01'00'")
+    );
+    // Entries the request leaves alone are kept.
+    assert_eq!(
+        info_text(&report, "Producer").as_deref(),
+        Some("Fictional Writer 1.0")
+    );
+    assert_eq!(
+        info_text(&report, "Department").as_deref(),
+        Some("Fictional Unit")
+    );
+
+    // The packet holds the new information, the values only the old packet had, and the PDF/A claim; the
+    // old author, title and editing history are gone.
+    let fields = BTreeMap::from([
+        (Field::Title, vec![title.to_owned()]),
+        (Field::Subject, vec![subject.to_owned()]),
+        (Field::Keywords, vec!["alpha, beta".to_owned()]),
+        (Field::Creator, vec!["Fictional Editor 2.0".to_owned()]),
+        (Field::Producer, vec!["Fictional Writer 1.0".to_owned()]),
+        (
+            Field::CreationDate,
+            vec!["2021-03-04T05:06:07+01:00".to_owned()],
+        ),
+    ]);
+    let pdfa = PdfaId {
+        part: "1".to_owned(),
+        conformance: Some("B".to_owned()),
+        amendment: None,
+        revision: None,
+    };
+    assert_eq!(
+        packets(&output),
+        [xmp::packet(&fields, Some(&pdfa)).unwrap()]
+    );
+    assert!(report.has_xmp);
+    assert!(!contains(&output, "Jane Example"));
+    assert!(!contains(&output, "Old title") && !contains(&output, "uuid:fictional"));
+
+    // The permanent identifier is kept, with a note; the second one is new.
+    let (first, second) = ids(&output);
+    assert_eq!(first, ORIGINAL_ID);
+    assert_ne!(second, ORIGINAL_ID);
+    assert_eq!(second.len(), 32);
+    assert!(has_warning(&outcome, "permanent file identifier"));
+
+    assert!(has_warning(&outcome, "short version"));
+    assert!(has_warning(&outcome, "PDF/A"));
+    assert!(has_warning(&outcome, "Strip removes it"));
+    assert_eq!(scratch.docs_entries(), ["report.pdf", "report_edited.pdf"]);
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn edit_in_place_can_replace_the_identifier_and_drop_other_entries() {
+    let Some(scratch) = Scratch::new("edit-in-place") else {
+        return;
+    };
+    let path = scratch.write("report.pdf", &edit_pdf(false));
+    let id = scratch.add(&path);
+    let request = PdfEditRequest {
+        title: set("Plain title"),
+        remove_other_entries: true,
+        new_document_id: true,
+        ..PdfEditRequest::default()
+    };
+    let outcome = save_pdf_edit(
+        &scratch.qpdf,
+        &scratch.journal,
+        &scratch.registry,
+        id,
+        &request,
+        SaveMode::OverwriteInPlace {
+            confirmed_irreversible: true,
+            allow_readonly: false,
+        },
+        TargetOsTimestamps::default(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::canonicalize(&outcome.output_path).unwrap(),
+        fs::canonicalize(&path).unwrap()
+    );
+    assert_eq!(scratch.docs_entries(), ["report.pdf"]);
+    assert!(scratch.qpdf_check_passes(&path));
+
+    // The registry was refreshed, so the same id opens the edited file.
+    let report = inspect_pdf(&scratch.qpdf, &scratch.registry, id, false).unwrap();
+    assert_eq!(info_text(&report, "Title").as_deref(), Some("Plain title"));
+    assert_eq!(
+        info_text(&report, "Author").as_deref(),
+        Some("Jane Example")
+    );
+    assert_eq!(info_text(&report, "Department"), None);
+    let output = fs::read(&path).unwrap();
+    assert!(!contains(&output, "Fictional Unit"));
+    let (first, second) = ids(&output);
+    assert!(first != ORIGINAL_ID && second != ORIGINAL_ID && first != second);
+    assert!(!has_warning(&outcome, "permanent file identifier"));
+    assert!(!has_warning(&outcome, "PDF/A"));
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn clearing_every_field_removes_the_information_and_the_xmp() {
+    for pdfa in [false, true] {
+        let Some(scratch) = Scratch::new(if pdfa { "clear-pdfa" } else { "clear" }) else {
+            return;
+        };
+        let path = scratch.write("report.pdf", &edit_pdf(pdfa));
+        let id = scratch.add(&path);
+        let request = PdfEditRequest {
+            title: FieldEdit::Clear,
+            author: FieldEdit::Clear,
+            subject: FieldEdit::Clear,
+            keywords: FieldEdit::Clear,
+            creator: FieldEdit::Clear,
+            producer: FieldEdit::Clear,
+            created: FieldEdit::Clear,
+            modified: FieldEdit::Clear,
+            remove_other_entries: true,
+            ..PdfEditRequest::default()
+        };
+        let outcome = scratch.edit(id, &request).unwrap();
+        assert!(scratch.qpdf_check_passes(&outcome.output_path));
+        let output = fs::read(&outcome.output_path).unwrap();
+        let report = scratch.inspect(&outcome.output_path).unwrap();
+        assert!(report.info.is_empty());
+        assert!(!contains(&output, "/Info"));
+        for gone in [
+            "Jane Example",
+            "Fictional Writer",
+            "Fictional Editor",
+            "Fictional Unit",
+            "alpha, beta",
+        ] {
+            assert!(!contains(&output, gone), "{gone}");
+        }
+        if pdfa {
+            // Only the PDF/A claim is left.
+            let claim = PdfaId {
+                part: "1".to_owned(),
+                conformance: Some("B".to_owned()),
+                amendment: None,
+                revision: None,
+            };
+            assert_eq!(
+                packets(&output),
+                [xmp::packet(&BTreeMap::new(), Some(&claim)).unwrap()]
+            );
+            assert!(report.has_xmp);
+            assert!(has_warning(&outcome, "PDF/A"));
+        } else {
+            assert!(packets(&output).is_empty());
+            assert!(!report.has_xmp);
+            assert!(has_warning(&outcome, "XMP metadata was removed"));
+        }
+        scratch.assert_private_folder_empty();
+    }
+}
+
+#[test]
+fn edit_adds_information_but_no_xmp_to_a_bare_file() {
+    let Some(scratch) = Scratch::new("edit-bare") else {
+        return;
+    };
+    let objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R >>"
+            .to_owned(),
+        stream("", "0 0 m 10 10 l S"),
+    ];
+    let path = scratch.write("bare.pdf", &build_pdf("1.4", &objects, "/Root 1 0 R"));
+    let id = scratch.add(&path);
+    let request = PdfEditRequest {
+        title: set("Fresh title"),
+        author: set("A. Writer"),
+        ..PdfEditRequest::default()
+    };
+    let outcome = scratch.edit(id, &request).unwrap();
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+    let output = fs::read(&outcome.output_path).unwrap();
+    let report = scratch.inspect(&outcome.output_path).unwrap();
+    assert_eq!(info_text(&report, "Title").as_deref(), Some("Fresh title"));
+    assert_eq!(info_text(&report, "Author").as_deref(), Some("A. Writer"));
+    assert!(!report.has_xmp && packets(&output).is_empty());
+    let (first, second) = ids(&output);
+    assert!(first != second && first.len() == 32);
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .all(|w| !w.contains("XMP") && !w.contains("identifier")),
+        "{:?}",
+        outcome.warnings
+    );
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn edit_handles_object_and_cross_reference_streams() {
+    let Some(scratch) = Scratch::new("edit-objstm") else {
+        return;
+    };
+    scratch.write("plain.pdf", &edit_pdf(true));
+    scratch.qpdf(&["--object-streams=generate", "plain.pdf", "packed.pdf"]);
+    let path = scratch.root.join("docs").join("packed.pdf");
+    assert!(contains(&fs::read(&path).unwrap(), "/ObjStm"));
+
+    let id = scratch.add(&path);
+    let request = PdfEditRequest {
+        title: set("Packed title"),
+        author: FieldEdit::Clear,
+        ..PdfEditRequest::default()
+    };
+    let outcome = scratch.edit(id, &request).unwrap();
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+    let output = fs::read(&outcome.output_path).unwrap();
+    assert!(contains(&output, "/XRef"));
+    let report = scratch.inspect(&outcome.output_path).unwrap();
+    assert_eq!(info_text(&report, "Title").as_deref(), Some("Packed title"));
+    assert_eq!(info_text(&report, "Author"), None);
+    assert!(report.has_xmp);
+    let packets = packets(&output);
+    assert_eq!(packets.len(), 1);
+    assert!(contains(&packets[0], "Packed title") && !contains(&packets[0], "Jane Example"));
+    assert_eq!(ids(&output).0, ORIGINAL_ID);
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn edit_replaces_xmp_it_cannot_read_without_keeping_any_of_it() {
+    let Some(scratch) = Scratch::new("edit-unreadable") else {
+        return;
+    };
+    let mut objects = rich_objects();
+    // A packet with a document type declaration, which MetaForge never parses.
+    objects[4] = stream(
+        "/Type /Metadata /Subtype /XML",
+        "<!DOCTYPE x [<!ENTITY a \"Hidden Name\">]><x:xmpmeta xmlns:x=\"adobe:ns:meta/\">&a;</x:xmpmeta>",
+    );
+    let path = scratch.write(
+        "unreadable.pdf",
+        &build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R"),
+    );
+    let id = scratch.add(&path);
+    let request = PdfEditRequest {
+        title: set("Readable title"),
+        ..PdfEditRequest::default()
+    };
+    let outcome = scratch.edit(id, &request).unwrap();
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+    assert!(has_warning(&outcome, "could not read"));
+    let output = fs::read(&outcome.output_path).unwrap();
+    assert!(!contains(&output, "Hidden Name") && !contains(&output, "<!DOCTYPE"));
+    let packets = packets(&output);
+    assert_eq!(packets.len(), 1);
+    assert!(contains(&packets[0], "Readable title"));
+    // The author is still in /Info, so the new packet holds it too.
+    assert!(contains(&packets[0], "Jane Example"));
+}
+
+#[test]
+fn edit_refuses_values_pdf_metadata_cannot_hold() {
+    let Some(scratch) = Scratch::new("edit-invalid") else {
+        return;
+    };
+    let original = edit_pdf(false);
+    let path = scratch.write("report.pdf", &original);
+    let id = scratch.add(&path);
+    for request in [
+        PdfEditRequest {
+            title: set("bell\u{7}"),
+            ..PdfEditRequest::default()
+        },
+        PdfEditRequest {
+            keywords: set(&"k".repeat(4097)),
+            ..PdfEditRequest::default()
+        },
+    ] {
+        let error = scratch.edit(id, &request).unwrap_err().error;
+        assert!(matches!(error, AppError::InvalidProperty(_)), "{error:?}");
+    }
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(scratch.docs_entries(), ["report.pdf"]);
     scratch.assert_private_folder_empty();
 }

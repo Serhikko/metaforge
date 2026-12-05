@@ -1,4 +1,4 @@
-//! PDF engine (M4): inspection and Strip through the bundled qpdf (ADR-008 outcome, PLAN §5.2).
+//! PDF engine (M4): inspection, Strip and Edit through the bundled qpdf (ADR-008 outcome, PLAN §5.2).
 //!
 //! qpdf is both reader and writer. Its JSON is the engine's view of a file (lopdf is not used by the app:
 //! the spike found it rounds real numbers, and qpdf keeps the parsing of untrusted files out of MetaForge's
@@ -9,19 +9,22 @@
 //! 2. qpdf's JSON of the copy is read. Encrypted files, and files qpdf had to repair or guess at
 //!    (see [`qpdf::judge`]), are refused. Only the objects the file uses (those the trailer leads to)
 //!    are scanned; qpdf does not write the others.
-//! 3. The edit is an `--update-from-json` document built from that JSON. Where it can, it empties the
-//!    object a metadata entry points to (qpdf then leaves the entry out); otherwise it replaces the object
-//!    holding the entry whole, with all other values' text kept exactly. qpdf's JSON shows text strings
-//!    decoded (`u:`) and would write them back in its own encoding, so a file whose rewritten objects
-//!    still hold such text is refused rather than changed.
+//! 3. The change is an `--update-from-json` document built from that JSON. Strip empties, where it can,
+//!    the object a metadata entry points to (qpdf then leaves the entry out); otherwise it replaces the
+//!    object holding the entry whole, with all other values' text kept exactly. Edit ([`edit`]) replaces
+//!    the `/Info` dictionary and the document's XMP packet. qpdf's JSON shows text strings decoded (`u:`)
+//!    and would write them back in its own encoding, so a file whose rewritten objects (other than the
+//!    `/Info` Edit writes) still hold such text is refused rather than changed.
 //! 4. qpdf rewrites the file with `--stream-data=preserve` (stream bytes copied unchanged, only objects
-//!    reachable from the trailer, one revision) into a private output, and both `/ID` strings are made
-//!    random.
+//!    reachable from the trailer, one revision) into a private output, and the `/ID` strings are made
+//!    random (Edit may keep the first).
 //! 5. The output must pass `qpdf --check` and a structural re-read; only then is it copied into a staged
 //!    file beside the original, compared byte for byte, and committed by the safe-replace pipeline.
 
+pub mod edit;
 pub mod json;
 pub mod qpdf;
+pub mod xmp;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -38,6 +41,7 @@ use crate::safety::replace::{
     ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps, commit_staged_file,
 };
 use crate::safety::staging::{PrivateTempFile, StagedFile, StagingJournal, check_free_space};
+pub use edit::{PdfEditRequest, save_pdf_edit};
 use json::{JsonError, Node, PdfJson, PdfObject, is_reference, update_document};
 pub use qpdf::Qpdf;
 use qpdf::{Judgement, judge, only_inherited_warnings};
@@ -199,6 +203,33 @@ pub fn save_pdf_strip(
     final_os_times: TargetOsTimestamps,
     allow_cloud_recall: bool,
 ) -> Result<ReplaceOutcome, SaveError> {
+    save_checked(
+        qpdf,
+        journal,
+        registry,
+        id,
+        mode,
+        final_os_times,
+        allow_cloud_recall,
+        |input| strip_private(qpdf, input, request),
+    )
+}
+
+/// The save every PDF change shares: the verified original is copied into a private file, `work` turns
+/// that copy into a checked output, and the output is copied into a staged file beside the original,
+/// compared byte for byte and committed by the safe-replace pipeline. The outcome's warnings end with the
+/// notes `work` returned.
+#[allow(clippy::too_many_arguments)]
+fn save_checked(
+    qpdf: &Qpdf,
+    journal: &Arc<StagingJournal>,
+    registry: &FileRegistry,
+    id: FileId,
+    mode: SaveMode,
+    final_os_times: TargetOsTimestamps,
+    allow_cloud_recall: bool,
+    work: impl FnOnce(&PrivateTempFile) -> Result<Checked, AppError>,
+) -> Result<ReplaceOutcome, SaveError> {
     let mut verified_input = registry.open_verified(id, allow_cloud_recall)?;
     let parent = verified_input
         .path
@@ -213,25 +244,25 @@ pub fn save_pdf_strip(
         .to_owned();
 
     let input = copy_to_private(qpdf, &mut verified_input.file, verified_input.snapshot.size)?;
-    let stripped = strip_private(qpdf, &input, request)?;
+    let checked = work(&input)?;
     drop(input);
 
-    let output_len = std::fs::metadata(stripped.output.path())
+    let output_len = std::fs::metadata(checked.output.path())
         .map_err(AppError::from)?
         .len();
     let mut staged = StagedFile::create_in(journal, &parent, &hint, output_len)?;
     {
         let writer = staged.writer()?;
-        let mut source = File::open(stripped.output.path()).map_err(AppError::from)?;
+        let mut source = File::open(checked.output.path()).map_err(AppError::from)?;
         io::copy(&mut source, writer).map_err(AppError::from)?;
     }
-    let reference = stripped.output.path().to_path_buf();
+    let reference = checked.output.path().to_path_buf();
     let verified_staged =
         staged.verify_with(|staged_path| match same_contents(staged_path, &reference) {
             Ok(true) => Ok(()),
             _ => Err(()),
         })?;
-    drop(stripped.output);
+    drop(checked.output);
 
     let is_in_place = matches!(mode, SaveMode::OverwriteInPlace { .. });
     match commit_staged_file(
@@ -245,7 +276,7 @@ pub fn save_pdf_strip(
             if is_in_place && let Some(placed) = outcome.placed {
                 let _ = registry.refresh_after_save(id, placed);
             }
-            outcome.warnings.extend(stripped.notes);
+            outcome.warnings.extend(checked.notes);
             Ok(outcome)
         }
         Err(failure) => {
@@ -257,19 +288,21 @@ pub fn save_pdf_strip(
     }
 }
 
-/// A checked Strip output in the private folder, and what to tell the user about it.
-struct Stripped {
+/// A checked output in the private folder, and what to tell the user about it.
+struct Checked {
     output: PrivateTempFile,
     notes: Vec<String>,
 }
 
-fn strip_private(
+/// qpdf's JSON of a private copy that may be changed: not encrypted (a plain write keeps encryption, and
+/// MetaForge does not change encrypted files at all), nothing qpdf had to repair or guess at, and not
+/// signed unless the caller accepts that the signature breaks. Returns the JSON and a scan of it.
+fn read_changeable(
     qpdf: &Qpdf,
     input: &PrivateTempFile,
-    request: &PdfStripRequest,
-) -> Result<Stripped, AppError> {
+    allow_breaking_signature: bool,
+) -> Result<(PdfJson, Findings), AppError> {
     let (doc, judgement) = read_json(qpdf, input)?;
-    // A plain write keeps encryption; MetaForge does not change encrypted files at all.
     if doc.encrypted {
         return Err(AppError::PdfEncrypted);
     }
@@ -277,16 +310,56 @@ fn strip_private(
         return Err(AppError::PdfDamaged);
     }
     let findings = scan(&doc).map_err(json_error)?;
-    if findings.signed && !request.allow_breaking_signature {
+    if findings.signed && !allow_breaking_signature {
         return Err(AppError::PdfSigned);
     }
+    Ok((doc, findings))
+}
+
+fn strip_private(
+    qpdf: &Qpdf,
+    input: &PrivateTempFile,
+    request: &PdfStripRequest,
+) -> Result<Checked, AppError> {
+    let (doc, findings) = read_changeable(qpdf, input, request.allow_breaking_signature)?;
     let min_version = min_version_arg(&doc)?;
 
     let first_id = random_id()?;
     let placeholder_id = random_id()?;
     let update = strip_update(&doc, [&first_id, &placeholder_id])?;
+    let (output, second_id) =
+        write_update(qpdf, input, &update, min_version.as_deref(), &first_id)?;
+
+    let (written, verified) = verify_written(qpdf, input, &output, &doc, [&first_id, &second_id])?;
+    let kept = &verified.kept;
+    let has_info = written
+        .trailer()
+        .ok()
+        .and_then(|trailer| trailer.dict().map(|d| d.contains_key("/Info")));
+    if kept.metadata_keys + kept.piece_info + kept.last_modified + kept.thumbnails != 0
+        || has_info != Some(false)
+    {
+        return Err(AppError::VerificationFailed);
+    }
+    Ok(Checked {
+        output,
+        notes: strip_notes(&findings, &verified),
+    })
+}
+
+/// Writes `update` over the private copy `input` with qpdf (stream bytes copied unchanged, only the
+/// objects the trailer leads to, one revision) into a new private output, and gives the output a random
+/// second `/ID` string. `first_id` is the first `/ID` string the update's trailer gives, as lowercase hex.
+/// Returns the output and its second `/ID` string.
+fn write_update(
+    qpdf: &Qpdf,
+    input: &PrivateTempFile,
+    update: &[u8],
+    min_version: Option<&str>,
+    first_id: &str,
+) -> Result<(PrivateTempFile, String), AppError> {
     let (update_file, mut writer) = PrivateTempFile::create(qpdf.private_dir(), "pdf-update")?;
-    writer.write_all(&update).map_err(AppError::from)?;
+    writer.write_all(update).map_err(AppError::from)?;
     drop(writer);
     let (output, writer) = PrivateTempFile::create(qpdf.private_dir(), "pdf-output")?;
     drop(writer);
@@ -297,7 +370,7 @@ fn strip_private(
         "--stream-data=preserve",
         "--deterministic-id",
     ];
-    if let Some(arg) = &min_version {
+    if let Some(arg) = min_version {
         args.push(arg);
     }
     args.extend([input.name(), output.name()]);
@@ -310,16 +383,11 @@ fn strip_private(
     // qpdf keeps the first /ID string it is given and, with --deterministic-id, derives the second from
     // the written bytes; it is replaced with random bytes of the same length, which moves no offset.
     let second_id = random_id()?;
-    replace_second_id(output.path(), &first_id, &second_id)?;
-
-    let verified = verify_output(qpdf, input, &output, &doc, [&first_id, &second_id])?;
-    Ok(Stripped {
-        output,
-        notes: strip_notes(&findings, &verified),
-    })
+    replace_second_id(output.path(), first_id, &second_id)?;
+    Ok((output, second_id))
 }
 
-/// What [`verify_output`] found in a checked output.
+/// What [`verify_written`] found in a checked output.
 struct Verified {
     /// What the output still carries.
     kept: Findings,
@@ -328,16 +396,17 @@ struct Verified {
     inherited_damage: bool,
 }
 
-/// Checks a Strip output before anything is written beside the original: qpdf finds no problem in it that
-/// it does not also find in the original, it has the same number of pages, no `/Info`, exactly the new
-/// `/ID`, none of [`STRIPPED_KEYS`], and an Adobe extension level as it was.
-fn verify_output(
+/// The checks every output passes before anything is written beside the original: qpdf finds no problem
+/// in it that it does not also find in the original, it reads cleanly, unencrypted, with the same number
+/// of pages, its `/ID` is exactly `ids`, and its Adobe extension level is as it was. Returns the output's
+/// JSON for the change's own checks.
+fn verify_written(
     qpdf: &Qpdf,
     input: &PrivateTempFile,
     output: &PrivateTempFile,
     input_doc: &PdfJson,
     ids: [&str; 2],
-) -> Result<Verified, AppError> {
+) -> Result<(PdfJson, Verified), AppError> {
     let failed = |_| AppError::VerificationFailed;
     let checked = qpdf.run(&["--check", output.name()], SMALL_OUTPUT_BYTES)?;
     let mut inherited_damage = false;
@@ -359,18 +428,13 @@ fn verify_output(
         return Err(AppError::VerificationFailed);
     }
     let findings = scan(&doc).map_err(|_| AppError::VerificationFailed)?;
-    if findings.metadata_keys + findings.piece_info + findings.last_modified + findings.thumbnails
-        != 0
-    {
-        return Err(AppError::VerificationFailed);
-    }
     let trailer = doc.trailer().map_err(|_| AppError::VerificationFailed)?;
-    let trailer = trailer.dict().ok_or(AppError::VerificationFailed)?;
     let id_strings = trailer
-        .get("/ID")
+        .dict()
+        .and_then(|d| d.get("/ID"))
         .and_then(Node::as_array)
         .map(<[Node]>::len);
-    if trailer.contains_key("/Info") || id_strings != Some(2) {
+    if id_strings != Some(2) {
         return Err(AppError::VerificationFailed);
     }
     // The /ID is checked on the bytes, as qpdf writes it: its JSON may show random bytes as text.
@@ -386,10 +450,13 @@ fn verify_output(
     if adbe_before.map(|(version, _)| version) != adbe_after.map(|(version, _)| version) {
         return Err(AppError::VerificationFailed);
     }
-    Ok(Verified {
-        kept: findings,
-        inherited_damage,
-    })
+    Ok((
+        doc,
+        Verified {
+            kept: findings,
+            inherited_damage,
+        },
+    ))
 }
 
 /// Sentences for the user about what Strip left in place or changed beyond metadata: `input` is what the
@@ -533,6 +600,20 @@ fn reachable(doc: &PdfJson) -> BTreeSet<&str> {
         }
     }
     found
+}
+
+/// How often each object (`"N G R"`) is pointed to from the objects qpdf writes: those in `reachable`, and
+/// the trailer.
+fn pointer_counts<'a>(doc: &'a PdfJson, reachable: &BTreeSet<&'a str>) -> BTreeMap<&'a str, usize> {
+    let mut pointers: BTreeMap<&str, usize> = BTreeMap::new();
+    for key in reachable.iter().copied().chain(["trailer"]) {
+        if let Some(raw) = doc.objects.get(key) {
+            for reference in json::references(raw.get()) {
+                *pointers.entry(reference).or_default() += 1;
+            }
+        }
+    }
+    pointers
 }
 
 /// What a scan of every used object found.
@@ -814,14 +895,7 @@ fn info_value(value: &Node) -> InfoValue {
 fn strip_update(doc: &PdfJson, ids: [&str; 2]) -> Result<Vec<u8>, AppError> {
     let reachable = reachable(doc);
     // How often each object is pointed to from the objects qpdf will write...
-    let mut pointers: BTreeMap<&str, usize> = BTreeMap::new();
-    for key in reachable.iter().copied().chain(["trailer"]) {
-        if let Some(raw) = doc.objects.get(key) {
-            for reference in json::references(raw.get()) {
-                *pointers.entry(reference).or_default() += 1;
-            }
-        }
-    }
+    let pointers = pointer_counts(doc, &reachable);
     // ...and how often by each stripped entry; with the entries each object holds.
     let mut keyed: BTreeMap<(&str, String), usize> = BTreeMap::new();
     let mut holders = Vec::new();
@@ -976,10 +1050,12 @@ fn is_info_dict(object: &PdfObject) -> bool {
 /// An XMP metadata stream: `/Type /Metadata` or `/Subtype /XML`.
 fn is_xmp_stream(object: &PdfObject) -> bool {
     match object {
-        PdfObject::Stream { dict } => dict.as_dict().is_some_and(|d| {
-            d.get("/Type").is_some_and(|t| t.is_name("/Metadata"))
-                || d.get("/Subtype").is_some_and(|t| t.is_name("/XML"))
-        }),
+        PdfObject::Stream { dict } | PdfObject::StreamData { dict, .. } => {
+            dict.as_dict().is_some_and(|d| {
+                d.get("/Type").is_some_and(|t| t.is_name("/Metadata"))
+                    || d.get("/Subtype").is_some_and(|t| t.is_name("/XML"))
+            })
+        }
         PdfObject::Value(_) => false,
     }
 }

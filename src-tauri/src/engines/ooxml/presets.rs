@@ -6,21 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use super::parts::OoxmlKind;
 use super::w3cdtf::OoxmlDate;
+pub use crate::engines::FieldEdit;
 use crate::engines::timestamps::precision::TimestampProducer;
 use crate::engines::timestamps::typed_time::TypedTime;
 use crate::error::AppError;
-
-/// Tri-state field edit: leave untouched, clear/remove, or set to a new value.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "camelCase")]
-pub enum FieldEdit<T> {
-    #[default]
-    Leave,
-    Clear,
-    Set {
-        value: T,
-    },
-}
 
 /// Complete, explicit OOXML edit & clean specification.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
