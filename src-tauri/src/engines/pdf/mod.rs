@@ -14,13 +14,15 @@
 //!    object holding the entry whole, with all other values' text kept exactly. Edit ([`edit`]) replaces
 //!    the `/Info` dictionary and the document's XMP packet. qpdf's JSON shows text strings decoded (`u:`)
 //!    and would write them back in its own encoding, so a file whose rewritten objects (other than the
-//!    `/Info` Edit writes) still hold such text is refused rather than changed.
+//!    `/Info` Edit writes, and the comments Strip anonymises, see [`comments`]) still hold such text is
+//!    refused rather than changed.
 //! 4. qpdf rewrites the file with `--stream-data=preserve` (stream bytes copied unchanged, only objects
 //!    reachable from the trailer, one revision) into a private output, and the `/ID` strings are made
 //!    random (Edit may keep the first).
 //! 5. The output must pass `qpdf --check` and a structural re-read; only then is it copied into a staged
 //!    file beside the original, compared byte for byte, and committed by the safe-replace pipeline.
 
+mod comments;
 pub mod edit;
 pub mod json;
 pub mod qpdf;
@@ -78,7 +80,7 @@ const STRIPPED_TOKENS: [&str; 4] = [
 ];
 
 /// Text that marks an object as worth opening up during a scan (quoted, as qpdf's JSON writes names).
-const SCANNED_TOKENS: [&str; 14] = [
+const SCANNED_TOKENS: [&str; 15] = [
     "\"/Metadata\"",
     "\"/PieceInfo\"",
     "\"/LastModified\"",
@@ -93,7 +95,10 @@ const SCANNED_TOKENS: [&str; 14] = [
     "\"/GTS_PDFA1\"",
     "\"/T\"",
     "\"/FT\"",
+    "\"/Popup\"",
 ];
+/// Text that marks an object as possibly holding a comment ([`comments::is_comment`]).
+const COMMENT_TOKENS: [&str; 2] = ["\"/T\"", "\"/Popup\""];
 
 /// Why Strip refuses a file whose rewritten objects hold text qpdf would not write back byte for byte.
 const INEXACT_TEXT: &str =
@@ -126,7 +131,7 @@ pub struct PdfReport {
     /// Private data left by the applications that edited the file (`/PieceInfo`).
     pub piece_info_count: usize,
     pub thumbnail_count: usize,
-    /// Comments and other annotations that carry an author name.
+    /// Comments that carry an author name (other than the "Author" an anonymising Strip writes).
     pub annotation_author_count: usize,
     /// Form fields that hold a filled-in value.
     pub form_value_count: usize,
@@ -165,6 +170,8 @@ pub enum InfoValue {
 pub struct PdfStripRequest {
     /// Must be `true` to strip a digitally signed PDF: the copy's signature will no longer be valid.
     pub allow_breaking_signature: bool,
+    /// Keep comments but replace each one's author with "Author" and remove its dates (PLAN §5.2).
+    pub anonymise_comment_authors: bool,
 }
 
 /// Inspects a file the registry holds.
@@ -326,7 +333,8 @@ fn strip_private(
 
     let first_id = random_id()?;
     let placeholder_id = random_id()?;
-    let update = strip_update(&doc, [&first_id, &placeholder_id])?;
+    let anonymise = request.anonymise_comment_authors;
+    let update = strip_update(&doc, [&first_id, &placeholder_id], anonymise)?;
     let (output, second_id) =
         write_update(qpdf, input, &update, min_version.as_deref(), &first_id)?;
 
@@ -341,9 +349,16 @@ fn strip_private(
     {
         return Err(AppError::VerificationFailed);
     }
+    if anonymise
+        && (kept.annotation_authors + kept.annotation_dates != 0
+            || !comments::same_comment_texts(&doc, &written)
+                .map_err(|_| AppError::VerificationFailed)?)
+    {
+        return Err(AppError::VerificationFailed);
+    }
     Ok(Checked {
         output,
-        notes: strip_notes(&findings, &verified),
+        notes: strip_notes(&findings, &verified, anonymise),
     })
 }
 
@@ -463,8 +478,9 @@ fn verify_written(
 }
 
 /// Sentences for the user about what Strip left in place or changed beyond metadata: `input` is what the
-/// original carried, `verified` what the check of the cleaned copy found.
-fn strip_notes(input: &Findings, verified: &Verified) -> Vec<String> {
+/// original carried, `verified` what the check of the cleaned copy found, `anonymised` whether comments
+/// were anonymised.
+fn strip_notes(input: &Findings, verified: &Verified, anonymised: bool) -> Vec<String> {
     let kept = &verified.kept;
     let mut notes = Vec::new();
     if verified.inherited_damage {
@@ -483,10 +499,17 @@ fn strip_notes(input: &Findings, verified: &Verified) -> Vec<String> {
                 .to_owned(),
         );
     }
+    if anonymised && input.annotation_authors + input.annotation_dates > 0 {
+        notes.push(format!(
+            "The comments in this PDF were kept, with \"{}\" as their author and without dates. How comments are drawn was not changed, so a stamp that shows a name or a date still shows it.",
+            comments::ANONYMISED_AUTHOR
+        ));
+    }
     if kept.annotation_authors > 0 {
         notes.push(format!(
-            "{} comment(s) in this PDF still carry their author's name. Strip does not change comments.",
-            kept.annotation_authors
+            "{} comment(s) in this PDF still carry their author's name; anonymising comment authors replaces it with \"{}\".",
+            kept.annotation_authors,
+            comments::ANONYMISED_AUTHOR
         ));
     }
     if kept.form_values > 0 {
@@ -631,7 +654,10 @@ struct Findings {
     javascript: bool,
     embedded_files: bool,
     pdfa_intent: bool,
+    /// Comments that name an author ([`comments::names_author`]).
     annotation_authors: usize,
+    /// Comments that carry a date ([`comments::is_dated_comment`]).
+    annotation_dates: usize,
     form_values: usize,
     hidden_layers: bool,
     unused_objects: usize,
@@ -710,11 +736,8 @@ fn visit(dict: &BTreeMap<String, Node>, findings: &mut Findings) {
         || dict.contains_key("/EmbeddedFiles")
         || dict.contains_key("/EF");
     findings.pdfa_intent |= name_is("/S", "/GTS_PDFA1");
-    // Annotations have a /Subtype; on a markup annotation /T is the author. A widget's /T is a field name.
-    let annotation = dict.get("/Subtype").and_then(Node::as_text);
-    if dict.contains_key("/T") && annotation.is_some_and(|s| s.starts_with('/') && s != "/Widget") {
-        findings.annotation_authors += 1;
-    }
+    findings.annotation_authors += usize::from(comments::names_author(dict));
+    findings.annotation_dates += usize::from(comments::is_dated_comment(dict));
 }
 
 /// Walks the form's field tree (`/AcroForm /Fields`, then each field's `/Kids`). A field's type (`/FT`)
@@ -895,7 +918,10 @@ fn info_value(value: &Node) -> InfoValue {
 /// Emptying rather than rewriting keeps most objects out of the update: qpdf's JSON shows text strings
 /// decoded (`u:`), and an object sent back with such text would be written in qpdf's encoding of it, not
 /// with the file's bytes. If a rewritten object still holds text, the file is refused ([`INEXACT_TEXT`]).
-fn strip_update(doc: &PdfJson, ids: [&str; 2]) -> Result<Vec<u8>, AppError> {
+///
+/// With `anonymise`, every object holding a comment that names its author or carries a date is rewritten
+/// too, with its comments anonymised and their text written as bytes ([`comments::anonymise`]).
+fn strip_update(doc: &PdfJson, ids: [&str; 2], anonymise: bool) -> Result<Vec<u8>, AppError> {
     let reachable = reachable(doc);
     // How often each object is pointed to from the objects qpdf will write...
     let pointers = pointer_counts(doc, &reachable);
@@ -955,6 +981,27 @@ fn strip_update(doc: &PdfJson, ids: [&str; 2]) -> Result<Vec<u8>, AppError> {
         if rewrite {
             object.node_mut().remove_keys(&STRIPPED_KEYS);
             replacements.insert(key.to_owned(), object);
+        }
+    }
+
+    if anonymise {
+        for key in &reachable {
+            let Some(raw) = doc.objects.get(*key) else {
+                continue;
+            };
+            if !COMMENT_TOKENS.iter().any(|token| raw.get().contains(token)) {
+                continue;
+            }
+            // An object rewritten above is anonymised too, so the text of comments it holds is written
+            // as bytes even when they need no other change.
+            let (mut object, rewritten) = match replacements.remove(*key) {
+                Some(object) => (object, true),
+                None => (PdfObject::parse(raw).map_err(json_error)?, false),
+            };
+            if rewritten || comments::needs_anonymising(object.node()) {
+                comments::anonymise(object.node_mut())?;
+                replacements.insert((*key).to_owned(), object);
+            }
         }
     }
 
@@ -1324,7 +1371,7 @@ mod tests {
     fn strip_update_empties_what_it_can_and_rewrites_the_rest() {
         let doc = doc(STRIP_OBJECTS, "1.7");
         let ids = ["a".repeat(32), "b".repeat(32)];
-        let update = strip_update(&doc, [&ids[0], &ids[1]]).unwrap();
+        let update = strip_update(&doc, [&ids[0], &ids[1]], false).unwrap();
         // Number text survives exactly (checked on the bytes: serde_json::Value would round it).
         assert!(
             String::from_utf8(update.clone())
@@ -1381,9 +1428,39 @@ mod tests {
         );
         let ids = ["a".repeat(32), "b".repeat(32)];
         assert_eq!(
-            strip_update(&doc, [&ids[0], &ids[1]]),
+            strip_update(&doc, [&ids[0], &ids[1]], false),
             Err(AppError::UnsupportedFormat(INEXACT_TEXT.to_owned()))
         );
+    }
+
+    #[test]
+    fn strip_update_anonymises_comments_when_asked() {
+        // The page is rewritten for its private data and holds a comment directly; object 4 is a comment
+        // with a date, object 5 a form field, object 6 a comment already anonymised, without a date.
+        let objects = r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/Pages":"2 0 R"}},
+               "obj:2 0 R":{"value":{"/Type":"/Pages","/Kids":["3 0 R"],"/Count":1}},
+               "obj:3 0 R":{"value":{"/Type":"/Page","/PieceInfo":{"/A":{}},"/Annots":["4 0 R","5 0 R","6 0 R",
+                   {"/Subtype":"/Square","/T":"u:Jane","/Contents":"u:A"}]}},
+               "obj:4 0 R":{"value":{"/Subtype":"/Text","/T":"u:Jane","/M":"u:D:2020","/Contents":"u:Note"}},
+               "obj:5 0 R":{"value":{"/Subtype":"/Widget","/T":"u:Name","/V":"u:Value"}},
+               "obj:6 0 R":{"value":{"/Subtype":"/Text","/T":"u:Author","/Contents":"u:Kept"}},
+               "trailer":{"value":{"/Root":"1 0 R","/Size":7}}"#;
+        let doc = doc(objects, "1.7");
+        let ids = ["a".repeat(32), "b".repeat(32)];
+        let update = strip_update(&doc, [&ids[0], &ids[1]], true).unwrap();
+        let update: serde_json::Value = serde_json::from_slice(&update).unwrap();
+        let objects = update["qpdf"][1].as_object().unwrap();
+        let mut keys: Vec<&str> = objects.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["obj:3 0 R", "obj:4 0 R", "trailer"]);
+        let inline = &objects["obj:3 0 R"]["value"]["/Annots"][3];
+        assert_eq!(inline["/T"], "b:417574686f72");
+        assert_eq!(inline["/Contents"], "b:41");
+        assert_eq!(objects["obj:3 0 R"]["value"]["/Annots"][0], "4 0 R");
+        let comment = &objects["obj:4 0 R"]["value"];
+        assert_eq!(comment["/T"], "b:417574686f72");
+        assert_eq!(comment["/Contents"], "b:4e6f7465");
+        assert!(comment.get("/M").is_none());
     }
 
     #[test]

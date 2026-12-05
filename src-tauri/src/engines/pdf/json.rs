@@ -12,7 +12,6 @@
 
 use std::collections::BTreeMap;
 
-use serde::de::IgnoredAny;
 use serde::ser::{SerializeMap, SerializeSeq, SerializeTuple};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -40,6 +39,8 @@ pub struct PdfJson {
     pub max_object_id: u64,
     pub encrypted: bool,
     pub page_count: usize,
+    /// Each page's object (`"N G R"`), in page order, as qpdf lists them.
+    pub page_objects: Vec<String>,
     /// Every object by its key (`"obj:N G R"` or `"trailer"`), as exact JSON text.
     pub objects: BTreeMap<String, Box<RawValue>>,
 }
@@ -48,8 +49,14 @@ pub struct PdfJson {
 struct RawDocument {
     version: u32,
     encrypt: RawEncrypt,
-    pages: Vec<IgnoredAny>,
+    pages: Vec<RawPage>,
     qpdf: (Box<RawValue>, BTreeMap<String, Box<RawValue>>),
+}
+
+#[derive(Deserialize)]
+struct RawPage {
+    #[serde(default)]
+    object: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +85,11 @@ impl PdfJson {
             max_object_id: parsed.maxobjectid,
             encrypted: document.encrypt.encrypted,
             page_count: document.pages.len(),
+            page_objects: document
+                .pages
+                .into_iter()
+                .filter_map(|page| page.object.filter(|object| is_reference(object)))
+                .collect(),
             objects,
         })
     }

@@ -93,14 +93,26 @@ impl Scratch {
         id: FileId,
         allow_breaking_signature: bool,
     ) -> Result<ReplaceOutcome, SaveError> {
+        self.strip_with(
+            id,
+            &PdfStripRequest {
+                allow_breaking_signature,
+                ..PdfStripRequest::default()
+            },
+        )
+    }
+
+    fn strip_with(
+        &self,
+        id: FileId,
+        request: &PdfStripRequest,
+    ) -> Result<ReplaceOutcome, SaveError> {
         save_pdf_strip(
             &self.qpdf,
             &self.journal,
             &self.registry,
             id,
-            &PdfStripRequest {
-                allow_breaking_signature,
-            },
+            request,
             SaveMode::Copy {
                 suffix: "_clean".to_owned(),
             },
@@ -122,6 +134,18 @@ impl Scratch {
             TargetOsTimestamps::default(),
             false,
         )
+    }
+
+    /// qpdf's JSON of a file's objects (`"obj:N G R"` to the object), read independently of the engine.
+    fn qpdf_objects(&self, path: &Path) -> serde_json::Map<String, serde_json::Value> {
+        let output = Command::new(&self.program)
+            .args(["--json=2", "--json-key=qpdf"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        json["qpdf"][1].as_object().unwrap().clone()
     }
 
     /// qpdf's own check of a file, run independently of the engine.
@@ -817,6 +841,190 @@ fn strip_refuses_text_it_cannot_rewrite_exactly() {
     );
     assert_eq!(fs::read(&path).unwrap(), original);
     assert_eq!(scratch.docs_entries(), ["inexact.pdf"]);
+    scratch.assert_private_folder_empty();
+}
+
+/// The rich document with more comments: a pop-up and a dated reply for the note (object 11), a comment
+/// with a style and an empty subject, and one the page holds directly. Authors are written in ASCII,
+/// PDFDocEncoding and UTF-16; the comments' text too.
+fn commented_objects() -> Vec<String> {
+    let mut objects = rich_objects();
+    objects[10] = objects[10].replace(
+        "/T (Note Author)",
+        "/T (Note Author) /M (D:20200101120000Z) /CreationDate (D:20191231120000Z) /Popup 13 0 R",
+    );
+    objects[2] = objects[2].replace(
+        "/Annots [10 0 R 11 0 R]",
+        "/Annots [10 0 R 11 0 R 13 0 R 14 0 R 15 0 R \
+         << /Type /Annot /Subtype /Square /Rect [0 0 5 5] /T (Inline Author) /Contents <FEFF0041> >>]",
+    );
+    assert!(objects[2].contains("15 0 R") && objects[10].contains("/Popup 13 0 R"));
+    objects.extend([
+        // 13: the note's pop-up window.
+        "<< /Type /Annot /Subtype /Popup /Parent 11 0 R /Rect [30 30 60 60] /M (D:20200101120000Z) >>"
+            .to_owned(),
+        // 14: a reply by an author with a Cyrillic name; "Caf\351" is PDFDocEncoding.
+        "<< /Type /Annot /Subtype /Text /IRT 11 0 R /Rect [20 20 30 30] /T <FEFF04160430043D043D0430> \
+           /Contents (Caf\\351 au lait) /M (D:20200102120000Z) >>"
+            .to_owned(),
+        // 15: a text box by an author whose name is PDFDocEncoding, its text in UTF-16.
+        "<< /Type /Annot /Subtype /FreeText /Rect [0 0 50 20] /T (J\\351r\\364me Example) \
+           /Contents <FEFF00480069> /DA (/Helv 12 Tf 0 g) /Subj () >>"
+            .to_owned(),
+    ]);
+    objects
+}
+
+/// Every dictionary with a `/Subtype` in qpdf's JSON of a file.
+fn typed_dicts(objects: &serde_json::Map<String, serde_json::Value>) -> Vec<serde_json::Value> {
+    fn walk(value: &serde_json::Value, found: &mut Vec<serde_json::Value>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.contains_key("/Subtype") {
+                    found.push(value.clone());
+                }
+                map.values().for_each(|v| walk(v, found));
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| walk(v, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for object in objects.values() {
+        if let Some(value) = object.get("value") {
+            walk(value, &mut found);
+        }
+    }
+    found
+}
+
+#[test]
+fn strip_can_anonymise_comment_authors() {
+    let Some(scratch) = Scratch::new("anonymise") else {
+        return;
+    };
+    let original = build_pdf("1.7", &commented_objects(), "/Root 1 0 R /Info 9 0 R");
+    let path = scratch.write("comments.pdf", &original);
+    // The same document with its objects in object streams.
+    scratch.qpdf(&["--object-streams=generate", "comments.pdf", "packed.pdf"]);
+    let packed = scratch.root.join("docs").join("packed.pdf");
+    assert_eq!(scratch.inspect(&path).unwrap().annotation_author_count, 4);
+
+    // Without the option, the page (rewritten for its private data) holds a comment whose UTF-16 text
+    // qpdf would re-encode, so the file is refused.
+    let id = scratch.add(&path);
+    let error = scratch.strip(id, false).unwrap_err().error;
+    assert!(
+        matches!(&error, AppError::UnsupportedFormat(message) if message.contains("stores some text")),
+        "{error:?}"
+    );
+
+    let anonymise = PdfStripRequest {
+        anonymise_comment_authors: true,
+        ..PdfStripRequest::default()
+    };
+    for input in [&path, &packed] {
+        let before = fs::read(input).unwrap();
+        let id = if input == &path {
+            id
+        } else {
+            scratch.add(input)
+        };
+        let outcome = scratch.strip_with(id, &anonymise).unwrap();
+        assert_eq!(
+            fs::read(input).unwrap(),
+            before,
+            "the original must not change"
+        );
+        assert!(scratch.qpdf_check_passes(&outcome.output_path));
+        let output = fs::read(&outcome.output_path).unwrap();
+        for name in ["Note Author", "Inline Author", "Example"] {
+            assert!(!contains(&output, name), "{name}");
+        }
+        assert_eq!(
+            scratch
+                .inspect(&outcome.output_path)
+                .unwrap()
+                .annotation_author_count,
+            0
+        );
+
+        // Checked on qpdf's own reading of the copy: every comment says "Author" and has no date, and
+        // keeps its text.
+        let dicts = typed_dicts(&scratch.qpdf_objects(&outcome.output_path));
+        let mut contents = Vec::new();
+        let mut popups = 0;
+        for dict in &dicts {
+            match dict["/Subtype"].as_str().unwrap() {
+                "/Widget" => assert_eq!(dict["/T"], "u:FullName"),
+                "/Text" | "/FreeText" | "/Square" | "/Popup" => {
+                    if dict["/Subtype"] == "/Popup" {
+                        popups += 1;
+                    } else {
+                        assert_eq!(dict["/T"], "u:Author", "{dict}");
+                        contents.push(dict["/Contents"].as_str().unwrap().to_owned());
+                    }
+                    assert!(dict.get("/M").is_none() && dict.get("/CreationDate").is_none());
+                    if dict["/Subtype"] == "/FreeText" {
+                        assert_eq!(dict["/DA"], "u:/Helv 12 Tf 0 g");
+                        assert_eq!(dict["/Subj"], "u:");
+                    }
+                }
+                _ => {}
+            }
+        }
+        contents.sort();
+        assert_eq!(
+            contents,
+            ["u:A", "u:A note", "u:Caf\u{e9} au lait", "u:Hi"],
+            "{dicts:?}"
+        );
+        assert_eq!(popups, 1);
+        let warnings = outcome.warnings.join("\n");
+        assert!(
+            warnings.contains("\"Author\" as their author"),
+            "{warnings}"
+        );
+        assert!(!warnings.contains("author's name"), "{warnings}");
+    }
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn anonymising_refuses_comment_values_it_cannot_write_exactly() {
+    let Some(scratch) = Scratch::new("anonymise-inexact") else {
+        return;
+    };
+    let mut objects = rich_objects();
+    // The note's appearance string holds a byte outside ASCII ("\351"). It is not one of a comment's text
+    // entries, so it may be bytes rather than text, and MetaForge will not re-encode it.
+    objects[10] = objects[10].replace(
+        "/Contents (A note)",
+        "/Contents (A note) /DA (/Helv 12 Tf (Caf\\351) Tj)",
+    );
+    assert!(objects[10].contains("/DA (/Helv"));
+    let original = build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R");
+    let path = scratch.write("style.pdf", &original);
+    let id = scratch.add(&path);
+    let anonymise = PdfStripRequest {
+        anonymise_comment_authors: true,
+        ..PdfStripRequest::default()
+    };
+    let error = scratch.strip_with(id, &anonymise).unwrap_err().error;
+    assert!(
+        matches!(&error, AppError::UnsupportedFormat(message) if message.contains("stores some text")),
+        "{error:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(scratch.docs_entries(), ["style.pdf"]);
+    // Without the option the comment is not rewritten, and the file is saved with a note.
+    let outcome = scratch.strip(id, false).unwrap();
+    assert!(
+        outcome
+            .warnings
+            .join("\n")
+            .contains("still carry their author's name")
+    );
     scratch.assert_private_folder_empty();
 }
 

@@ -211,6 +211,7 @@ fn strip_one(
         id,
         &PdfStripRequest {
             allow_breaking_signature: true,
+            ..PdfStripRequest::default()
         },
         SaveMode::Copy {
             suffix: "_clean".to_owned(),
