@@ -1537,3 +1537,38 @@ fn edit_writes_new_information_when_info_points_to_something_else() {
     assert_eq!(info_text(&report, "Title").as_deref(), Some("Fresh title"));
     scratch.assert_private_folder_empty();
 }
+
+#[test]
+fn edit_accepts_information_values_that_share_one_object() {
+    let Some(scratch) = Scratch::new("edit-shared-dates") else {
+        return;
+    };
+    let mut objects = edit_objects(false);
+    // Apple's writer gives both dates one indirect object.
+    objects[8] = objects[8].replace(
+        "/CreationDate (D:20200101120000Z)",
+        "/CreationDate 13 0 R /ModDate 13 0 R",
+    );
+    objects.push("(D:20200101120000Z)".to_owned());
+    assert!(objects[8].contains("/ModDate 13 0 R"));
+    let path = scratch.write(
+        "shared-dates.pdf",
+        &build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R"),
+    );
+    let id = scratch.add(&path);
+    let request = PdfEditRequest {
+        title: set("Dated title"),
+        modified: FieldEdit::Clear,
+        ..PdfEditRequest::default()
+    };
+    let outcome = scratch.edit(id, &request).unwrap();
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+    let report = scratch.inspect(&outcome.output_path).unwrap();
+    assert_eq!(info_text(&report, "Title").as_deref(), Some("Dated title"));
+    assert_eq!(
+        info_text(&report, "CreationDate").as_deref(),
+        Some("D:20200101120000Z")
+    );
+    assert_eq!(info_text(&report, "ModDate"), None);
+    scratch.assert_private_folder_empty();
+}

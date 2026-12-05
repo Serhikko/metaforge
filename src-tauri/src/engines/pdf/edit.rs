@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::json::{JsonError, Node, PdfJson, PdfObject, is_reference, update_document};
+use super::json::{JsonError, Node, PdfJson, PdfObject, is_reference, references, update_document};
 use super::xmp::{self, Field, OldPacket};
 use super::{
     Checked, INEXACT_TEXT, Qpdf, Verified, holds_text, is_info_dict, is_xmp_stream, json_error,
@@ -253,7 +253,8 @@ enum FirstId {
 /// Refuses a file whose document information dictionary, or an object one of its values points to, is
 /// also pointed to by something else the file uses (another entry, or the dictionary itself through its
 /// values). Changing it where it is would change that other part too, and a new dictionary would leave the
-/// old one, with every value Edit clears or replaces, in the copy. An `/Info` that is not a dictionary of
+/// old one, with every value Edit clears or replaces, in the copy. Values of the dictionary may share an
+/// object among themselves (Apple's writer gives both dates one). An `/Info` that is not a dictionary of
 /// information (such as one pointing to the page tree) is not looked at: Edit keeps nothing of it.
 fn refuse_shared_info(doc: &PdfJson, pointers: &BTreeMap<&str, usize>) -> Result<(), AppError> {
     let trailer = doc.trailer().map_err(json_error)?;
@@ -274,16 +275,17 @@ fn refuse_shared_info(doc: &PdfJson, pointers: &BTreeMap<&str, usize>) -> Result
     if !dict.get("/Type").is_none_or(|t| t.is_name("/Info")) {
         return Ok(());
     }
-    let shared = |target: &str| pointers.get(target).is_some_and(|&n| n > 1);
-    let values = dict
-        .values()
-        .filter_map(Node::as_text)
-        .filter(|text| is_reference(text));
-    if reference
-        .into_iter()
-        .chain(values)
-        .any(|target| shared(&target))
-    {
+    let pointed = |target: &str| pointers.get(target).copied().unwrap_or(0);
+    if reference.as_deref().is_some_and(|r| pointed(r) > 1) {
+        return Err(AppError::UnsupportedFormat(SHARED_INFO.to_owned()));
+    }
+    // How often the dictionary's own values (at any depth) point to each object.
+    let text = serde_json::to_string(&object).map_err(|_| AppError::PdfToolFailed)?;
+    let mut own: BTreeMap<&str, usize> = BTreeMap::new();
+    for target in references(&text) {
+        *own.entry(target).or_default() += 1;
+    }
+    if own.iter().any(|(target, &count)| pointed(target) > count) {
         return Err(AppError::UnsupportedFormat(SHARED_INFO.to_owned()));
     }
     Ok(())
@@ -1177,6 +1179,25 @@ mod tests {
                 r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/Bar":"3 0 R"}},
                    "obj:3 0 R":{"value":"u:Secret Title"},
                    "trailer":{"value":{"/Root":"1 0 R","/Info":{"/Title":"3 0 R"},"/Size":4}}"#
+            ),
+            refused
+        );
+        // Its own values may share an object (Apple's writer gives both dates one), also inside a list.
+        assert_eq!(
+            check(
+                r#""obj:1 0 R":{"value":{"/Type":"/Catalog"}},
+                   "obj:2 0 R":{"value":{"/CreationDate":"3 0 R","/ModDate":"3 0 R","/List":["3 0 R"]}},
+                   "obj:3 0 R":{"value":"u:D:20200101120000Z"},
+                   "trailer":{"value":{"/Root":"1 0 R","/Info":"2 0 R","/Size":4}}"#
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check(
+                r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/Other":"3 0 R"}},
+                   "obj:2 0 R":{"value":{"/CreationDate":"3 0 R","/ModDate":"3 0 R"}},
+                   "obj:3 0 R":{"value":"u:D:20200101120000Z"},
+                   "trailer":{"value":{"/Root":"1 0 R","/Info":"2 0 R","/Size":4}}"#
             ),
             refused
         );
