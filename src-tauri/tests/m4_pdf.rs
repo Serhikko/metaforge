@@ -844,9 +844,12 @@ fn strip_refuses_text_it_cannot_rewrite_exactly() {
     scratch.assert_private_folder_empty();
 }
 
-/// The rich document with more comments: a pop-up and a dated reply for the note (object 11), a comment
-/// with a style and an empty subject, and one the page holds directly. Authors are written in ASCII,
-/// PDFDocEncoding and UTF-16; the comments' text too.
+/// The rich document with more comments: a pop-up, a dated reply and a review status for the note
+/// (object 11); a text box with a style, an empty subject and a pop-up it holds directly; a highlight
+/// without an author whose text names another author; a measured line holding its measure dictionary;
+/// and a comment and a link the page holds directly. Authors are written in ASCII, PDFDocEncoding and
+/// UTF-16; the comments' text too. The page's viewport points to a measure dictionary (object 19), whose
+/// `/T` (its angle formats) names no author.
 fn commented_objects() -> Vec<String> {
     let mut objects = rich_objects();
     objects[10] = objects[10].replace(
@@ -855,10 +858,13 @@ fn commented_objects() -> Vec<String> {
     );
     objects[2] = objects[2].replace(
         "/Annots [10 0 R 11 0 R]",
-        "/Annots [10 0 R 11 0 R 13 0 R 14 0 R 15 0 R \
-         << /Type /Annot /Subtype /Square /Rect [0 0 5 5] /T (Inline Author) /Contents <FEFF0041> >>]",
+        "/Annots [10 0 R 11 0 R 13 0 R 14 0 R 15 0 R 16 0 R 17 0 R 18 0 R \
+         << /Type /Annot /Subtype /Square /Rect [0 0 5 5] /T (Inline Author) /Contents <FEFF0041> >> \
+         << /Type /Annot /Subtype /Link /Rect [0 0 5 5] /Contents <FEFF00E9> \
+            /A << /S /URI /URI (http://link.example) >> >>] \
+         /VP [<< /Type /Viewport /BBox [0 0 612 792] /Measure 19 0 R >>]",
     );
-    assert!(objects[2].contains("15 0 R") && objects[10].contains("/Popup 13 0 R"));
+    assert!(objects[2].contains("18 0 R") && objects[10].contains("/Popup 13 0 R"));
     objects.extend([
         // 13: the note's pop-up window.
         "<< /Type /Annot /Subtype /Popup /Parent 11 0 R /Rect [30 30 60 60] /M (D:20200101120000Z) >>"
@@ -869,10 +875,99 @@ fn commented_objects() -> Vec<String> {
             .to_owned(),
         // 15: a text box by an author whose name is PDFDocEncoding, its text in UTF-16.
         "<< /Type /Annot /Subtype /FreeText /Rect [0 0 50 20] /T (J\\351r\\364me Example) \
-           /Contents <FEFF00480069> /DA (/Helv 12 Tf 0 g) /Subj () >>"
+           /Contents <FEFF00480069> /DA (/Helv 12 Tf 0 g) /Subj () \
+           /Popup << /Type /Annot /Subtype /Popup /Rect [0 0 1 1] /M (D:20200101120000Z) >> >>"
+            .to_owned(),
+        // 16: a highlight saved without an author, as some viewers do.
+        "<< /Type /Annot /Subtype /Highlight /Rect [0 0 5 5] /QuadPoints [0 5 5 5 0 0 5 0] \
+           /CreationDate (D:20251104093000Z) /M (D:20251105093000Z) /Contents (Check with Line Author) >>"
+            .to_owned(),
+        // 17: the note's review status, recorded as a hidden reply that says who set it.
+        "<< /Type /Annot /Subtype /Text /IRT 11 0 R /Rect [0 0 1 1] /F 30 /State (Accepted) \
+           /StateModel (Review) /T (Note Author) /Contents (Accepted set by Note Author) \
+           /M (D:20200103120000Z) >>"
+            .to_owned(),
+        // 18: a measured line; its angle unit is a degree sign in UTF-16, and its scale's "\260" one
+        // in PDFDocEncoding (which qpdf shows as bytes, so it is kept as they are).
+        "<< /Type /Annot /Subtype /Line /Rect [0 0 50 50] /L [0 0 50 50] /T (Line Author) \
+           /Contents (12 ft) /Measure << /Type /Measure /Subtype /RL /R (1\\260 = 1 ft) \
+           /X [<< /U (ft) /C 1 >>] /D [<< /U (ft) /C 1 >>] /A [<< /U (sq ft) /C 1 >>] \
+           /T [<< /U <FEFF00B0> /C 1 >>] >> >>"
+            .to_owned(),
+        // 19: the viewport's measure dictionary.
+        "<< /Type /Measure /Subtype /RL /R (1 in = 1 ft) /X [<< /U (ft) /C 1 >>] \
+           /D [<< /U (ft) /C 1 >>] /A [<< /U (sq ft) /C 1 >>] /T [<< /U (deg) /C 1 >>] >>"
             .to_owned(),
     ]);
     objects
+}
+
+/// [`build_pdf`] with some objects packed into object streams (each list in `packed` one stream, its
+/// objects by number) and a cross-reference stream, as a PDF 1.5 writer saves a file, but with the
+/// grouping chosen.
+fn build_packed_pdf(
+    version: &str,
+    objects: &[String],
+    packed: &[&[usize]],
+    trailer: &str,
+) -> Vec<u8> {
+    let mut out = format!("%PDF-{version}\n").into_bytes();
+    out.extend_from_slice(b"%\xe2\xe3\xcf\xd3\n");
+    // Each object's cross-reference entry: its type and two fields. Object 0 heads the free list.
+    let size = objects.len() + packed.len() + 2;
+    let mut entries: Vec<(u8, u32, u16)> = vec![(0, 0, 0xFFFF); size];
+    let offset = |out: &Vec<u8>| u32::try_from(out.len()).unwrap();
+    for (index, body) in objects.iter().enumerate() {
+        let number = index + 1;
+        if packed.iter().any(|group| group.contains(&number)) {
+            continue;
+        }
+        entries[number] = (1, offset(&out), 0);
+        out.extend_from_slice(format!("{number} 0 obj\n{body}\nendobj\n").as_bytes());
+    }
+    for (group_index, group) in packed.iter().enumerate() {
+        let number = objects.len() + 1 + group_index;
+        let (mut header, mut body) = (String::new(), String::new());
+        for (position, &member) in group.iter().enumerate() {
+            header.push_str(&format!("{member} {} ", body.len()));
+            body.push_str(&objects[member - 1]);
+            body.push('\n');
+            entries[member] = (
+                2,
+                u32::try_from(number).unwrap(),
+                u16::try_from(position).unwrap(),
+            );
+        }
+        entries[number] = (1, offset(&out), 0);
+        out.extend_from_slice(
+            format!(
+                "{number} 0 obj\n<< /Type /ObjStm /N {} /First {} /Length {} >>\nstream\n{header}{body}\nendstream\nendobj\n",
+                group.len(),
+                header.len(),
+                header.len() + body.len()
+            )
+            .as_bytes(),
+        );
+    }
+    let number = size - 1;
+    let xref = offset(&out);
+    entries[number] = (1, xref, 0);
+    let mut rows = Vec::new();
+    for (kind, field, index) in entries {
+        rows.push(kind);
+        rows.extend_from_slice(&field.to_be_bytes());
+        rows.extend_from_slice(&index.to_be_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "{number} 0 obj\n<< /Type /XRef /Size {size} /W [1 4 2] {trailer} /Length {} >>\nstream\n",
+            rows.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(&rows);
+    out.extend_from_slice(format!("\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    out
 }
 
 /// Every dictionary with a `/Subtype` in qpdf's JSON of a file.
@@ -908,7 +1003,9 @@ fn strip_can_anonymise_comment_authors() {
     // The same document with its objects in object streams.
     scratch.qpdf(&["--object-streams=generate", "comments.pdf", "packed.pdf"]);
     let packed = scratch.root.join("docs").join("packed.pdf");
-    assert_eq!(scratch.inspect(&path).unwrap().annotation_author_count, 4);
+    // Six comments name an author: the note, its reply and status, the text box, the line and the
+    // comment the page holds. Measure dictionaries and the form field do not count.
+    assert_eq!(scratch.inspect(&path).unwrap().annotation_author_count, 6);
 
     // Without the option, the page (rewritten for its private data) holds a comment whose UTF-16 text
     // qpdf would re-encode, so the file is refused.
@@ -949,44 +1046,130 @@ fn strip_can_anonymise_comment_authors() {
             0
         );
 
-        // Checked on qpdf's own reading of the copy: every comment says "Author" and has no date, and
-        // keeps its text.
-        let dicts = typed_dicts(&scratch.qpdf_objects(&outcome.output_path));
+        // Checked on qpdf's own reading of the copy: every comment that had an author says "Author",
+        // no comment has a date, every annotation keeps its text (a status reply without its author's
+        // name), and measure dictionaries keep their angle formats.
+        let objects = scratch.qpdf_objects(&outcome.output_path);
+        let dicts = typed_dicts(&objects);
         let mut contents = Vec::new();
+        let mut angle_units = Vec::new();
         let mut popups = 0;
         for dict in &dicts {
             match dict["/Subtype"].as_str().unwrap() {
                 "/Widget" => assert_eq!(dict["/T"], "u:FullName"),
-                "/Text" | "/FreeText" | "/Square" | "/Popup" => {
-                    if dict["/Subtype"] == "/Popup" {
-                        popups += 1;
-                    } else {
-                        assert_eq!(dict["/T"], "u:Author", "{dict}");
-                        contents.push(dict["/Contents"].as_str().unwrap().to_owned());
+                "/RL" => angle_units.push(dict["/T"][0]["/U"].as_str().unwrap().to_owned()),
+                subtype => {
+                    assert!(
+                        dict.get("/M").is_none() && dict.get("/CreationDate").is_none(),
+                        "{dict}"
+                    );
+                    popups += usize::from(subtype == "/Popup");
+                    if let Some(author) = dict.get("/T") {
+                        assert_eq!(author, "u:Author", "{dict}");
                     }
-                    assert!(dict.get("/M").is_none() && dict.get("/CreationDate").is_none());
-                    if dict["/Subtype"] == "/FreeText" {
+                    if let Some(text) = dict.get("/Contents") {
+                        contents.push(text.as_str().unwrap().to_owned());
+                    }
+                    if subtype == "/FreeText" {
                         assert_eq!(dict["/DA"], "u:/Helv 12 Tf 0 g");
                         assert_eq!(dict["/Subj"], "u:");
                     }
                 }
-                _ => {}
             }
         }
         contents.sort();
         assert_eq!(
             contents,
-            ["u:A", "u:A note", "u:Caf\u{e9} au lait", "u:Hi"],
+            [
+                "u:12 ft",
+                "u:A",
+                "u:A note",
+                "u:Accepted set by Author",
+                "u:Caf\u{e9} au lait",
+                "u:Check with Line Author",
+                "u:Hi",
+                "u:\u{e9}"
+            ],
             "{dicts:?}"
         );
-        assert_eq!(popups, 1);
+        angle_units.sort();
+        assert_eq!(angle_units, ["u:deg", "u:\u{b0}"]);
+        assert_eq!(popups, 2);
+        // A packed original gives a packed copy.
+        let packs = objects
+            .values()
+            .any(|object| object["stream"]["dict"]["/Type"] == "/ObjStm");
+        assert_eq!(packs, input == &packed);
         let warnings = outcome.warnings.join("\n");
         assert!(
             warnings.contains("\"Author\" as their author"),
             "{warnings}"
         );
-        assert!(!warnings.contains("author's name"), "{warnings}");
+        assert!(
+            warnings.contains("1 comment(s) in this PDF still give a comment author's name"),
+            "{warnings}"
+        );
+        assert!(!warnings.contains("still carry their author"), "{warnings}");
     }
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn changes_reach_objects_packed_in_an_object_stream_read_late() {
+    let Some(scratch) = Scratch::new("packed-late") else {
+        return;
+    };
+    // The comments, the form field and /Info share an object stream qpdf reads only while it writes a
+    // copy; the catalog, page tree and page are in another, read when the file is opened. Changed objects
+    // of such a stream must not come back as they were.
+    let original = build_packed_pdf(
+        "1.7",
+        &commented_objects(),
+        &[&[1, 2, 3], &[9, 10, 11, 13, 14, 15, 16, 17, 18, 19]],
+        "/Root 1 0 R /Info 9 0 R",
+    );
+    let path = scratch.write("late.pdf", &original);
+    assert!(scratch.qpdf_check_passes(&path));
+    let id = scratch.add(&path);
+
+    let anonymise = PdfStripRequest {
+        anonymise_comment_authors: true,
+        ..PdfStripRequest::default()
+    };
+    let outcome = scratch.strip_with(id, &anonymise).unwrap();
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+    assert_eq!(
+        scratch
+            .inspect(&outcome.output_path)
+            .unwrap()
+            .annotation_author_count,
+        0
+    );
+    let objects = scratch.qpdf_objects(&outcome.output_path);
+    for dict in typed_dicts(&objects) {
+        assert!(
+            dict.get("/M").is_none() || dict["/Subtype"] == "/Widget",
+            "{dict}"
+        );
+    }
+    assert!(
+        objects
+            .values()
+            .any(|object| object["stream"]["dict"]["/Type"] == "/ObjStm")
+    );
+
+    let request = PdfEditRequest {
+        title: set("Packed late"),
+        ..PdfEditRequest::default()
+    };
+    let edited = scratch.edit(id, &request).unwrap();
+    let report = scratch.inspect(&edited.output_path).unwrap();
+    assert_eq!(info_text(&report, "Title").as_deref(), Some("Packed late"));
+    assert_eq!(
+        info_text(&report, "Author").as_deref(),
+        Some("Jane Example")
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
     scratch.assert_private_folder_empty();
 }
 
@@ -1012,7 +1195,9 @@ fn anonymising_refuses_comment_values_it_cannot_write_exactly() {
     };
     let error = scratch.strip_with(id, &anonymise).unwrap_err().error;
     assert!(
-        matches!(&error, AppError::UnsupportedFormat(message) if message.contains("stores some text")),
+        matches!(&error, AppError::UnsupportedFormat(message)
+            if message.contains("their authors cannot be anonymised")
+                && message.contains("without anonymising comment authors")),
         "{error:?}"
     );
     assert_eq!(fs::read(&path).unwrap(), original);

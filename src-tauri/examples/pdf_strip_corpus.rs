@@ -19,8 +19,11 @@
 //! third-party documents: keep it and the work folder outside the repository.
 //!
 //! ```text
-//! cargo run --release --locked --example pdf_strip_corpus -- <corpus-dir> <work-dir> --qpdf <qpdf.exe> --pdftoppm <pdftoppm.exe> [--jobs N] [--baseline <results.jsonl>]
+//! cargo run --release --locked --example pdf_strip_corpus -- <corpus-dir> <work-dir> --qpdf <qpdf.exe> --pdftoppm <pdftoppm.exe> [--jobs N] [--baseline <results.jsonl>] [--anonymise-comments]
 //! ```
+//!
+//! With `--anonymise-comments`, Strip is asked to anonymise comment authors, and the leftover check also
+//! counts comments that still name an author other than "Author" or still carry a date.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
@@ -40,6 +43,8 @@ use serde::{Deserialize, Serialize};
 type AnyResult<T> = Result<T, Box<dyn Error>>;
 
 const REPORT_PREFIX: &str = "STRIP_WORKER_REPORT ";
+/// Asks Strip to anonymise comment authors; passed on to each worker.
+const ANONYMISE_FLAG: &str = "--anonymise-comments";
 /// The engine runs qpdf up to four times per file, each with its own 120 s deadline.
 const WORKER_TIMEOUT: Duration = Duration::from_secs(600);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -150,13 +155,19 @@ fn millis(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn run_worker(input: &Path, output: &Path, qpdf: &Path, scratch: &Path) -> WorkerReport {
+fn run_worker(
+    input: &Path,
+    output: &Path,
+    qpdf: &Path,
+    scratch: &Path,
+    anonymise: bool,
+) -> WorkerReport {
     let mut report = WorkerReport {
         inspect: "not-run".to_owned(),
         strip: "not-run".to_owned(),
         ..WorkerReport::default()
     };
-    if let Err(e) = strip_one(input, output, qpdf, scratch, &mut report) {
+    if let Err(e) = strip_one(input, output, qpdf, scratch, anonymise, &mut report) {
         report.strip = "harness-error".to_owned();
         report.strip_message = Some(masked(&e.to_string(), scratch));
     }
@@ -170,6 +181,7 @@ fn strip_one(
     output: &Path,
     qpdf: &Path,
     scratch: &Path,
+    anonymise: bool,
     report: &mut WorkerReport,
 ) -> AnyResult<()> {
     let _ = fs::remove_dir_all(scratch);
@@ -211,7 +223,7 @@ fn strip_one(
         id,
         &PdfStripRequest {
             allow_breaking_signature: true,
-            ..PdfStripRequest::default()
+            anonymise_comment_authors: anonymise,
         },
         SaveMode::Copy {
             suffix: "_clean".to_owned(),
@@ -276,6 +288,8 @@ fn peak_memory() -> (Option<u64>, Option<u64>) {
 struct Tools {
     qpdf: PathBuf,
     pdftoppm: PathBuf,
+    /// Strip is asked to anonymise comment authors (`--anonymise-comments`).
+    anonymise: bool,
 }
 
 struct Ran {
@@ -343,7 +357,8 @@ struct FileResult {
     qpdf_out_note: Option<String>,
     pages_in: Option<u64>,
     pages_out: Option<u64>,
-    /// Stripped keys (with counts) or a trailer `/Info` still found in the output's qpdf JSON.
+    /// Stripped keys (with counts), a trailer `/Info` or, with `--anonymise-comments`, comment authors
+    /// and dates still found in the output's qpdf JSON.
     leftover_keys: Option<Vec<String>>,
     /// For an output whose `qpdf --check` exits 3: `inherited` when the original's check reports each of
     /// its warnings at least as often, `new: ...` with the ones it does not, or why it could not be compared.
@@ -460,12 +475,18 @@ fn qpdf_pages(tools: &Tools, pdf: &Path) -> Option<u64> {
     ran.stdout.lines().next()?.trim().parse().ok()
 }
 
-/// The stripped keys (with how often each appears) and a trailer `/Info` found in the output's qpdf
-/// JSON, read by qpdf rather than by the engine. `None` when qpdf could not read the output.
+/// The stripped keys (with how often each appears), a trailer `/Info` and, with `--anonymise-comments`,
+/// comment authors and dates ([`comment_leftovers`]) found in the output's qpdf JSON, read by qpdf rather
+/// than by the engine. `None` when qpdf could not read the output.
 fn leftover_keys(tools: &Tools, pdf: &Path) -> Option<Vec<String>> {
     let ran = run(
         Command::new(&tools.qpdf)
-            .args(["--json=2", "--json-key=qpdf", "--json-stream-data=none"])
+            .args([
+                "--json=2",
+                "--json-key=pages",
+                "--json-key=qpdf",
+                "--json-stream-data=none",
+            ])
             .arg(pdf),
         TOOL_TIMEOUT,
     )
@@ -485,7 +506,89 @@ fn leftover_keys(tools: &Tools, pdf: &Path) -> Option<Vec<String>> {
     if json["qpdf"][1]["trailer"]["value"].get("/Info").is_some() {
         found.push("trailer /Info".to_owned());
     }
+    if tools.anonymise {
+        let (authors, dates) = comment_leftovers(&json);
+        if authors > 0 {
+            found.push(format!("comment author x{authors}"));
+        }
+        if dates > 0 {
+            found.push(format!("comment date x{dates}"));
+        }
+    }
     Some(found)
+}
+
+/// Comments in qpdf's JSON of an output (`--json-key=pages --json-key=qpdf`) that still name an author
+/// other than "Author", and that still carry a date: the annotations every page lists (`/Annots`) and the
+/// pop-ups they hold directly. Written here again rather than taken from the engine, so the check is
+/// independent: an annotation other than a widget, screen or movie whose `/T` is a string or a reference
+/// names an author; a markup annotation, a pop-up or an annotation that names an author carries a date
+/// when it has `/M` or `/CreationDate`.
+fn comment_leftovers(json: &serde_json::Value) -> (usize, usize) {
+    const MARKUP: [&str; 18] = [
+        "/Text",
+        "/FreeText",
+        "/Line",
+        "/Square",
+        "/Circle",
+        "/Polygon",
+        "/PolyLine",
+        "/Highlight",
+        "/Underline",
+        "/Squiggly",
+        "/StrikeOut",
+        "/Caret",
+        "/Stamp",
+        "/Ink",
+        "/FileAttachment",
+        "/Sound",
+        "/Redact",
+        "/Projection",
+    ];
+    let objects = &json["qpdf"][1];
+    // A value, or the object it points to.
+    let resolve = |value: &serde_json::Value| -> serde_json::Value {
+        match value.as_str() {
+            Some(text) if text.ends_with(" R") => objects[format!("obj:{text}")]["value"].clone(),
+            _ => value.clone(),
+        }
+    };
+    let mut annotations = Vec::new();
+    for page in json["pages"].as_array().into_iter().flatten() {
+        let Some(page) = page["object"].as_str() else {
+            continue;
+        };
+        let list = resolve(&objects[format!("obj:{page}")]["value"]["/Annots"]);
+        for item in list.as_array().into_iter().flatten() {
+            let annotation = resolve(item);
+            if let Some(popup) = annotation.get("/Popup").filter(|popup| popup.is_object()) {
+                annotations.push(popup.clone());
+            }
+            annotations.push(annotation);
+        }
+    }
+    let mut found = (0, 0);
+    for annotation in &annotations {
+        let Some(subtype) = annotation["/Subtype"].as_str() else {
+            continue;
+        };
+        let author = annotation
+            .get("/T")
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| {
+                text.starts_with("u:") || text.starts_with("b:") || text.ends_with(" R")
+            });
+        let authored = author.is_some() && !["/Widget", "/Screen", "/Movie"].contains(&subtype);
+        if authored && author != Some("u:Author") {
+            found.0 += 1;
+        }
+        if (authored || subtype == "/Popup" || MARKUP.contains(&subtype))
+            && (annotation.get("/M").is_some() || annotation.get("/CreationDate").is_some())
+        {
+            found.1 += 1;
+        }
+    }
+    found
 }
 
 /// Renders one page to a PPM file and returns its bytes, or `None` when pdftoppm fails.
@@ -621,7 +724,8 @@ fn check_file(index: usize, file: &Path, corpus: &Path, work: &Path, tools: &Too
                 .arg(file)
                 .arg(&output)
                 .arg(&tools.qpdf)
-                .arg(&scratch),
+                .arg(&scratch)
+                .args(tools.anonymise.then_some(ANONYMISE_FLAG)),
             WORKER_TIMEOUT,
         )
         .map_err(|e| e.to_string()),
@@ -749,6 +853,9 @@ fn summarise(
         tool_version(&tools.qpdf, "--version"),
         tool_version(&tools.pdftoppm, "-v"),
     ));
+    if tools.anonymise {
+        line("Comment authors anonymised (--anonymise-comments)".to_owned());
+    }
 
     let mut workers = BTreeMap::new();
     let mut inspected = BTreeMap::new();
@@ -890,7 +997,7 @@ fn summarise(
         .map(|r| format!("{} ({:?})", r.file, r.leftover_keys))
         .collect();
     line(format!(
-        "  {:4}  output still has a stripped key or trailer /Info, or qpdf could not read it",
+        "  {:4}  output still has a stripped key, a trailer /Info or (with --anonymise-comments) a comment author or date, or qpdf could not read it",
         leftovers.len()
     ));
     let mut pages = BTreeMap::new();
@@ -1007,7 +1114,10 @@ fn summarise(
             "Page count differs",
             page_mismatch.iter().map(|f| (*f).to_owned()).collect(),
         ),
-        ("Stripped keys left", leftovers),
+        (
+            "Leftovers (stripped keys, trailer /Info, comment authors or dates)",
+            leftovers,
+        ),
         (
             "Copies whose check warnings the original's check does not account for",
             not_inherited,
@@ -1040,19 +1150,21 @@ fn main() -> AnyResult<()> {
         let output = PathBuf::from(args.get(3).ok_or("missing output")?);
         let qpdf = PathBuf::from(args.get(4).ok_or("missing qpdf")?);
         let scratch = PathBuf::from(args.get(5).ok_or("missing scratch folder")?);
-        let mut report = run_worker(&input, &output, &qpdf, &scratch);
+        let anonymise = args.get(6).map(String::as_str) == Some(ANONYMISE_FLAG);
+        let mut report = run_worker(&input, &output, &qpdf, &scratch, anonymise);
         (report.peak_working_set, report.peak_private) = peak_memory();
         println!("{REPORT_PREFIX}{}", serde_json::to_string(&report)?);
         return Ok(());
     }
 
-    let usage = "usage: pdf_strip_corpus <corpus-dir> <work-dir> --qpdf <exe> --pdftoppm <exe> [--jobs N] [--baseline <results.jsonl>]";
+    let usage = "usage: pdf_strip_corpus <corpus-dir> <work-dir> --qpdf <exe> --pdftoppm <exe> [--jobs N] [--baseline <results.jsonl>] [--anonymise-comments]";
     let corpus = PathBuf::from(args.get(1).ok_or(usage)?);
     let work = PathBuf::from(args.get(2).ok_or(usage)?);
     // The worker processes run in other folders, so tool paths are made absolute here.
     let tools = Arc::new(Tools {
         qpdf: std::path::absolute(arg_value(&args, "--qpdf").ok_or(usage)?)?,
         pdftoppm: std::path::absolute(arg_value(&args, "--pdftoppm").ok_or(usage)?)?,
+        anonymise: args.iter().any(|a| a == ANONYMISE_FLAG),
     });
     let jobs: usize = arg_value(&args, "--jobs")
         .and_then(|j| j.parse().ok())

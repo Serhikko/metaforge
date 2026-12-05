@@ -21,7 +21,7 @@ use super::xmp::{self, Field, OldPacket};
 use super::{
     Checked, INEXACT_TEXT, Qpdf, Verified, holds_text, is_info_dict, is_xmp_stream, json_error,
     judge, min_version_arg, pointer_counts, random_id, reachable, read_changeable, save_checked,
-    verify_written, write_update,
+    unpack, verify_written, write_update,
 };
 use crate::engines::FieldEdit;
 use crate::engines::timestamps::typed_time::TypedTime;
@@ -154,18 +154,25 @@ fn edit_private(
     request: &PdfEditRequest,
     changes: &BTreeMap<Field, Change>,
 ) -> Result<Checked, AppError> {
-    let (doc, _) = read_changeable(qpdf, input, request.allow_breaking_signature)?;
-    let min_version = min_version_arg(&doc)?;
+    let (original, _) = read_changeable(qpdf, input, request.allow_breaking_signature)?;
+    let min_version = min_version_arg(&original)?;
+    // The original's first /ID string (a copy without object streams may have one qpdf made up).
+    let (first_id, kept) = first_id(&original, !request.new_document_id)?;
+    let unpacked = unpack(qpdf, input, &original)?;
+    let (source, doc) = match &unpacked {
+        Some(unpacked) => (&unpacked.file, &unpacked.doc),
+        None => (input, &original),
+    };
 
-    let reachable = reachable(&doc);
-    let pointers = pointer_counts(&doc, &reachable);
-    refuse_shared_info(&doc, &pointers)?;
-    let old = old_info(&doc).map_err(json_error)?;
+    let reachable = reachable(doc);
+    let pointers = pointer_counts(doc, &reachable);
+    refuse_shared_info(doc, &pointers)?;
+    let old = old_info(doc).map_err(json_error)?;
     let entries = new_entries(&old, changes, request.remove_other_entries).map_err(json_error)?;
-    let target = xmp_target(&doc, &pointers)?;
+    let target = xmp_target(doc, &pointers)?;
     let old_packet = match &target {
         XmpTarget::Replace(reference) => {
-            Some(show_stream(qpdf, input, reference)?.and_then(|bytes| xmp::read_packet(&bytes)))
+            Some(show_stream(qpdf, source, reference)?.and_then(|bytes| xmp::read_packet(&bytes)))
         }
         XmpTarget::Absent => None,
     };
@@ -178,17 +185,23 @@ fn edit_private(
         XmpTarget::Absent => None,
     };
 
-    let (first_id, kept) = first_id(&doc, !request.new_document_id)?;
     let write = |first: &str| -> Result<(PrivateTempFile, String), AppError> {
         let update = edit_update(
-            &doc,
+            doc,
             &old,
             &entries,
             &target,
             packet.as_deref(),
             [first, &random_id()?],
         )?;
-        write_update(qpdf, input, &update, min_version.as_deref(), first)
+        write_update(
+            qpdf,
+            source,
+            &update,
+            min_version.as_deref(),
+            first,
+            unpacked.is_some(),
+        )
     };
     // The second /ID string is found in the written bytes after the first ([`write_update`]). A kept
     // original may also occur in stream data qpdf copies (an older copy of the same document), and is then
@@ -206,7 +219,8 @@ fn edit_private(
         }
     };
 
-    let (written, verified) = verify_written(qpdf, input, &output, &doc, [&first_id, &second_id])?;
+    let (written, verified) =
+        verify_written(qpdf, input, &output, &original, [&first_id, &second_id])?;
     verify_edit(
         qpdf,
         &output,
@@ -230,7 +244,7 @@ fn edit_private(
     // is removed, qpdf leaves them out, so the output does not count them).
     let shared_xmp = match &target {
         XmpTarget::Replace(reference) if !removed => {
-            metadata_entries_to(&doc, &reachable, reference)?.saturating_sub(1)
+            metadata_entries_to(doc, &reachable, reference)?.saturating_sub(1)
         }
         _ => 0,
     };

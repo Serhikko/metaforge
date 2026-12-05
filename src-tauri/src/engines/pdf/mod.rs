@@ -15,10 +15,12 @@
 //!    the `/Info` dictionary and the document's XMP packet. qpdf's JSON shows text strings decoded (`u:`)
 //!    and would write them back in its own encoding, so a file whose rewritten objects (other than the
 //!    `/Info` Edit writes, and the comments Strip anonymises, see [`comments`]) still hold such text is
-//!    refused rather than changed.
+//!    refused rather than changed. A file that packs objects into object streams is changed through a
+//!    copy qpdf writes without them ([`unpack`]).
 //! 4. qpdf rewrites the file with `--stream-data=preserve` (stream bytes copied unchanged, only objects
-//!    reachable from the trailer, one revision) into a private output, and the `/ID` strings are made
-//!    random (Edit may keep the first).
+//!    reachable from the trailer, one revision; objects packed again into object streams when the
+//!    original packed them) into a private output, and the `/ID` strings are made random (Edit may keep
+//!    the first).
 //! 5. The output must pass `qpdf --check` and a structural re-read; only then is it copied into a staged
 //!    file beside the original, compared byte for byte, and committed by the safe-replace pipeline.
 
@@ -80,7 +82,7 @@ const STRIPPED_TOKENS: [&str; 4] = [
 ];
 
 /// Text that marks an object as worth opening up during a scan (quoted, as qpdf's JSON writes names).
-const SCANNED_TOKENS: [&str; 15] = [
+const SCANNED_TOKENS: [&str; 17] = [
     "\"/Metadata\"",
     "\"/PieceInfo\"",
     "\"/LastModified\"",
@@ -96,9 +98,12 @@ const SCANNED_TOKENS: [&str; 15] = [
     "\"/T\"",
     "\"/FT\"",
     "\"/Popup\"",
+    "\"/M\"",
+    "\"/CreationDate\"",
 ];
-/// Text that marks an object as possibly holding a comment ([`comments::is_comment`]).
-const COMMENT_TOKENS: [&str; 2] = ["\"/T\"", "\"/Popup\""];
+/// Text that marks an object as possibly holding a comment with an author or a date
+/// ([`comments::needs_anonymising`]).
+const COMMENT_TOKENS: [&str; 4] = ["\"/T\"", "\"/Popup\"", "\"/M\"", "\"/CreationDate\""];
 
 /// Why Strip refuses a file whose rewritten objects hold text qpdf would not write back byte for byte.
 const INEXACT_TEXT: &str =
@@ -334,9 +339,21 @@ fn strip_private(
     let first_id = random_id()?;
     let placeholder_id = random_id()?;
     let anonymise = request.anonymise_comment_authors;
-    let update = strip_update(&doc, [&first_id, &placeholder_id], anonymise)?;
-    let (output, second_id) =
-        write_update(qpdf, input, &update, min_version.as_deref(), &first_id)?;
+    let unpacked = unpack(qpdf, input, &doc)?;
+    let (source, source_doc) = match &unpacked {
+        Some(unpacked) => (&unpacked.file, &unpacked.doc),
+        None => (input, &doc),
+    };
+    let update = strip_update(source_doc, [&first_id, &placeholder_id], anonymise)?;
+    let (output, second_id) = write_update(
+        qpdf,
+        source,
+        &update,
+        min_version.as_deref(),
+        &first_id,
+        unpacked.is_some(),
+    )?;
+    drop(unpacked);
 
     let (written, verified) = verify_written(qpdf, input, &output, &doc, [&first_id, &second_id])?;
     let kept = &verified.kept;
@@ -349,22 +366,97 @@ fn strip_private(
     {
         return Err(AppError::VerificationFailed);
     }
-    if anonymise
-        && (kept.annotation_authors + kept.annotation_dates != 0
+    let mentions = if anonymise {
+        if kept.annotation_authors + kept.annotation_dates != 0
             || !comments::same_comment_texts(&doc, &written)
-                .map_err(|_| AppError::VerificationFailed)?)
+                .map_err(|_| AppError::VerificationFailed)?
+        {
+            return Err(AppError::VerificationFailed);
+        }
+        Some(comments::author_mentions(&doc, &written).map_err(|_| AppError::VerificationFailed)?)
+    } else {
+        None
+    };
+    Ok(Checked {
+        output,
+        notes: strip_notes(&findings, &verified, mentions),
+    })
+}
+
+/// A copy of a private input that qpdf wrote without object streams, and qpdf's JSON of it.
+struct Unpacked {
+    file: PrivateTempFile,
+    doc: PdfJson,
+}
+
+/// When `input` (whose JSON is `doc`) packs objects into object streams, a copy of it without them
+/// ([`Unpacked`]); otherwise `None`.
+///
+/// qpdf 12.4.2 can lose an object an `--update-from-json` replaces when the object sits in an object
+/// stream it has not read yet: reading that stream later (to write the file, or for another of its
+/// objects) puts back every object of the stream as the file has it. A change to such a file is
+/// therefore made to this copy, whose objects all stand on their own, and the output packs its objects
+/// again ([`write_update`]). The copy is checked like the original: read cleanly, unencrypted, with the
+/// same pages, and without object streams.
+fn unpack(
+    qpdf: &Qpdf,
+    input: &PrivateTempFile,
+    doc: &PdfJson,
+) -> Result<Option<Unpacked>, AppError> {
+    if !has_object_streams(doc).map_err(json_error)? {
+        return Ok(None);
+    }
+    let (file, writer) = PrivateTempFile::create(qpdf.private_dir(), "pdf-unpacked")?;
+    drop(writer);
+    let ran = qpdf.run(
+        &[
+            "--object-streams=disable",
+            "--stream-data=preserve",
+            input.name(),
+            file.name(),
+        ],
+        SMALL_OUTPUT_BYTES,
+    )?;
+    if judge(&ran, &[input.name(), file.name()])?.needs_repair() {
+        return Err(AppError::PdfDamaged);
+    }
+    let (unpacked, judgement) = read_json(qpdf, &file)?;
+    if judgement.needs_repair()
+        || unpacked.encrypted
+        || unpacked.page_count != doc.page_count
+        || has_object_streams(&unpacked).map_err(json_error)?
     {
         return Err(AppError::VerificationFailed);
     }
-    Ok(Checked {
-        output,
-        notes: strip_notes(&findings, &verified, anonymise),
-    })
+    Ok(Some(Unpacked {
+        file,
+        doc: unpacked,
+    }))
+}
+
+/// Whether the file packs objects into object streams: qpdf's JSON lists each such stream
+/// (`/Type /ObjStm`) among the objects.
+fn has_object_streams(doc: &PdfJson) -> Result<bool, JsonError> {
+    for raw in doc.objects.values() {
+        if !raw.get().contains("\"/ObjStm\"") {
+            continue;
+        }
+        if let PdfObject::Stream { dict } = PdfObject::parse(raw)?
+            && dict
+                .as_dict()
+                .and_then(|d| d.get("/Type"))
+                .is_some_and(|t| t.is_name("/ObjStm"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Writes `update` over the private copy `input` with qpdf (stream bytes copied unchanged, only the
 /// objects the trailer leads to, one revision) into a new private output, and gives the output a random
 /// second `/ID` string. `first_id` is the first `/ID` string the update's trailer gives, as lowercase hex.
+/// With `pack`, the output packs its objects into object streams (the original did, see [`unpack`]).
 /// Returns the output and its second `/ID` string.
 fn write_update(
     qpdf: &Qpdf,
@@ -372,6 +464,7 @@ fn write_update(
     update: &[u8],
     min_version: Option<&str>,
     first_id: &str,
+    pack: bool,
 ) -> Result<(PrivateTempFile, String), AppError> {
     let (update_file, mut writer) = PrivateTempFile::create(qpdf.private_dir(), "pdf-update")?;
     writer.write_all(update).map_err(AppError::from)?;
@@ -390,6 +483,9 @@ fn write_update(
     ];
     if let Some(arg) = min_version {
         args.push(arg);
+    }
+    if pack {
+        args.push("--object-streams=generate");
     }
     args.extend([input.name(), output.name()]);
     let ran = qpdf.run(&args, SMALL_OUTPUT_BYTES)?;
@@ -478,9 +574,10 @@ fn verify_written(
 }
 
 /// Sentences for the user about what Strip left in place or changed beyond metadata: `input` is what the
-/// original carried, `verified` what the check of the cleaned copy found, `anonymised` whether comments
-/// were anonymised.
-fn strip_notes(input: &Findings, verified: &Verified, anonymised: bool) -> Vec<String> {
+/// original carried, `verified` what the check of the cleaned copy found. `mentions` is `None` unless
+/// comments were anonymised, then how many comments still give an author's name in their text
+/// ([`comments::author_mentions`]).
+fn strip_notes(input: &Findings, verified: &Verified, mentions: Option<usize>) -> Vec<String> {
     let kept = &verified.kept;
     let mut notes = Vec::new();
     if verified.inherited_damage {
@@ -499,10 +596,15 @@ fn strip_notes(input: &Findings, verified: &Verified, anonymised: bool) -> Vec<S
                 .to_owned(),
         );
     }
-    if anonymised && input.annotation_authors + input.annotation_dates > 0 {
+    if mentions.is_some() && input.annotation_authors + input.annotation_dates > 0 {
         notes.push(format!(
             "The comments in this PDF were kept, with \"{}\" as their author and without dates. How comments are drawn was not changed, so a stamp that shows a name or a date still shows it.",
             comments::ANONYMISED_AUTHOR
+        ));
+    }
+    if let Some(mentions) = mentions.filter(|mentions| *mentions > 0) {
+        notes.push(format!(
+            "{mentions} comment(s) in this PDF still give a comment author's name in their text, which was kept as written."
         ));
     }
     if kept.annotation_authors > 0 {
@@ -558,8 +660,9 @@ fn copy_to_private<R: Read + Seek>(
             ));
         }
     }
-    // The copy, qpdf's output and its JSON all live in the private folder at once.
-    check_free_space(qpdf.private_dir(), size.saturating_mul(3))?;
+    // The copy, a copy of it without object streams ([`unpack`]), qpdf's output and its JSON may all live
+    // in the private folder at once.
+    check_free_space(qpdf.private_dir(), size.saturating_mul(4))?;
     let (private, mut writer) = PrivateTempFile::create(qpdf.private_dir(), "pdf-input")?;
     reader.seek(SeekFrom::Start(0))?;
     let copied = io::copy(
@@ -920,7 +1023,9 @@ fn info_value(value: &Node) -> InfoValue {
 /// with the file's bytes. If a rewritten object still holds text, the file is refused ([`INEXACT_TEXT`]).
 ///
 /// With `anonymise`, every object holding a comment that names its author or carries a date is rewritten
-/// too, with its comments anonymised and their text written as bytes ([`comments::anonymise`]).
+/// too, with its comments anonymised and the text of its annotations written as bytes
+/// ([`comments::anonymise`]); one that still holds other text is refused
+/// ([`comments::INEXACT_COMMENT_TEXT`]).
 fn strip_update(doc: &PdfJson, ids: [&str; 2], anonymise: bool) -> Result<Vec<u8>, AppError> {
     let reachable = reachable(doc);
     // How often each object is pointed to from the objects qpdf will write...
@@ -999,7 +1104,19 @@ fn strip_update(doc: &PdfJson, ids: [&str; 2], anonymise: bool) -> Result<Vec<u8
                 None => (PdfObject::parse(raw).map_err(json_error)?, false),
             };
             if rewritten || comments::needs_anonymising(object.node()) {
-                comments::anonymise(object.node_mut())?;
+                // An object Strip rewrites anyway is refused as Strip refuses it; one rewritten only to
+                // anonymise its comments, with a sentence saying Strip may work without that.
+                comments::anonymise(object.node_mut()).map_err(|error| match error {
+                    AppError::UnsupportedFormat(_) if rewritten => {
+                        AppError::UnsupportedFormat(INEXACT_TEXT.to_owned())
+                    }
+                    other => other,
+                })?;
+                if !rewritten && holds_text(object.node()) {
+                    return Err(AppError::UnsupportedFormat(
+                        comments::INEXACT_COMMENT_TEXT.to_owned(),
+                    ));
+                }
                 replacements.insert((*key).to_owned(), object);
             }
         }
