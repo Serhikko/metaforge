@@ -46,9 +46,9 @@ Saved outputs (440):
    877  identical
      0  files left something in the engine's private folder
 
-Engine peak working set: 55.5 MB (for a 2.2 MB file)
-Slowest file: 7.7 s to inspect and strip (a 3.8 MB file)
-Total time over all files (incl. checks): 890 s
+Engine peak working set: 56.4 MB (for a 2.2 MB file)
+Slowest file: 7.4 s to inspect and strip (a 3.8 MB file)
+Total time over all files (incl. checks): 597 s
 
 Against the plain qpdf run: 440 saved by both; 18 saved by plain qpdf but refused by the engine; 0 saved only by the engine
     13  pdf_damaged: This PDF is damaged, or built in a way MetaForge cannot read exactly, so it was not changed. Saving it again from a PDF program may fix this.
