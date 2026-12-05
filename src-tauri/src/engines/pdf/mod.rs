@@ -365,9 +365,12 @@ fn write_update(
     drop(writer);
 
     let update_arg = format!("--update-from-json={}", update_file.name());
+    // PDF/A requires an end of line before `endstream`; qpdf adds one outside each stream's `/Length`, so
+    // stream data is unchanged.
     let mut args = vec![
         update_arg.as_str(),
         "--stream-data=preserve",
+        "--newline-before-endstream",
         "--deterministic-id",
     ];
     if let Some(arg) = min_version {
@@ -1140,8 +1143,10 @@ fn random_id() -> Result<String, AppError> {
 
 /// Overwrites the second `/ID` string qpdf wrote with `second_hex`, in place.
 ///
-/// qpdf writes the ID as `/ID [<first><second>]` in lowercase hex. `first_hex` is a random value
-/// MetaForge chose, so `<first_hex><` occurs exactly once in a correct output; anything else is refused.
+/// qpdf writes the ID as `/ID [<first><second>]` in lowercase hex, and writes no other `><` between two
+/// strings outside stream data, which it copies unchanged. `first_hex` is a random value MetaForge chose,
+/// or an original one of at least 16 bytes, so `<first_hex><` occurs exactly once in a correct output;
+/// anything else is refused.
 fn replace_second_id(path: &Path, first_hex: &str, second_hex: &str) -> Result<(), AppError> {
     let needle = format!("<{first_hex}><");
     let failed = |_| AppError::VerificationFailed;

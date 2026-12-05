@@ -11,12 +11,12 @@
 //! - The first `/ID` string (the document's permanent identifier) is kept unless the request asks for a
 //!   new one or qpdf's JSON does not give its bytes exactly; the second is always new and random.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::json::{JsonError, Node, PdfJson, PdfObject, is_reference, references, update_document};
+use super::json::{JsonError, Node, PdfJson, PdfObject, is_reference, update_document};
 use super::xmp::{self, Field, OldPacket};
 use super::{
     Checked, INEXACT_TEXT, Qpdf, Verified, holds_text, is_info_dict, is_xmp_stream, json_error,
@@ -34,6 +34,12 @@ use crate::safety::staging::{PrivateTempFile, StagingJournal};
 const MAX_VALUE_CHARS: usize = 4096;
 /// Most bytes read from an XMP packet. Packets with embedded thumbnails reach a few megabytes.
 const MAX_XMP_BYTES: usize = 16 * 1024 * 1024;
+
+/// Fewest hex digits of an original first `/ID` string Edit keeps: 16 bytes, the length PDF writers use.
+const MIN_KEPT_ID_HEX: usize = 32;
+
+/// Why Edit refuses a file whose `/Info` dictionary other parts of the file also use.
+const SHARED_INFO: &str = "This PDF's document information is stored in a way MetaForge cannot update safely, so it was not changed.";
 
 /// Why Edit refuses a file whose catalog `/Metadata` is a stream other parts of the file also use.
 const SHARED_XMP: &str = "This PDF's XMP metadata is stored in a way MetaForge cannot update safely, so it was not changed.";
@@ -154,9 +160,12 @@ fn edit_private(
     let (doc, _) = read_changeable(qpdf, input, request.allow_breaking_signature)?;
     let min_version = min_version_arg(&doc)?;
 
+    let reachable = reachable(&doc);
+    let pointers = pointer_counts(&doc, &reachable);
+    refuse_shared_info(&doc, &pointers)?;
     let old = old_info(&doc).map_err(json_error)?;
     let entries = new_entries(&old, changes, request.remove_other_entries).map_err(json_error)?;
-    let target = xmp_target(&doc)?;
+    let target = xmp_target(&doc, &pointers)?;
     let old_packet = match &target {
         XmpTarget::Replace(reference) => {
             Some(show_stream(qpdf, input, reference)?.and_then(|bytes| xmp::read_packet(&bytes)))
@@ -195,19 +204,74 @@ fn edit_private(
         packet.as_deref(),
     )?;
 
+    let removed = packet.is_none();
     let xmp_note = match (&target, &old_packet) {
         (XmpTarget::Absent, _) => XmpNote::None,
-        (XmpTarget::Replace(_), Some(None) | None) => XmpNote::Unreadable,
+        (XmpTarget::Replace(_), Some(None) | None) => XmpNote::Unreadable { removed },
         (XmpTarget::Replace(_), Some(Some(old))) => XmpNote::Replaced {
-            removed: packet.is_none(),
+            removed,
             pdfa_kept: old.pdfa.is_some(),
             pdfua_dropped: old.pdfua,
         },
     };
+    // Other `/Metadata` entries that point to the document's packet now hold the new one (when the packet
+    // is removed, qpdf leaves them out, so the output does not count them).
+    let shared_xmp = match &target {
+        XmpTarget::Replace(reference) if !removed => {
+            metadata_entries_to(&doc, &reachable, reference)?.saturating_sub(1)
+        }
+        _ => 0,
+    };
     Ok(Checked {
         output,
-        notes: edit_notes(&verified, &xmp_note, id_kept),
+        notes: edit_notes(&verified, &xmp_note, id_kept, shared_xmp),
     })
+}
+
+/// Refuses a file whose trailer `/Info` points to an object that something else the file uses also points
+/// to (another entry, or the dictionary itself, directly or through its values). Changing it where it is
+/// would change that other part too, and a new dictionary would leave the old one, with every value Edit
+/// clears or replaces, in the copy.
+fn refuse_shared_info(doc: &PdfJson, pointers: &BTreeMap<&str, usize>) -> Result<(), AppError> {
+    let trailer = doc.trailer().map_err(json_error)?;
+    let shared = trailer
+        .dict()
+        .and_then(|d| d.get("/Info"))
+        .and_then(Node::as_text)
+        .filter(|text| is_reference(text))
+        .is_some_and(|reference| pointers.get(reference.as_str()).is_some_and(|&n| n > 1));
+    if shared {
+        return Err(AppError::UnsupportedFormat(SHARED_INFO.to_owned()));
+    }
+    Ok(())
+}
+
+/// How many `/Metadata` entries in the objects qpdf writes (`reachable`) point to `reference`.
+fn metadata_entries_to(
+    doc: &PdfJson,
+    reachable: &BTreeSet<&str>,
+    reference: &str,
+) -> Result<usize, AppError> {
+    let mut count = 0;
+    for key in reachable {
+        let Some(raw) = doc.objects.get(*key) else {
+            continue;
+        };
+        if !raw.get().contains("/Metadata") {
+            continue;
+        }
+        let object = PdfObject::parse(raw).map_err(json_error)?;
+        object.node().for_each_dict(&mut |dict| {
+            if dict
+                .get("/Metadata")
+                .and_then(Node::as_text)
+                .is_some_and(|text| text == reference)
+            {
+                count += 1;
+            }
+        });
+    }
+    Ok(count)
 }
 
 /// Where the document information is and what it holds.
@@ -339,7 +403,7 @@ enum XmpTarget {
     Replace(String),
 }
 
-fn xmp_target(doc: &PdfJson) -> Result<XmpTarget, AppError> {
+fn xmp_target(doc: &PdfJson, pointers: &BTreeMap<&str, usize>) -> Result<XmpTarget, AppError> {
     let Some(catalog) = doc.catalog().map_err(json_error)? else {
         return Ok(XmpTarget::Absent);
     };
@@ -359,9 +423,7 @@ fn xmp_target(doc: &PdfJson) -> Result<XmpTarget, AppError> {
     }
     // An XMP stream is metadata wherever else it is used (as Strip treats it). An untyped stream is
     // replaced only when nothing but the catalog's entry points to it.
-    let reachable = reachable(doc);
-    if is_xmp_stream(&target) || pointer_counts(doc, &reachable).get(reference.as_str()) == Some(&1)
-    {
+    if is_xmp_stream(&target) || pointers.get(reference.as_str()) == Some(&1) {
         Ok(XmpTarget::Replace(reference))
     } else {
         Err(AppError::UnsupportedFormat(SHARED_XMP.to_owned()))
@@ -396,7 +458,9 @@ fn show_stream(
 }
 
 /// The first `/ID` string for the copy, as lowercase hex, and whether it is the original's. The original's
-/// is kept when `keep` is set and qpdf's JSON gives its bytes exactly (`b:`); otherwise it is new.
+/// is kept when `keep` is set, qpdf's JSON gives its bytes exactly (`b:`), and it has 16 to 64 bytes (a
+/// shorter one could also occur in the stream data qpdf copies, where [`write_update`] would find it);
+/// otherwise it is new.
 fn first_id(doc: &PdfJson, keep: bool) -> Result<(String, bool), AppError> {
     if keep {
         let trailer = doc.trailer().map_err(json_error)?;
@@ -410,7 +474,7 @@ fn first_id(doc: &PdfJson, keep: bool) -> Result<(String, bool), AppError> {
             .as_deref()
             .and_then(|text| text.strip_prefix("b:"))
             .map(str::to_ascii_lowercase)
-            && (2..=128).contains(&hex.len())
+            && (MIN_KEPT_ID_HEX..=128).contains(&hex.len())
             && hex.len().is_multiple_of(2)
             && hex.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -563,8 +627,8 @@ fn verify_edit(
 }
 
 /// Whether a value read back from the output is the value Edit wrote: text compares as text (qpdf chooses
-/// its encoding), a reference only as a reference (qpdf renumbers objects), anything else exactly, or, for
-/// a dictionary or array that holds references, by its kind.
+/// its encoding), a reference only as a reference (qpdf renumbers objects), any other leaf exactly, and a
+/// dictionary or array item by item.
 fn same_value(expected: &Node, found: &Node) -> bool {
     match (expected, found) {
         (Node::Leaf(expected), Node::Leaf(found)) => {
@@ -575,13 +639,15 @@ fn same_value(expected: &Node, found: &Node) -> bool {
                 _ => expected.get() == found.get(),
             }
         }
-        (Node::Dict(_), Node::Dict(_)) | (Node::Array(_), Node::Array(_)) => {
-            let raw = serde_json::to_string(expected).unwrap_or_default();
-            if references(&raw).is_empty() {
-                Some(raw) == serde_json::to_string(found).ok()
-            } else {
-                true
-            }
+        (Node::Dict(expected), Node::Dict(found)) => {
+            expected.len() == found.len()
+                && expected
+                    .iter()
+                    .all(|(key, value)| found.get(key).is_some_and(|f| same_value(value, f)))
+        }
+        (Node::Array(expected), Node::Array(found)) => {
+            expected.len() == found.len()
+                && expected.iter().zip(found).all(|(e, f)| same_value(e, f))
         }
         _ => false,
     }
@@ -591,7 +657,10 @@ fn same_value(expected: &Node, found: &Node) -> bool {
 enum XmpNote {
     None,
     /// The old packet could not be read, so nothing of it was kept.
-    Unreadable,
+    Unreadable {
+        /// Nothing was left to write, so the packet was removed.
+        removed: bool,
+    },
     Replaced {
         /// Nothing was left to write, so the packet was removed.
         removed: bool,
@@ -602,7 +671,8 @@ enum XmpNote {
 
 /// Sentences for the user about what Edit changed beyond the fields asked for, and what it left in place;
 /// `verified` is what the check of the copy found.
-fn edit_notes(verified: &Verified, xmp: &XmpNote, id_kept: bool) -> Vec<String> {
+/// `shared_xmp` counts the other `/Metadata` entries that hold the new packet.
+fn edit_notes(verified: &Verified, xmp: &XmpNote, id_kept: bool, shared_xmp: usize) -> Vec<String> {
     let kept = &verified.kept;
     let mut notes = Vec::new();
     if verified.inherited_damage {
@@ -616,9 +686,13 @@ fn edit_notes(verified: &Verified, xmp: &XmpNote, id_kept: bool) -> Vec<String> 
     }
     match xmp {
         XmpNote::None => {}
-        XmpNote::Unreadable => notes.push(
-            "MetaForge could not read this PDF's XMP metadata, so it was replaced without keeping anything from it (such as values stored only there, or a PDF/A claim)."
-                .to_owned(),
+        XmpNote::Unreadable { removed } => notes.push(
+            if *removed {
+                "MetaForge could not read this PDF's XMP metadata, so it was removed (with anything stored only there, such as a PDF/A claim)."
+            } else {
+                "MetaForge could not read this PDF's XMP metadata, so it was replaced without keeping anything from it (such as values stored only there, or a PDF/A claim)."
+            }
+            .to_owned(),
         ),
         XmpNote::Replaced {
             removed,
@@ -658,7 +732,7 @@ fn edit_notes(verified: &Verified, xmp: &XmpNote, id_kept: bool) -> Vec<String> 
     }
     let other_metadata = kept
         .metadata_keys
-        .saturating_sub(usize::from(kept.catalog_xmp))
+        .saturating_sub(usize::from(kept.catalog_xmp) + shared_xmp)
         + kept.piece_info
         + kept.last_modified
         + kept.thumbnails;
@@ -805,14 +879,32 @@ mod tests {
                    "trailer":{{"value":{{"/Root":"1 0 R","/Size":2,"/ID":[{id},"b:00"]}}}}"#
             ))
         };
+        let original = "00AB".repeat(8);
         assert_eq!(
-            first_id(&with(r#""b:00AB""#), true).unwrap(),
-            ("00ab".to_owned(), true)
+            first_id(&with(&format!(r#""b:{original}""#)), true).unwrap(),
+            (original.to_ascii_lowercase(), true)
         );
-        let (fresh, kept) = first_id(&with(r#""b:00ab""#), false).unwrap();
+        let (fresh, kept) = first_id(&with(&format!(r#""b:{original}""#)), false).unwrap();
         assert!(!kept && fresh.len() == 32);
         assert!(!first_id(&with(r#""u:text""#), true).unwrap().1);
         assert!(!first_id(&with(r#""b:""#), true).unwrap().1);
+        // A short identifier could also occur in copied stream data, so it is replaced.
+        assert!(!first_id(&with(r#""b:00ab""#), true).unwrap().1);
+        assert!(
+            !first_id(&with(&format!(r#""b:{}""#, "ab".repeat(15))), true)
+                .unwrap()
+                .1
+        );
+        assert!(
+            first_id(&with(&format!(r#""b:{}""#, "ab".repeat(64))), true)
+                .unwrap()
+                .1
+        );
+        assert!(
+            !first_id(&with(&format!(r#""b:{}""#, "ab".repeat(65))), true)
+                .unwrap()
+                .1
+        );
     }
 
     #[test]
@@ -825,7 +917,7 @@ mod tests {
         );
         let old = old_info(&source).unwrap();
         let entries = BTreeMap::from([("/Title".to_owned(), leaf(r#""u:\u0422""#))]);
-        let target = xmp_target(&source).unwrap();
+        let target = target_of(&source).unwrap();
         assert_eq!(target, XmpTarget::Replace("3 0 R".to_owned()));
         let update = edit_update(
             &source,
@@ -893,7 +985,7 @@ mod tests {
                 "trailer":{"value":{"/Root":"1 0 R","/Size":4}}"#,
         );
         assert_eq!(
-            xmp_target(&shared),
+            target_of(&shared),
             Err(AppError::UnsupportedFormat(SHARED_XMP.to_owned()))
         );
         let alone = doc(
@@ -902,7 +994,7 @@ mod tests {
                 "trailer":{"value":{"/Root":"1 0 R","/Size":3}}"#,
         );
         assert_eq!(
-            xmp_target(&alone).unwrap(),
+            target_of(&alone).unwrap(),
             XmpTarget::Replace("2 0 R".to_owned())
         );
         let value = doc(
@@ -910,7 +1002,7 @@ mod tests {
                 "obj:2 0 R":{"value":{"/A":1}},
                 "trailer":{"value":{"/Root":"1 0 R","/Size":3}}"#,
         );
-        assert_eq!(xmp_target(&value).unwrap(), XmpTarget::Absent);
+        assert_eq!(target_of(&value).unwrap(), XmpTarget::Absent);
     }
 
     #[test]
@@ -926,5 +1018,103 @@ mod tests {
         assert!(same_value(&list(r#"["u:a",1]"#), &list(r#"["u:a",1]"#)));
         assert!(!same_value(&list(r#"["u:a",1]"#), &list(r#"["u:b",1]"#)));
         assert!(same_value(&list(r#"["4 0 R"]"#), &list(r#"["7 0 R"]"#)));
+        // A list or dictionary that holds a reference is still compared item by item.
+        assert!(!same_value(
+            &list(r#"["4 0 R","u:a"]"#),
+            &list(r#"["7 0 R","u:b"]"#)
+        ));
+        assert!(!same_value(&list(r#"["4 0 R"]"#), &list(r#"["7 0 R",1]"#)));
+        assert!(same_value(
+            &list(r#"{"/A":"4 0 R","/B":[1,"u:x"]}"#),
+            &list(r#"{"/A":"8 0 R","/B":[1,"u:x"]}"#)
+        ));
+        assert!(!same_value(
+            &list(r#"{"/A":"4 0 R","/B":[1,"u:x"]}"#),
+            &list(r#"{"/A":"8 0 R","/C":[1,"u:x"]}"#)
+        ));
+    }
+
+    #[test]
+    fn refuses_document_information_other_parts_also_use() {
+        let check = |objects: &str| {
+            let doc = doc(objects);
+            let reachable = reachable(&doc);
+            refuse_shared_info(&doc, &pointer_counts(&doc, &reachable))
+        };
+        let refused = Err(AppError::UnsupportedFormat(SHARED_INFO.to_owned()));
+        // Only the trailer points to it.
+        assert_eq!(
+            check(
+                r#""obj:1 0 R":{"value":{"/Type":"/Catalog"}},
+                   "obj:2 0 R":{"value":{"/Author":"u:Jane Example","/Title":"3 0 R"}},
+                   "obj:3 0 R":{"value":"u:Title"},
+                   "trailer":{"value":{"/Root":"1 0 R","/Info":"2 0 R","/Size":4}}"#
+            ),
+            Ok(())
+        );
+        // Another part of the document uses it (here as a graphics state).
+        assert_eq!(
+            check(
+                r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/Extra":{"/GS1":"2 0 R"}}},
+                   "obj:2 0 R":{"value":{"/CA":0.5,"/Author":"u:Jane Example"}},
+                   "trailer":{"value":{"/Root":"1 0 R","/Info":"2 0 R","/Size":3}}"#
+            ),
+            refused
+        );
+        // It points to itself, directly or through one of its values.
+        assert_eq!(
+            check(
+                r#""obj:1 0 R":{"value":{"/Type":"/Catalog"}},
+                   "obj:2 0 R":{"value":{"/Author":"u:Jane Example","/Self":"2 0 R"}},
+                   "trailer":{"value":{"/Root":"1 0 R","/Info":"2 0 R","/Size":3}}"#
+            ),
+            refused
+        );
+        assert_eq!(
+            check(
+                r#""obj:1 0 R":{"value":{"/Type":"/Catalog"}},
+                   "obj:2 0 R":{"value":{"/Author":"u:Jane Example","/List":"3 0 R"}},
+                   "obj:3 0 R":{"value":["2 0 R"]},
+                   "trailer":{"value":{"/Root":"1 0 R","/Info":"2 0 R","/Size":4}}"#
+            ),
+            refused
+        );
+        // An object nothing the file uses points to it does not count.
+        assert_eq!(
+            check(
+                r#""obj:1 0 R":{"value":{"/Type":"/Catalog"}},
+                   "obj:2 0 R":{"value":{"/Author":"u:Jane Example"}},
+                   "obj:3 0 R":{"value":{"/Old":"2 0 R"}},
+                   "trailer":{"value":{"/Root":"1 0 R","/Info":"2 0 R","/Size":4}}"#
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn counts_metadata_entries_that_share_the_document_packet() {
+        let shared = doc(
+            r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/Metadata":"2 0 R","/Pages":"3 0 R"}},
+                "obj:2 0 R":{"stream":{"dict":{"/Type":"/Metadata","/Subtype":"/XML","/Length":4}}},
+                "obj:3 0 R":{"value":{"/Type":"/Pages","/Kids":[],"/Count":0,"/Resources":{"/XObject":{"/Im1":"4 0 R"}}}},
+                "obj:4 0 R":{"stream":{"dict":{"/Subtype":"/Image","/Metadata":"2 0 R","/Length":1}}},
+                "obj:5 0 R":{"value":{"/Metadata":"2 0 R"}},
+                "trailer":{"value":{"/Root":"1 0 R","/Size":6}}"#,
+        );
+        let reachable = reachable(&shared);
+        // The catalog's entry and the picture's; object 5 is not used.
+        assert_eq!(
+            metadata_entries_to(&shared, &reachable, "2 0 R").unwrap(),
+            2
+        );
+        assert_eq!(
+            metadata_entries_to(&shared, &reachable, "4 0 R").unwrap(),
+            0
+        );
+    }
+
+    fn target_of(doc: &PdfJson) -> Result<XmpTarget, AppError> {
+        let reachable = reachable(doc);
+        xmp_target(doc, &pointer_counts(doc, &reachable))
     }
 }

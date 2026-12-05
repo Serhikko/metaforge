@@ -159,7 +159,8 @@ pub fn read_packet(bytes: &[u8]) -> Option<OldPacket> {
     Some(packet)
 }
 
-/// Keeps the first value found for each field and PDF/A property.
+/// Keeps the first value found for each field and PDF/A property. An empty value is no value, so a later
+/// one is still kept.
 fn record(
     packet: &mut OldPacket,
     pdfa: &mut BTreeMap<String, String>,
@@ -167,13 +168,14 @@ fn record(
     local: &str,
     values: Vec<String>,
 ) {
+    let mut values = values.into_iter().filter(|value| !value.trim().is_empty());
     if let Some(field) = Field::from_property(namespace, local) {
-        let values: Vec<String> = values.into_iter().filter(|v| xml_safe(v)).collect();
+        let values: Vec<String> = values.filter(|value| xml_safe(value)).collect();
         if !values.is_empty() {
             packet.fields.entry(field).or_insert(values);
         }
     } else if namespace == NS_PDFAID {
-        if let Some(value) = values.into_iter().next() {
+        if let Some(value) = values.next() {
             pdfa.entry(local.to_owned()).or_insert(value);
         }
     } else if namespace == NS_PDFUAID && local == "part" {
@@ -494,15 +496,15 @@ impl Element {
     }
 }
 
-/// The `x-default` item of a language alternative (`rdf:Alt`), or its first item.
+/// The text of a language alternative (`rdf:Alt`): its `x-default` item, or else its first item that holds
+/// text.
 fn alternative(property: &Element) -> Option<String> {
     let list = property.children_named(NS_RDF, "Alt").next()?;
-    let items: Vec<&Element> = list.children_named(NS_RDF, "li").collect();
-    let chosen = items
-        .iter()
-        .find(|item| item.attribute(NS_XML, "lang") == Some("x-default"))
-        .or_else(|| items.first())?;
-    chosen.simple_text()
+    let text = |item: &Element| item.simple_text().filter(|t| !t.trim().is_empty());
+    list.children_named(NS_RDF, "li")
+        .filter(|item| item.attribute(NS_XML, "lang") == Some("x-default"))
+        .find_map(text)
+        .or_else(|| list.children_named(NS_RDF, "li").find_map(text))
 }
 
 /// The items of an ordered or unordered list (`rdf:Seq`, `rdf:Bag`).
@@ -557,8 +559,9 @@ fn parse_tree(xml: &[u8]) -> Option<Element> {
                 let done = stack.pop()?;
                 stack.last_mut()?.children.push(done);
             }
-            Event::Text(text) => stack.last_mut()?.text.push_str(text.as_ref()),
-            Event::CData(data) => stack.last_mut()?.text.push_str(data.as_ref()),
+            // Line ends as an XML 1.0 reader sees them: CR LF and a lone CR become LF.
+            Event::Text(text) => stack.last_mut()?.text.push_str(&text.xml10_content()),
+            Event::CData(data) => stack.last_mut()?.text.push_str(&data.xml10_content()),
             Event::GeneralRef(reference) => {
                 let c = match reference.resolve_char_ref().ok()? {
                     Some(c) => c,
@@ -680,6 +683,32 @@ mod tests {
             })
         );
         assert!(read.pdfua);
+    }
+
+    #[test]
+    fn skips_empty_values_and_reads_line_ends_as_xml_does() {
+        let xml = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+            <rdf:Description xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\" \
+              pdf:Producer=\" \" pdfaid:part=\"\"/>\
+            <rdf:Description xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+              xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\" pdfaid:part=\"2\">\
+             <pdf:Producer>Real Producer</pdf:Producer>\
+             <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\"><b>nested</b></rdf:li>\
+               <rdf:li xml:lang=\"fr\"></rdf:li><rdf:li xml:lang=\"en\">English</rdf:li></rdf:Alt></dc:title>\
+             <dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">line one\r\nline two\rthree<![CDATA[\r\nfour]]></rdf:li></rdf:Alt></dc:description>\
+             <dc:creator><rdf:Seq><rdf:li></rdf:li><rdf:li>Only Author</rdf:li></rdf:Seq></dc:creator>\
+            </rdf:Description></rdf:RDF>";
+        let read = read_packet(xml.as_bytes()).unwrap();
+        assert_eq!(
+            read.fields,
+            fields(&[
+                (Field::Title, &["English"]),
+                (Field::Author, &["Only Author"]),
+                (Field::Subject, &["line one\nline two\nthree\nfour"]),
+                (Field::Producer, &["Real Producer"]),
+            ])
+        );
+        assert_eq!(read.pdfa.map(|id| id.part), Some("2".to_owned()));
     }
 
     #[test]

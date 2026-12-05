@@ -1010,8 +1010,8 @@ fn strip_saves_files_whose_content_was_already_damaged() {
     let output = fs::read(&outcome.output_path).unwrap();
     assert!(!contains(&output, "Jane Example"));
     assert!(contains(&output, "/FlateDecode"));
-    // The one data byte, unchanged (qpdf writes `endstream` straight after a stream's data).
-    assert!(contains(&output, "/Length 1 >>\nstream\nBendstream"));
+    // The one data byte, unchanged (qpdf ends the line after a stream's data, outside its length).
+    assert!(contains(&output, "/Length 1 >>\nstream\nB\nendstream"));
     assert!(
         outcome
             .warnings
@@ -1116,6 +1116,8 @@ fn edit_sets_fields_and_writes_a_matching_xmp_packet() {
         packets(&output),
         [xmp::packet(&fields, Some(&pdfa)).unwrap()]
     );
+    // PDF/A asks for an end of line before `endstream`; it is outside the stream's length.
+    assert!(contains(&output, "<?xpacket end=\"w\"?>\nendstream"));
     assert!(report.has_xmp);
     assert!(!contains(&output, "Jane Example"));
     assert!(!contains(&output, "Old title") && !contains(&output, "uuid:fictional"));
@@ -1338,11 +1340,61 @@ fn edit_replaces_xmp_it_cannot_read_without_keeping_any_of_it() {
     assert!(has_warning(&outcome, "could not read"));
     let output = fs::read(&outcome.output_path).unwrap();
     assert!(!contains(&output, "Hidden Name") && !contains(&output, "<!DOCTYPE"));
-    let packets = packets(&output);
-    assert_eq!(packets.len(), 1);
-    assert!(contains(&packets[0], "Readable title"));
+    let written = packets(&output);
+    assert_eq!(written.len(), 1);
+    assert!(contains(&written[0], "Readable title"));
     // The author is still in /Info, so the new packet holds it too.
-    assert!(contains(&packets[0], "Jane Example"));
+    assert!(contains(&written[0], "Jane Example"));
+
+    // With nothing left to write, the packet is removed, and the note says so.
+    let request = PdfEditRequest {
+        title: FieldEdit::Clear,
+        author: FieldEdit::Clear,
+        subject: FieldEdit::Clear,
+        producer: FieldEdit::Clear,
+        created: FieldEdit::Clear,
+        remove_other_entries: true,
+        ..PdfEditRequest::default()
+    };
+    let outcome = scratch.edit(id, &request).unwrap();
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+    assert!(has_warning(&outcome, "so it was removed"));
+    assert!(!has_warning(&outcome, "replaced"));
+    let output = fs::read(&outcome.output_path).unwrap();
+    assert!(packets(&output).is_empty() && !contains(&output, "Hidden Name"));
+    assert!(!scratch.inspect(&outcome.output_path).unwrap().has_xmp);
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn edit_refuses_document_information_other_parts_also_use() {
+    let Some(scratch) = Scratch::new("edit-shared-info") else {
+        return;
+    };
+    let mut objects = edit_objects(false);
+    // The page also uses the /Info dictionary as a graphics state, so changing it would change the page.
+    objects[2] = objects[2].replace(
+        "/Resources << /XObject << /Im1 7 0 R >> >>",
+        "/Resources << /XObject << /Im1 7 0 R >> /ExtGState << /GS1 9 0 R >> >>",
+    );
+    objects[8] = objects[8].replace("<< /Department", "<< /CA 0.5 /Department");
+    assert!(objects[2].contains("/GS1 9 0 R") && objects[8].contains("/CA 0.5"));
+    let original = build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R");
+    let path = scratch.write("shared-info.pdf", &original);
+    let id = scratch.add(&path);
+    let request = PdfEditRequest {
+        author: FieldEdit::Clear,
+        remove_other_entries: true,
+        ..PdfEditRequest::default()
+    };
+    let error = scratch.edit(id, &request).unwrap_err().error;
+    assert!(
+        matches!(&error, AppError::UnsupportedFormat(message) if message.contains("document information")),
+        "{error:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(scratch.docs_entries(), ["shared-info.pdf"]);
+    scratch.assert_private_folder_empty();
 }
 
 #[test]
