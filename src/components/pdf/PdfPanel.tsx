@@ -17,6 +17,8 @@ interface PdfPanelProps {
   onClose: () => void;
   /** The file's entry after a save replaced the original. */
   onFileReplaced: (file: FileSummary) => void;
+  /** A save started (true) or finished (false). While one runs, the panel stays open so its result is seen. */
+  onSavingChange: (saving: boolean) => void;
 }
 
 /** Why a file can be shown but not changed, or null when it can be changed. */
@@ -37,7 +39,7 @@ type Send = (allowBreakingSignature: boolean, choice: SaveChoice, allowCloudReca
  * One PDF: what it carries, and Strip and Edit with a choice of where to save. Mount it once per file (key
  * it by FileId), so nothing the user agreed to for one file carries over to another.
  */
-export function PdfPanel({ file, onClose, onFileReplaced }: PdfPanelProps) {
+export function PdfPanel({ file, onClose, onFileReplaced, onSavingChange }: PdfPanelProps) {
   const { inspection, refresh, allowDownload } = usePdfInspection(file.id);
   const [destination, setDestination] = useState<Destination>("copy");
   const [overwriteConfirmed, setOverwriteConfirmed] = useState(false);
@@ -55,7 +57,7 @@ export function PdfPanel({ file, onClose, onFileReplaced }: PdfPanelProps) {
     },
     [onFileReplaced, refresh],
   );
-  const { status, saving, save, confirm } = usePdfSave(handleSaved);
+  const { status, saving, save, confirm } = usePdfSave(handleSaved, onSavingChange);
 
   const chooseDestination = (next: Destination) => {
     setDestination(next);
@@ -85,7 +87,7 @@ export function PdfPanel({ file, onClose, onFileReplaced }: PdfPanelProps) {
 
   const done = inspection.state === "done" ? inspection : null;
   const blocked = done ? unchangeable(done.report) : null;
-  const ready = !saving && (destination !== "overwrite" || overwriteConfirmed) && (!done?.report.isSigned || signatureAccepted);
+  const ready = (destination !== "overwrite" || overwriteConfirmed) && (!done?.report.isSigned || signatureAccepted);
 
   return (
     <section className="space-y-4 rounded-lg border bg-card p-4" aria-label="PDF">
@@ -97,7 +99,7 @@ export function PdfPanel({ file, onClose, onFileReplaced }: PdfPanelProps) {
         >
           {visibleText(file.name, 300)}
         </h2>
-        <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close this PDF">
+        <Button variant="ghost" size="icon" onClick={onClose} disabled={saving} aria-label="Close this PDF">
           <X />
         </Button>
       </header>
@@ -128,8 +130,8 @@ export function PdfPanel({ file, onClose, onFileReplaced }: PdfPanelProps) {
             </label>
           ) : null}
           <div className="grid items-start gap-4 lg:grid-cols-2">
-            <StripForm disabled={!ready} onStrip={strip} />
-            <EditForm key={done.revision} report={done.report} disabled={!ready} onEdit={edit} />
+            <StripForm busy={saving} canSave={ready} onStrip={strip} />
+            <EditForm key={done.revision} report={done.report} busy={saving} canSave={ready} onEdit={edit} />
           </div>
         </div>
       ) : null}

@@ -22,12 +22,14 @@ interface FileQueueProps {
   checks: Record<FileId, FileCheckStatus>;
   /** The file whose panel is open, if any. */
   openId: FileId | null;
+  /** The file a save is running for, if any: no other panel opens and it cannot be removed meanwhile. */
+  savingId: FileId | null;
   onOpen: (id: FileId) => void;
   onCheck: (id: FileId) => void;
   onForget: (id: FileId) => void;
 }
 
-export function FileQueue({ files, checks, openId, onOpen, onCheck, onForget }: FileQueueProps) {
+export function FileQueue({ files, checks, openId, savingId, onOpen, onCheck, onForget }: FileQueueProps) {
   return (
     <ul className="divide-y rounded-lg border bg-card">
       {files.map((file) => {
@@ -46,14 +48,14 @@ export function FileQueue({ files, checks, openId, onOpen, onCheck, onForget }: 
             </div>
             {check ? <Badge tone={CHECK_LABELS[check].tone}>{CHECK_LABELS[check].text}</Badge> : null}
             {isPdfName(file.name) ? (
-              <Button variant={open ? "secondary" : "ghost"} size="sm" onClick={() => onOpen(file.id)} aria-pressed={open}>
+              <Button variant={open ? "secondary" : "ghost"} size="sm" onClick={() => onOpen(file.id)} disabled={savingId !== null} aria-pressed={open}>
                 <FileSearch /> Inspect
               </Button>
             ) : null}
             <Button variant="ghost" size="sm" onClick={() => onCheck(file.id)} title="Re-check the file's identity, size and modified time">
               <RefreshCw /> Check
             </Button>
-            <Button variant="ghost" size="icon" onClick={() => onForget(file.id)} aria-label="Remove from the list">
+            <Button variant="ghost" size="icon" onClick={() => onForget(file.id)} disabled={savingId === file.id} aria-label="Remove from the list">
               <X />
             </Button>
           </li>

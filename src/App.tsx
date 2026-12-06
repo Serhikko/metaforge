@@ -16,6 +16,8 @@ export default function App() {
   const exiftool = useExifToolStatus();
   const queue = useFiles();
   const [openId, setOpenId] = useState<FileId | null>(null);
+  // The file a PDF save is running for: its panel stays open until the result is shown.
+  const [savingId, setSavingId] = useState<FileId | null>(null);
   const hasFiles = queue.files.length > 0;
   // A file removed from the list closes its panel.
   const openFile = queue.files.find((file) => file.id === openId) ?? null;
@@ -43,12 +45,19 @@ export default function App() {
               files={queue.files}
               checks={queue.checks}
               openId={openFile?.id ?? null}
+              savingId={savingId}
               onOpen={(id) => setOpenId((current) => (current === id ? null : id))}
               onCheck={queue.checkFile}
               onForget={queue.forgetFile}
             />
             {openFile ? (
-              <PdfPanel key={openFile.id} file={openFile} onClose={() => setOpenId(null)} onFileReplaced={queue.replaceFile} />
+              <PdfPanel
+                key={openFile.id}
+                file={openFile}
+                onClose={() => setOpenId(null)}
+                onFileReplaced={queue.replaceFile}
+                onSavingChange={(saving) => setSavingId(saving ? openFile.id : null)}
+              />
             ) : null}
           </>
         ) : (

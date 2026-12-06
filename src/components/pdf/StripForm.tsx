@@ -3,12 +3,15 @@ import { Eraser } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 interface StripFormProps {
-  disabled: boolean;
+  /** A save is running: nothing can be changed. */
+  busy: boolean;
+  /** The destination and any confirmations allow a save. */
+  canSave: boolean;
   onStrip: (anonymiseCommentAuthors: boolean) => void;
 }
 
 /** Strip (PLAN §5.2): what it removes, the comment option and the button. */
-export function StripForm({ disabled, onStrip }: StripFormProps) {
+export function StripForm({ busy, canSave, onStrip }: StripFormProps) {
   const [anonymise, setAnonymise] = useState(false);
   return (
     <section className="space-y-3 rounded-md border p-3">
@@ -20,12 +23,12 @@ export function StripForm({ disabled, onStrip }: StripFormProps) {
         </p>
       </div>
       <label className="flex items-start gap-2 text-sm">
-        <input type="checkbox" className="mt-1" checked={anonymise} disabled={disabled} onChange={(event) => setAnonymise(event.target.checked)} />
+        <input type="checkbox" className="mt-1" checked={anonymise} disabled={busy} onChange={(event) => setAnonymise(event.target.checked)} />
         <span>
           Also anonymise comments: keep them, but show &quot;Author&quot; as each one&apos;s author and remove their dates.
         </span>
       </label>
-      <Button onClick={() => onStrip(anonymise)} disabled={disabled}>
+      <Button onClick={() => onStrip(anonymise)} disabled={busy || !canSave}>
         <Eraser /> Strip and save
       </Button>
     </section>

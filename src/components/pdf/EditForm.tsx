@@ -133,12 +133,15 @@ function FieldRow({ label, state, onChange, disabled, kind }: FieldRowProps) {
 
 interface EditFormProps {
   report: PdfReport;
-  disabled: boolean;
+  /** A save is running: nothing can be changed. */
+  busy: boolean;
+  /** The destination and any confirmations allow a save. */
+  canSave: boolean;
   onEdit: (changes: EditChanges) => void;
 }
 
 /** Edit (PLAN §5.2). Mount it anew for each inspection (key it by the revision), so it starts from the report. */
-export function EditForm({ report, disabled, onEdit }: EditFormProps) {
+export function EditForm({ report, busy, canSave, onEdit }: EditFormProps) {
   const [fields, setFields] = useState<Fields>(() => initialFields(report));
   const [removeOtherEntries, setRemoveOtherEntries] = useState(false);
   const [newDocumentId, setNewDocumentId] = useState(false);
@@ -172,10 +175,10 @@ export function EditForm({ report, disabled, onEdit }: EditFormProps) {
       </div>
       <div className="space-y-2">
         {TEXT_FIELDS.map(({ field, label }) => (
-          <FieldRow key={field} label={label} kind="text" state={fields[field]} onChange={update(field)} disabled={disabled} />
+          <FieldRow key={field} label={label} kind="text" state={fields[field]} onChange={update(field)} disabled={busy} />
         ))}
         {DATE_FIELDS.map(({ field, label }) => (
-          <FieldRow key={field} label={label} kind="date" state={fields[field]} onChange={update(field)} disabled={disabled} />
+          <FieldRow key={field} label={label} kind="date" state={fields[field]} onChange={update(field)} disabled={busy} />
         ))}
       </div>
       <label className="flex items-start gap-2 text-sm">
@@ -183,19 +186,19 @@ export function EditForm({ report, disabled, onEdit }: EditFormProps) {
           type="checkbox"
           className="mt-1"
           checked={removeOtherEntries}
-          disabled={disabled}
+          disabled={busy}
           onChange={(event) => setRemoveOtherEntries(event.target.checked)}
         />
         <span>Remove every other document information entry (all but the fields above and /Trapped).</span>
       </label>
       {report.hasDocumentId ? (
         <label className="flex items-start gap-2 text-sm">
-          <input type="checkbox" className="mt-1" checked={newDocumentId} disabled={disabled} onChange={(event) => setNewDocumentId(event.target.checked)} />
+          <input type="checkbox" className="mt-1" checked={newDocumentId} disabled={busy} onChange={(event) => setNewDocumentId(event.target.checked)} />
           <span>Give the file a new permanent identifier. Otherwise it keeps the original&apos;s, which can link the two.</span>
         </label>
       ) : null}
       {dateMissing ? <p className="text-xs text-warning">Choose a date and time for each date you change.</p> : null}
-      <Button onClick={submit} disabled={disabled || !changesSomething || dateMissing}>
+      <Button onClick={submit} disabled={busy || !canSave || !changesSomething || dateMissing}>
         <Save /> Save the changes
       </Button>
     </section>

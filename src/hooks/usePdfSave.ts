@@ -34,8 +34,9 @@ export type SaveRunner = (confirmations: Confirmations) => Promise<SaveResult | 
 /**
  * Runs one save at a time. Every new save starts without confirmations; confirm() answers the refusal of
  * the last one and runs it again, so each confirmation covers only the save it was given for.
+ * onBusyChange hears when a save starts and when it has finished, whatever its result.
  */
-export function usePdfSave(onSaved: (result: SaveResult) => void) {
+export function usePdfSave(onSaved: (result: SaveResult) => void, onBusyChange: (busy: boolean) => void) {
   const [status, setStatus] = useState<SaveStatus>({ state: "idle" });
   const last = useRef<{ runner: SaveRunner; confirmations: Confirmations } | null>(null);
 
@@ -43,6 +44,7 @@ export function usePdfSave(onSaved: (result: SaveResult) => void) {
     (runner: SaveRunner, confirmations: Confirmations) => {
       last.current = { runner, confirmations };
       setStatus({ state: "saving" });
+      onBusyChange(true);
       runner(confirmations)
         .then((result) => {
           if (result === null) {
@@ -52,9 +54,10 @@ export function usePdfSave(onSaved: (result: SaveResult) => void) {
           setStatus({ state: "saved", result });
           onSaved(result);
         })
-        .catch((cause: unknown) => setStatus({ state: "failed", code: errorCode(cause), message: errorMessage(cause) }));
+        .catch((cause: unknown) => setStatus({ state: "failed", code: errorCode(cause), message: errorMessage(cause) }))
+        .finally(() => onBusyChange(false));
     },
-    [onSaved],
+    [onSaved, onBusyChange],
   );
 
   const save = useCallback((runner: SaveRunner) => run(runner, NONE), [run]);
