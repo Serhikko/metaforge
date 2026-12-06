@@ -11,7 +11,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::AppError;
 use crate::platform::{self, FolderProtection, ReplaceFailure};
@@ -264,6 +264,60 @@ pub fn sweep_private_dirs(dirs: &[&Path]) -> SweepReport {
         }
     }
     report
+}
+
+/// Keeps MetaForge's private working folders out of the start-up sweep of every copy of the app started
+/// while it lives (see [`claim_private_dirs`]). Hold it until the app exits.
+#[derive(Debug)]
+pub struct PrivateDirsClaim {
+    _lock: Option<File>,
+}
+
+/// How long a starting copy waits for another that is sweeping, before it goes on without a claim.
+const CLAIM_WAIT: Duration = Duration::from_secs(1);
+
+/// Sweeps `dirs` with [`sweep_private_dirs`] only when no other running copy of the app holds `lock_path`,
+/// then holds it too, shared, until the claim is dropped. Every running copy holds it, so a copy started
+/// later never sweeps files a running one may be working on. Nothing is swept when the lock file cannot be
+/// opened, because then nothing can tell whether another copy is running.
+pub fn claim_private_dirs(lock_path: &Path, dirs: &[&Path]) -> (PrivateDirsClaim, SweepReport) {
+    if let Some(parent) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let opened = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path);
+    let Ok(file) = opened else {
+        return (PrivateDirsClaim { _lock: None }, SweepReport::default());
+    };
+    let mut report = SweepReport::default();
+    if file.try_lock().is_ok() {
+        // No other copy is running, so whatever is in these folders was left behind.
+        report = sweep_private_dirs(dirs);
+        let _ = file.unlock();
+    }
+    let held = lock_shared_within(&file, CLAIM_WAIT);
+    let claim = PrivateDirsClaim {
+        _lock: held.then_some(file),
+    };
+    (claim, report)
+}
+
+/// Takes a shared lock on `file`, waiting up to `wait` while another copy holds it alone (it is sweeping).
+fn lock_shared_within(file: &File, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return true,
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 /// A temporary file in one of MetaForge's private folders (never a user's folder), such as the copy of a
@@ -785,6 +839,48 @@ mod tests {
         );
         assert!(other.exists());
     }
+
+    /// Each claim stands for one running copy of the app. A copy sweeps the private folder only when no
+    /// other is running, so it never deletes the working files of a job another copy is running.
+    #[test]
+    fn a_running_copy_keeps_its_private_folder_from_the_next_ones_sweep() {
+        let dir = TestDir::new("claim");
+        let tmp = dir.docs();
+        let lock = dir.0.join("tmp.lock");
+        let mut serial = 0_u64;
+        let mut working_file = || {
+            serial += 1;
+            let path = tmp.join(format!("pdf-input{STAGING_MARKER}{serial:016x}"));
+            fs::write(&path, b"copy of a document").unwrap();
+            path
+        };
+        let claim = || claim_private_dirs(&lock, &[tmp.as_path()]);
+        let swept = |deleted| SweepReport { deleted, failed: 0 };
+
+        // The first copy to start finds no other running, so what is in the folder was left behind.
+        let left_behind = working_file();
+        let (first, report) = claim();
+        assert_eq!(report, swept(1));
+        assert!(!left_behind.exists());
+
+        // While it runs, a copy started later sweeps nothing...
+        let in_use = working_file();
+        let (second, report) = claim();
+        assert_eq!(report, swept(0));
+        // ...nor does a third once the first has ended, because the second is still running.
+        drop(first);
+        let (third, report) = claim();
+        assert_eq!(report, swept(0));
+        assert!(in_use.exists());
+
+        // Once none is running, the next start sweeps.
+        drop((second, third));
+        let (fourth, report) = claim();
+        assert_eq!(report, swept(1));
+        assert!(!in_use.exists());
+        drop(fourth);
+    }
+
     #[test]
     fn a_missing_file_is_not_reported_as_a_missing_folder() {
         let dir = TestDir::new("notfound");
