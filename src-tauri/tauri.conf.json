@@ -38,7 +38,13 @@
     "targets": ["nsis", "msi"],
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
     "resources": {
-      "resources/exiftool/": "exiftool/"
+      "resources/exiftool/": "exiftool/",
+      "resources/qpdf/bin/qpdf.exe": "qpdf/qpdf.exe",
+      "resources/qpdf/bin/qpdf30.dll": "qpdf/qpdf30.dll",
+      "resources/qpdf/bin/msvcp140.dll": "qpdf/msvcp140.dll",
+      "resources/qpdf/bin/vcruntime140.dll": "qpdf/vcruntime140.dll",
+      "resources/qpdf/bin/vcruntime140_1.dll": "qpdf/vcruntime140_1.dll",
+      "resources/qpdf/licences/": "qpdf/licences/"
     },
     "publisher": "MetaForge Contributors",
     "copyright": "MetaForge Contributors",

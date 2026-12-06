@@ -64,7 +64,7 @@ jobs:
           path: src-tauri/resources/qpdf
           key: qpdf-${{ hashFiles('scripts/fetch-qpdf.ps1') }}
 
-      - name: Fetch qpdf (pinned version, SHA-256 verified; the PDF engine tests need it)
+      - name: Fetch qpdf and its licence texts (pinned, SHA-256 verified; the build bundles them, the PDF engine tests run qpdf)
         run: ./scripts/fetch-qpdf.ps1
 
       - name: Check test fixtures for personal data leaks

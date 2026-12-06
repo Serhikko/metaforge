@@ -5,11 +5,11 @@ MetaForge itself is released under the MIT Licence (see LICENSE).
 
 Bundled programs (Windows installers)
 -------------------------------------
-The installers include the components below, unmodified, in the "exiftool" folder of the installation
-directory. MetaForge runs them as a separate program; it does not link to them. Their own licence files are
-installed alongside them in "exiftool/exiftool_files/".
+The installers include the programs below, unmodified, in the "exiftool" and "qpdf" folders of the
+installation directory. MetaForge runs them as separate programs; it does not link to them.
 
-They are fetched at build time by scripts/fetch-exiftool.ps1, which pins the package version and its SHA-256.
+ExifTool is fetched at build time by scripts/fetch-exiftool.ps1, which pins the package version and its
+SHA-256. Its own licence files are installed alongside it in "exiftool/exiftool_files/".
 
 1. ExifTool 13.64
    Author:  Phil Harvey
@@ -32,9 +32,48 @@ They are fetched at build time by scripts/fetch-exiftool.ps1, which pins the pac
    Licence: The launcher is released under CC0 1.0 (public domain dedication), as stated in
             exiftool_files/readme_windows.txt.
 
+qpdf is fetched at build time by scripts/fetch-qpdf.ps1 from the official qpdf 12.4.2 Windows 64-bit build,
+pinned by SHA-256 and checked against qpdf's own checksum file. The installers ship five of its files:
+qpdf.exe, qpdf30.dll and the three Microsoft runtime DLLs they need. The official build holds no licence
+texts, so the script also fetches them from each project's repository at the version qpdf30.dll contains,
+each pinned by SHA-256; they are installed in "qpdf/licences/".
+
+4. qpdf 12.4.2 (qpdf.exe, qpdf30.dll)
+   Authors: Jay Berkenbilt and Manfred Holger
+   Website: https://qpdf.sourceforge.io/
+   Licence: Apache License, Version 2.0 (qpdf/licences/qpdf-LICENSE.txt). qpdf's NOTICE file, which also
+            gives the licence of the SHA-2 code from sphlib 3.0 (Projet RNRT SAPHIR) that qpdf includes, is
+            qpdf/licences/qpdf-NOTICE.md.
+   Source:  https://github.com/qpdf/qpdf (tag v12.4.2; qpdf-12.4.2.tar.gz in that release)
+
+   qpdf's Windows build links the libraries 5 to 7 into qpdf30.dll.
+
+5. OpenSSL 3.6.4
+   Website: https://openssl-library.org/
+   Licence: Apache License, Version 2.0 (qpdf/licences/openssl-LICENSE.txt)
+   Source:  https://github.com/openssl/openssl (tag openssl-3.6.4)
+
+6. zlib 1.3.2
+   Authors: Jean-loup Gailly and Mark Adler
+   Website: https://zlib.net/
+   Licence: zlib License (qpdf/licences/zlib-LICENSE)
+   Source:  https://github.com/madler/zlib (tag v1.3.2)
+
+7. libjpeg-turbo 3.2.0
+   Website: https://libjpeg-turbo.org/
+   Licence: the IJG License and the Modified (3-clause) BSD License (qpdf/licences/libjpeg-turbo-LICENSE.md
+            and qpdf/licences/libjpeg-turbo-README.ijg).
+            This software is based in part on the work of the Independent JPEG Group.
+   Source:  https://github.com/libjpeg-turbo/libjpeg-turbo (tag 3.2.0)
+
+8. Microsoft Visual C++ runtime libraries (msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll)
+   Copyright Microsoft Corporation. As included in the official qpdf Windows build, installed next to qpdf.exe
+   so that qpdf does not depend on a Visual C++ Redistributable installed on the computer. Microsoft provides
+   them for distribution with applications as part of Visual Studio's distributable code.
+
 Fonts
 -----
-4. Inter (variable) and JetBrains Mono (variable), bundled from the @fontsource-variable npm packages.
+9. Inter (variable) and JetBrains Mono (variable), bundled from the @fontsource-variable npm packages.
    Licence: SIL Open Font License 1.1. The full licence texts will be shipped with the first release (M7).
 
 Compiled-in libraries

@@ -239,9 +239,35 @@ fn the_config_keeps_the_security_settings() {
     }
 
     let bundle = &config["bundle"];
+    let resources = &bundle["resources"];
     assert_eq!(
-        bundle["resources"]["resources/exiftool/"], "exiftool/",
+        resources["resources/exiftool/"], "exiftool/",
         "ExifTool must be bundled from the fetched resources"
+    );
+    // qpdf (ADR-008): the program, its library and the three Microsoft runtime DLLs they import, side by side
+    // so that Windows loads them from qpdf.exe's own folder, and the licence texts fetch-qpdf.ps1 adds. The
+    // rest of the official build (headers, the 50 MB static library, other tools) stays out.
+    for file in [
+        "qpdf.exe",
+        "qpdf30.dll",
+        "msvcp140.dll",
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+    ] {
+        assert_eq!(
+            resources[format!("resources/qpdf/bin/{file}")],
+            format!("qpdf/{file}"),
+            "qpdf's {file} must be bundled from the fetched resources"
+        );
+    }
+    assert_eq!(
+        resources["resources/qpdf/licences/"], "qpdf/licences/",
+        "qpdf's licence texts must be bundled with it"
+    );
+    assert_eq!(
+        resources.as_object().map(serde_json::Map::len),
+        Some(7),
+        "nothing else may be bundled"
     );
     let targets: Vec<&str> = bundle["targets"]
         .as_array()

@@ -21,6 +21,7 @@ Requirements: Windows 10/11, [Rust via rustup](https://rustup.rs/) (the pinned t
 ```powershell
 npm ci
 pwsh -File scripts/fetch-exiftool.ps1   # pinned ExifTool, SHA-256 verified, into src-tauri/resources/exiftool/
+pwsh -File scripts/fetch-qpdf.ps1       # pinned qpdf and its licence texts, SHA-256 verified, into src-tauri/resources/qpdf/
 npm run tauri dev
 ```
 
