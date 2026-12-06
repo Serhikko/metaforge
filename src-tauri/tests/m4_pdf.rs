@@ -1910,6 +1910,8 @@ fn edit_writes_new_information_when_info_points_to_something_else() {
         "info-pages.pdf",
         &build_pdf("1.7", &rich_objects(), "/Root 1 0 R /Info 2 0 R"),
     );
+    // Inspection does not list the page tree's entries as document information either.
+    assert!(scratch.inspect(&path).unwrap().info.is_empty());
     let id = scratch.add(&path);
     let request = PdfEditRequest {
         title: set("Fresh title"),
@@ -1928,6 +1930,61 @@ fn edit_writes_new_information_when_info_points_to_something_else() {
         ["Title"]
     );
     assert_eq!(info_text(&report, "Title").as_deref(), Some("Fresh title"));
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn edit_and_strip_treat_a_text_type_entry_as_information() {
+    let Some(scratch) = Scratch::new("edit-info-text-type") else {
+        return;
+    };
+    // Some writers record the kind of document as a text /Type in the document information (two files
+    // of the spike corpus do); only a name /Type other than /Info makes it some other part of the file.
+    let mut objects = edit_objects(false);
+    objects[8] = objects[8].replace("<< /Department", "<< /Type (Article) /Department");
+    assert!(objects[8].contains("/Type (Article)"));
+    let path = scratch.write(
+        "info-text-type.pdf",
+        &build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R"),
+    );
+    let id = scratch.add(&path);
+    let request = PdfEditRequest {
+        title: set("Typed title"),
+        author: FieldEdit::Clear,
+        ..PdfEditRequest::default()
+    };
+    let outcome = scratch.edit(id, &request).unwrap();
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+    let report = scratch.inspect(&outcome.output_path).unwrap();
+    assert_eq!(info_text(&report, "Title").as_deref(), Some("Typed title"));
+    assert_eq!(info_text(&report, "Author"), None);
+    // Every entry the request leaves alone is kept, the text /Type too.
+    assert_eq!(info_text(&report, "Type").as_deref(), Some("Article"));
+    assert_eq!(
+        info_text(&report, "Department").as_deref(),
+        Some("Fictional Unit")
+    );
+    assert_eq!(
+        info_text(&report, "Producer").as_deref(),
+        Some("Fictional Writer 1.0")
+    );
+    assert_eq!(
+        info_text(&report, "CreationDate").as_deref(),
+        Some("D:20200101120000Z")
+    );
+
+    // Strip empties the dictionary where it is, so no copy of it is left.
+    let outcome = scratch.strip(id, false).unwrap();
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+    let bytes = fs::read(&outcome.output_path).unwrap();
+    assert!(!contains(&bytes, "Fictional Unit") && !contains(&bytes, "Article"));
+    assert!(
+        scratch
+            .inspect(&outcome.output_path)
+            .unwrap()
+            .info
+            .is_empty()
+    );
     scratch.assert_private_folder_empty();
 }
 

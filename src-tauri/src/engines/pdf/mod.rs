@@ -952,11 +952,16 @@ fn report(
     })
 }
 
-/// The first [`MAX_INFO_ENTRIES`] entries of the `/Info` dictionary, and how many more it has.
+/// The first [`MAX_INFO_ENTRIES`] entries of the `/Info` dictionary, and how many more it has. An `/Info`
+/// pointing to some other part of the document ([`typed_as_other_part`]) holds no document information,
+/// as Strip and Edit treat it too.
 fn info_entries(doc: &PdfJson, info: &Node) -> Result<(Vec<InfoEntry>, usize), JsonError> {
     let Some(Node::Dict(entries)) = doc.resolve(info)? else {
         return Ok((Vec::new(), 0));
     };
+    if typed_as_other_part(&entries) {
+        return Ok((Vec::new(), 0));
+    }
     // Several entries may point to one (possibly large) object; it is read once.
     let mut decoded: BTreeMap<String, InfoValue> = BTreeMap::new();
     let mut listed = Vec::new();
@@ -1199,12 +1204,22 @@ fn holds_text(node: &Node) -> bool {
     }
 }
 
+/// Whether a dictionary the trailer's `/Info` points to is some other part of the document (the page
+/// tree, for example): its `/Type` is a name other than `/Info`. A `/Type` held as text, such as
+/// `(Article)`, is an entry of the document information like any other.
+fn typed_as_other_part(dict: &BTreeMap<String, Node>) -> bool {
+    dict.get("/Type")
+        .and_then(Node::as_text)
+        .is_some_and(|text| text.starts_with('/') && text != "/Info")
+}
+
 /// A document information dictionary: a plain dictionary (not a stream), not typed as some other part of
-/// the document, whose values are all held directly (strings, names, numbers), as `/Info` values are.
+/// the document ([`typed_as_other_part`]), whose values are all held directly (strings, names, numbers),
+/// as `/Info` values are.
 fn is_info_dict(object: &PdfObject) -> bool {
     match object {
         PdfObject::Value(Node::Dict(dict)) => {
-            dict.get("/Type").is_none_or(|t| t.is_name("/Info"))
+            !typed_as_other_part(dict)
                 && dict.values().all(|value| {
                     matches!(value, Node::Leaf(_))
                         && !value.as_text().is_some_and(|text| is_reference(&text))
@@ -1603,7 +1618,10 @@ mod tests {
         let pointing = parse(r#"{"value":{"/Author":"5 0 R"}}"#).unwrap();
         let typed = parse(r#"{"value":{"/Type":"/Font","/Name":"/F1"}}"#).unwrap();
         let nested = parse(r#"{"value":{"/A":{"/B":1}}}"#).unwrap();
-        assert!(is_info_dict(&info));
+        // A text `/Type` is an entry of the information, not a kind of object.
+        let text_type = parse(r#"{"value":{"/Type":"u:Article","/Author":"u:A"}}"#).unwrap();
+        let info_type = parse(r#"{"value":{"/Type":"/Info","/Author":"u:A"}}"#).unwrap();
+        assert!(is_info_dict(&info) && is_info_dict(&text_type) && is_info_dict(&info_type));
         assert!(!is_info_dict(&pointing) && !is_info_dict(&typed) && !is_info_dict(&nested));
     }
 

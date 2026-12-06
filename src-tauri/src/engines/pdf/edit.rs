@@ -21,7 +21,7 @@ use super::xmp::{self, Field, OldPacket};
 use super::{
     Checked, INEXACT_TEXT, Qpdf, Verified, holds_text, is_info_dict, is_xmp_stream, json_error,
     judge, min_version_arg, pointer_counts, random_id, reachable, read_changeable, save_checked,
-    unpack, verify_written, write_update,
+    typed_as_other_part, unpack, verify_written, write_update,
 };
 use crate::engines::FieldEdit;
 use crate::engines::timestamps::typed_time::TypedTime;
@@ -286,7 +286,7 @@ fn refuse_shared_info(doc: &PdfJson, pointers: &BTreeMap<&str, usize>) -> Result
     let PdfObject::Value(Node::Dict(dict)) = &object else {
         return Ok(());
     };
-    if !dict.get("/Type").is_none_or(|t| t.is_name("/Info")) {
+    if typed_as_other_part(dict) {
         return Ok(());
     }
     let pointed = |target: &str| pointers.get(target).copied().unwrap_or(0);
@@ -394,7 +394,7 @@ fn old_info(doc: &PdfJson) -> Result<OldInfo, JsonError> {
         return Ok(old);
     };
     // A dictionary typed as something else is some other part of the document, not information.
-    if !dict.get("/Type").is_none_or(|t| t.is_name("/Info")) {
+    if typed_as_other_part(&dict) {
         return Ok(old);
     }
     for (key, value) in dict {
