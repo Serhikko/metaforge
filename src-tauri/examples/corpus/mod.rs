@@ -172,7 +172,8 @@ pub fn run(command: &mut Command, timeout: Duration) -> AnyResult<Ran> {
 
 /// Runs this program again as a worker process with `args` and reads the report the worker prints on a
 /// line starting with `prefix`. Returns the worker's status (`ok`, `timeout`, `spawn-failed: ...`,
-/// `reported-then-exit-...`, or `crash-exit-...` with its masked message) and the report.
+/// `reported-then-exit-...`, or `crash-exit-...` with the line saying where it panicked or that it
+/// overflowed its stack, masked, or `no panic location`) and the report.
 pub fn run_worker_process<R: DeserializeOwned>(
     args: &[&OsStr],
     prefix: &str,
@@ -194,11 +195,19 @@ pub fn run_worker_process<R: DeserializeOwned>(
             let status = match (&report, ran.code) {
                 (Some(_), Some(0)) => "ok".to_owned(),
                 (Some(_), code) => format!("reported-then-exit-{code:?}"),
-                // A panic message names its source file, which for a dependency is under the user
-                // profile (Cargo's registry).
+                // Only the line that says where the worker panicked, or that it overflowed its stack:
+                // the message can quote the text being worked on (a string cut at the wrong place, for
+                // example). A panic's line names a source file, which for a dependency is under the
+                // user profile (Cargo's registry). Any other crash leaves no such line.
                 (None, code) => format!(
                     "crash-exit-{code:?}: {}",
-                    masked(ran.stderr.trim(), scratch)
+                    ran.stderr
+                        .lines()
+                        .find(|line| line.starts_with("thread '"))
+                        .map_or_else(
+                            || "no panic location".to_owned(),
+                            |line| masked(line.trim(), scratch)
+                        )
                 ),
             };
             (status, report)

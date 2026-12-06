@@ -23,9 +23,10 @@
 //! - `/ID`: two strings, the first the original's exactly when the outcome says it was kept (which it must
 //!   be when the trailer holds it as bytes Edit keeps, unless a note says why not), the second new;
 //! - the original's author (`/Info` text, read as qpdf shows it: decoded, or as UTF-16, UTF-8 or
-//!   PDFDocEncoding bytes): in the new packet only in values of fields the request leaves alone, and
-//!   searched for in other kept `/Info` entries, in XMP streams Edit does not change and in uncompressed
-//!   XMP packets anywhere in the copy's bytes (counted, never written).
+//!   PDFDocEncoding bytes): in the new packet only in the request's own values (which may contain the
+//!   name) and in values of fields the request leaves alone, and searched for in other kept `/Info`
+//!   entries, in XMP streams Edit does not change and in uncompressed XMP packets anywhere in the copy's
+//!   bytes, the request's own values set aside (counted, never written).
 //!
 //! With `--baseline <results.jsonl>` (from a `pdf_corpus_spike` run with qpdf as the writer), the summary
 //! also lists the files plain qpdf saved but Edit refused, by reason.
@@ -33,8 +34,9 @@
 //! Results go to `<work-dir>/results.jsonl` and `<work-dir>/summary.txt`. Neither holds document text:
 //! only counts, error codes, the names of the standard `/Info` entries, PDF/A identification in the forms
 //! above (an amendment only as `amd`), MetaForge's own messages, qpdf's own messages about a file (its
-//! path replaced by a label) and each file's name relative to the corpus folder, with local paths masked.
-//! The corpus holds third-party documents: keep it and the work folder outside the repository.
+//! path replaced by a label), where in the source a crashed worker panicked, if it did (never its panic
+//! message), and each file's name relative to the corpus folder, with local paths masked. The corpus holds
+//! third-party documents: keep it and the work folder outside the repository.
 //!
 //! ```text
 //! cargo run --release --locked --example pdf_edit_corpus -- <corpus-dir> <work-dir> --qpdf <qpdf.exe> --pdftoppm <pdftoppm.exe> [--jobs N] [--baseline <results.jsonl>]
@@ -376,6 +378,19 @@ fn info(objects: &Map<String, Value>) -> Option<Value> {
     (!value.is_null()).then_some(value)
 }
 
+/// Whether the dictionary `/Info` points to is some other part of the document, as Edit reads it: its
+/// `/Type`, followed once when it is held in another object, is a name other than `/Info`. A `/Type` held
+/// as text, or pointing to an object the file does not have, is an entry of the document information.
+fn typed_as_other_part(objects: &Map<String, Value>, dict: &Map<String, Value>) -> bool {
+    let kind = match dict.get("/Type") {
+        Some(Value::String(text)) if is_reference(text) => target(objects, text),
+        Some(kind) => kind.clone(),
+        None => return false,
+    };
+    kind.as_str()
+        .is_some_and(|text| text.starts_with('/') && text != "/Info")
+}
+
 /// The catalog's `/Metadata`, when it points to a stream.
 fn catalog_xmp(objects: &Map<String, Value>) -> Option<String> {
     let root = trailer(objects)?.get("/Root")?.as_str()?;
@@ -604,8 +619,9 @@ fn prefixes(text: &str, namespace: &str) -> Vec<String> {
 }
 
 /// Every value of the property `name` (such as `pdfaid:part`) in `text`, trimmed, with where it is:
-/// written as an attribute (`pdfaid:part="1"`) or as an element (`<pdfaid:part>1</pdfaid:part>`, its text
-/// up to the next tag).
+/// written as an attribute (`pdfaid:part="1"`, its white space read as spaces, as XML reads attribute
+/// values) or as an element (`<pdfaid:part>1</pdfaid:part>`, its text and CDATA sections up to its
+/// first tag).
 fn property_values(text: &str, name: &str) -> Vec<(usize, String)> {
     let name_char = |c: char| c.is_alphanumeric() || matches!(c, ':' | '_' | '-' | '.');
     let mut values = Vec::new();
@@ -622,10 +638,9 @@ fn property_values(text: &str, name: &str) -> Vec<(usize, String)> {
                 continue;
             };
             let content = if after[..end].ends_with('/') {
-                ""
+                String::new()
             } else {
-                let content = &after[end + 1..];
-                &content[..content.find('<').unwrap_or(content.len())]
+                element_text(&after[end + 1..])
             };
             values.push((at, content.trim().to_owned()));
         } else if before.ends_with(char::is_whitespace) {
@@ -640,10 +655,31 @@ fn property_values(text: &str, name: &str) -> Vec<(usize, String)> {
             let Some(end) = value.find(quote) else {
                 continue;
             };
-            values.push((at, value[..end].trim().to_owned()));
+            let value = value[..end]
+                .replace("\r\n", "\n")
+                .replace(['\t', '\n', '\r'], " ");
+            values.push((at, value.trim().to_owned()));
         }
     }
     values
+}
+
+/// The text at the start of an element's content: character data and CDATA sections, up to the first
+/// other tag.
+fn element_text(content: &str) -> String {
+    let mut text = String::new();
+    let mut rest = content;
+    loop {
+        let at = rest.find('<').unwrap_or(rest.len());
+        text.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let Some(section) = rest.strip_prefix("<![CDATA[") else {
+            return text;
+        };
+        let end = section.find("]]>").unwrap_or(section.len());
+        text.push_str(&section[..end]);
+        rest = section.get(end + 3..).unwrap_or_default();
+    }
 }
 
 /// The first value of `local` under any of `prefixes` that is not empty, in the order of the text (as an
@@ -745,6 +781,43 @@ fn text_outside_left_alone(packet: &str) -> String {
     text
 }
 
+/// The ways the original's author may be written in an XMP packet: as it is, escaped as Edit writes the
+/// text of an element (`&`, `<`, `>` and carriage returns), and escaped as other writers may (quotes
+/// too).
+fn author_needles(name: &str) -> Vec<String> {
+    let as_edit_writes = name
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\r', "&#xD;");
+    let mut needles = vec![name.to_owned(), as_edit_writes, xml_escaped(name)];
+    needles.sort();
+    needles.dedup();
+    needles
+}
+
+/// `text` without the request's own values, once each: they are in the new packet, and a name that is
+/// part of them (the last word of [`NEW_TITLE`], for example) is not the original's author kept.
+fn without_request_values(text: &str) -> String {
+    text.replacen(NEW_TITLE, "", 1).replacen(NEW_SUBJECT, "", 1)
+}
+
+/// Whether the packet Edit wrote holds one of `needles` outside the values of the fields the request
+/// left alone ([`LEFT_ALONE`]) and its own values.
+fn author_outside_left_alone(packet: &[u8], needles: &[String]) -> bool {
+    let outside = without_request_values(&text_outside_left_alone(&decode_packet(packet)));
+    needles
+        .iter()
+        .any(|needle| outside.contains(needle.as_str()))
+}
+
+/// Whether a packet of the copy holds one of `needles` besides the request's own values, which Edit wrote
+/// into the copy's catalog packet.
+fn copy_packet_holds(packet: &[u8], needles: &[String]) -> bool {
+    let text = without_request_values(&decode_packet(packet));
+    needles.iter().any(|needle| text.contains(needle.as_str()))
+}
+
 /// The text of a string as qpdf's JSON shows it: `u:` text as it is, and `b:` bytes read as a PDF text
 /// string (UTF-16 or UTF-8 after a byte order mark, PDFDocEncoding otherwise). `None` for anything else,
 /// and for bytes that are not text: a control character other than tab, line feed and carriage return,
@@ -779,7 +852,8 @@ fn string_text(value: &str) -> Option<String> {
         .then_some(text)
 }
 
-/// A byte of PDFDocEncoding as a character; `None` for the codes it leaves undefined.
+/// A byte of PDFDocEncoding as a character; `None` for the codes it leaves undefined (control codes other
+/// than tab, line feed and carriage return; 0x7F, 0x9F and 0xAD).
 fn pdf_doc_char(byte: u8) -> Option<char> {
     const LOW: [u32; 8] = [
         0x02D8, 0x02C7, 0x02C6, 0x02D9, 0x02DD, 0x02DB, 0x02DA, 0x02DC,
@@ -790,7 +864,7 @@ fn pdf_doc_char(byte: u8) -> Option<char> {
         0x0152, 0x0160, 0x0178, 0x017D, 0x0131, 0x0142, 0x0153, 0x0161, 0x017E, 0xFFFD, 0x20AC,
     ];
     let code = match byte {
-        0x7F | 0x9F | 0xAD => return None,
+        0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x17 | 0x7F | 0x9F | 0xAD => return None,
         0x18..=0x1F => LOW[usize::from(byte - 0x18)],
         0x80..=0xA0 => HIGH[usize::from(byte - 0x80)],
         _ => u32::from(byte),
@@ -840,12 +914,14 @@ struct AuthorTrace {
     /// In an `/Info` entry of the copy the request kept (such as a creating application or a custom entry).
     in_kept_info: bool,
     /// In the original's catalog packet, and in the copy's (which keeps the values of fields the request
-    /// leaves alone, also those only the old packet had, so this is not a failure by itself).
+    /// leaves alone, also those only the old packet had, so this is not a failure by itself), the
+    /// request's own values set aside.
     in_old_packet: bool,
     in_new_packet: bool,
     /// The copy's other XMP streams (read ones) that hold it.
     in_other_xmp: usize,
-    /// Uncompressed XMP packets anywhere in the copy's bytes that hold it, and in the original's.
+    /// Uncompressed XMP packets anywhere in the copy's bytes that hold it besides the request's own
+    /// values, and in the original's.
     in_raw_packets: usize,
     in_raw_packets_before: usize,
 }
@@ -937,7 +1013,7 @@ fn check_edit(
         .map(|author| author.trim().to_owned())
         .filter(|author| author.chars().count() >= MIN_AUTHOR_CHARS);
     if let Some(name) = name {
-        let needles = [name.clone(), xml_escaped(&name)];
+        let needles = author_needles(&name);
         let holds = |bytes: &[u8]| {
             needles
                 .iter()
@@ -945,11 +1021,11 @@ fn check_edit(
         };
         // A packet may be UTF-16.
         let packet_holds = |packet: &[u8]| holds(decode_packet(packet).as_bytes());
-        let in_raw = |pdf: &Path| {
+        let in_raw = |pdf: &Path, found: &dyn Fn(&[u8]) -> bool| {
             fs::read(pdf).map_or(0, |bytes| {
                 raw_packets(&bytes)
                     .iter()
-                    .filter(|(from, to)| packet_holds(&bytes[*from..*to]))
+                    .filter(|(from, to)| found(&bytes[*from..*to]))
                     .count()
             })
         };
@@ -962,28 +1038,27 @@ fn check_edit(
             _ => false,
         };
         // The copy's packet may keep the author only in the values of fields the request leaves alone.
-        if let Some(new) = &new_packet {
-            let outside = text_outside_left_alone(&decode_packet(new));
-            if needles
-                .iter()
-                .any(|needle| outside.contains(needle.as_str()))
-            {
-                checks.problems.push(
-                    "the copy's packet holds the original's author outside the fields the request left alone"
-                        .to_owned(),
-                );
-            }
+        if new_packet
+            .as_deref()
+            .is_some_and(|new| author_outside_left_alone(new, &needles))
+        {
+            checks.problems.push(
+                "the copy's packet holds the original's author outside the fields the request left alone"
+                    .to_owned(),
+            );
         }
         checks.author = Some(AuthorTrace {
             in_kept_info,
             in_old_packet: old_packet.as_deref().is_some_and(packet_holds),
-            in_new_packet: new_packet.as_deref().is_some_and(packet_holds),
+            in_new_packet: new_packet
+                .as_deref()
+                .is_some_and(|new| copy_packet_holds(new, &needles)),
             in_other_xmp: packets
                 .values()
                 .filter(|data| data.as_deref().is_some_and(packet_holds))
                 .count(),
-            in_raw_packets: in_raw(output),
-            in_raw_packets_before: in_raw(input),
+            in_raw_packets: in_raw(output, &|packet| copy_packet_holds(packet, &needles)),
+            in_raw_packets_before: in_raw(input, &packet_holds),
         });
     }
     checks
@@ -999,15 +1074,8 @@ fn check_info(
     let mut expected = BTreeMap::new();
     let mut old_author = None;
     match info(before) {
-        // Document information: a dictionary not typed as another part of the document by a name, or by
-        // a `/Type` held in another object (a `/Type` held as text, such as `(Article)`, is one of its
-        // entries).
-        Some(Value::Object(old))
-            if !old
-                .get("/Type")
-                .and_then(Value::as_str)
-                .is_some_and(|t| (t.starts_with('/') && t != "/Info") || is_reference(t)) =>
-        {
+        // Document information: a dictionary not typed as another part of the document.
+        Some(Value::Object(old)) if !typed_as_other_part(before, &old) => {
             for (key, value) in &old {
                 let value = comparable(before, value);
                 // qpdf writes no entry for a null value.
@@ -1723,6 +1791,22 @@ mod tests {
             .as_deref(),
             Some("3")
         );
+        // A CDATA section is text, and white space in an attribute value reads as spaces.
+        assert_eq!(
+            label(&format!(
+                r#"<d {ns}><pdfaid:part> <![CDATA[2]]> </pdfaid:part></d>"#
+            ))
+            .as_deref(),
+            Some("2")
+        );
+        let spaced = format!("<d {ns} pdfaid:part=\"4\" pdfaid:amd=\"2005\tA\r\n1\"/>");
+        assert_eq!(
+            identification(spaced.as_bytes())
+                .pdfa
+                .and_then(|claim| claim.amendment)
+                .as_deref(),
+            Some("2005 A 1")
+        );
         // A longer name is another property; no namespace, no identification.
         assert_eq!(
             label(&format!(
@@ -1776,7 +1860,12 @@ mod tests {
             assert_eq!(text(value), None, "{value}");
         }
         let undefined: Vec<u8> = (0..=255u8).filter(|&b| pdf_doc_char(b).is_none()).collect();
-        assert_eq!(undefined, [0x7F, 0x9F, 0xAD]);
+        let expected: Vec<u8> = (0x00..=0x08)
+            .chain([0x0B, 0x0C])
+            .chain(0x0E..=0x17)
+            .chain([0x7F, 0x9F, 0xAD])
+            .collect();
+        assert_eq!(undefined, expected);
     }
 
     #[test]
@@ -1784,6 +1873,49 @@ mod tests {
         let packet = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:Description xml:lang="x-default"><dc:title><rdf:Alt><rdf:li>Title</rdf:li></rdf:Alt></dc:title>
    <pdf:Producer>Jane Writer</pdf:Producer><pdfaid:part>1</pdfaid:part><xmp:CreatorTool>Jane</xmp:CreatorTool><dc:source>Jane</dc:source></rdf:Description></x:xmpmeta>"#;
         assert_eq!(text_outside_left_alone(packet), "Title\n   Jane");
+    }
+
+    #[test]
+    fn finds_the_author_only_outside_the_fields_left_alone_and_the_request_values() {
+        // The packet as Edit writes it (`xmp::packet`), with the request's subject.
+        let packet = |title: &str, producer: &str| {
+            format!(
+                "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\"\n    xmlns:dc=\"http://purl.org/dc/elements/1.1/\"\n    xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\">\n   <dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{NEW_SUBJECT}</rdf:li></rdf:Alt></dc:description>\n   <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{title}</rdf:li></rdf:Alt></dc:title>\n   <pdf:Producer>{producer}</pdf:Producer>\n  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>"
+            )
+            .into_bytes()
+        };
+        let found = |name: &str, title: &str, producer: &str| {
+            author_outside_left_alone(&packet(title, producer), &author_needles(name))
+        };
+        // A name that is part of the request's own title is not the author kept.
+        assert!(!found("Zo\u{eb}", NEW_TITLE, "Writer"));
+        // A name in a field the request left alone is allowed; anywhere else it is not.
+        assert!(!found("Jane Roe", NEW_TITLE, "Jane Roe Writer"));
+        assert!(found(
+            "Jane Roe",
+            &format!("{NEW_TITLE}; Jane Roe"),
+            "Writer"
+        ));
+        assert!(found(
+            "Zo\u{eb}",
+            &format!("{NEW_TITLE} Zo\u{eb}"),
+            "Writer"
+        ));
+        // Edit escapes &, < and > but not quotes; the name is found as Edit writes it.
+        assert!(found(
+            "Tom & Jerry's",
+            &format!("{NEW_TITLE} Tom &amp; Jerry's"),
+            "Writer"
+        ));
+        assert_eq!(author_needles("Plain Name"), ["Plain Name"]);
+
+        // Counted in the copy's packets: anywhere but the request's own values.
+        let held = |name: &str, title: &str, producer: &str| {
+            copy_packet_holds(&packet(title, producer), &author_needles(name))
+        };
+        assert!(!held("Zo\u{eb}", NEW_TITLE, "Writer"));
+        assert!(held("Zo\u{eb}", NEW_TITLE, "Zo\u{eb} Writer"));
+        assert!(held("Jane Roe", NEW_TITLE, "Jane Roe Writer"));
     }
 
     #[test]
@@ -1807,5 +1939,30 @@ mod tests {
             assert!(!keeps(id), "{id}");
         }
         assert!(!keeps(&format!(r#"["b:{}","b:cd"]"#, "ab".repeat(65))));
+    }
+
+    #[test]
+    fn reads_an_info_type_as_edit_does() {
+        let objects: Map<String, Value> = serde_json::from_str(
+            r#"{"obj:2 0 R":{"value":"/Pages"},"obj:3 0 R":{"value":"/Info"},"obj:4 0 R":{"value":"u:Article"}}"#,
+        )
+        .unwrap();
+        let typed = |kind: &str| {
+            let dict: Map<String, Value> =
+                serde_json::from_str(&format!(r#"{{"/Type":{kind}}}"#)).unwrap();
+            typed_as_other_part(&objects, &dict)
+        };
+        assert!(typed(r#""/Pages""#) && typed(r#""2 0 R""#));
+        for kind in [
+            r#""/Info""#,
+            r#""3 0 R""#,
+            r#""u:Article""#,
+            r#""4 0 R""#,
+            r#""9 0 R""#,
+            "3",
+        ] {
+            assert!(!typed(kind), "{kind}");
+        }
+        assert!(!typed_as_other_part(&objects, &Map::new()));
     }
 }

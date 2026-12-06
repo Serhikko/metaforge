@@ -17,8 +17,9 @@
 //!
 //! Results go to `<work-dir>/results.jsonl` and `<work-dir>/summary.txt`. Neither holds document text:
 //! only counts, error codes, MetaForge's own messages, qpdf's own messages about a file (its path
-//! replaced by a label) and each file's name relative to the corpus folder, with local paths masked. The
-//! corpus holds third-party documents: keep it and the work folder outside the repository.
+//! replaced by a label), where in the source a crashed worker panicked, if it did (never its panic
+//! message), and each file's name relative to the corpus folder, with local paths masked. The corpus holds
+//! third-party documents: keep it and the work folder outside the repository.
 //!
 //! ```text
 //! cargo run --release --locked --example pdf_strip_corpus -- <corpus-dir> <work-dir> --qpdf <qpdf.exe> --pdftoppm <pdftoppm.exe> [--jobs N] [--baseline <results.jsonl>] [--anonymise-comments]
