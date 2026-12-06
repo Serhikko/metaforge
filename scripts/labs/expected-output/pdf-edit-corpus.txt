@@ -37,7 +37,7 @@ What the copies hold (443 read through qpdf):
      1  with PDF/A identification 2U in the original's packet
      3  with PDF/A identification 3A in the original's packet
      1  with PDF/A identification 3U in the original's packet
-     3  with PDF/A identification 4 in the original's packet
+     3  with PDF/A identification 4 rev 2020 in the original's packet
      3  with PDF/UA identification in the original's packet
    108  first /ID added
    334  first /ID kept
@@ -61,7 +61,7 @@ The original's author (text of 3 or more characters, 161 copies), where it still
 
 Engine peak working set: 74.1 MB (for a 2.2 MB file)
 Slowest file: 10.3 s to edit (a 2.2 MB file)
-Total time over all files (incl. checks): 821 s
+Total time over all files (incl. checks): 742 s
 
 Against the plain qpdf run: 443 saved by both; 15 saved by plain qpdf but refused by the engine; 0 saved only by the engine
     13  pdf_damaged: This PDF is damaged, or built in a way MetaForge cannot read exactly, so it was not changed. Saving it again from a PDF program may fix this.
