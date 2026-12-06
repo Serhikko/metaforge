@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use super::json::{JsonError, Node, PdfJson, is_reference};
-use super::{STRIPPED_KEYS, json_error};
+use super::{json_error, strips};
 use crate::error::AppError;
 
 /// Written in place of every comment author: the name the OOXML engine also writes for an anonymised
@@ -456,8 +456,7 @@ fn same_dict_texts(
     let status = status_author(expected);
     expected.iter().all(|(key, value)| {
         let found = found.and_then(|found| found.get(key));
-        if STRIPPED_KEYS.contains(&key.as_str())
-            || (comment && (key == "/T" || DATE_KEYS.contains(&key.as_str())))
+        if strips(expected, key) || (comment && (key == "/T" || DATE_KEYS.contains(&key.as_str())))
         {
             return true;
         }
@@ -718,6 +717,15 @@ mod tests {
         assert!(same(
             r#"{"/PieceInfo":{"/X":{"/Private":"u:data"}}}"#,
             r#"{}"#
+        ));
+        // Nor the details producers keep, which Strip removes too (here a layer held in the comment).
+        assert!(same(
+            r#"{"/OC":{"/Type":"/OCG","/Name":"u:Lamps","/Usage":{"/CreatorInfo":{"/Creator":"u:Inkwell"}}}}"#,
+            r#"{"/OC":{"/Type":"/OCG","/Name":"u:Lamps","/Usage":{}}}"#
+        ));
+        assert!(!same(
+            r#"{"/OC":{"/Type":"/OCG","/Name":"u:Lamps"}}"#,
+            r#"{"/OC":{"/Type":"/OCG","/Name":"u:Boats"}}"#
         ));
         assert!(same(r#"{"/Border":[0,0,1]}"#, r#"{"/Border":[0,0]}"#));
         // A comment's author and dates are not compared, at any depth; other annotations' are.

@@ -3,7 +3,7 @@
 //! gone and that the fields Edit set read back as set. A copy is refused when ExifTool reads it otherwise,
 //! when it reports an error or a warning ExifTool does not itself call minor
 //! ([`AppError::VerificationFailed`]), when its output is over [`OUTPUT_CAP`]
-//! ([`AppError::ArchiveLimitExceeded`]), and when it cannot run at all: missing
+//! ([`AppError::CheckLimitReached`]), and when it cannot run at all: missing
 //! ([`AppError::PdfToolUnavailable`]), stopped at the deadline or by its memory limit, or giving no answer
 //! ([`AppError::PdfToolFailed`]).
 //!
@@ -249,7 +249,7 @@ fn run(qpdf: &Qpdf, file: &PrivateTempFile) -> Result<(Reading, bool), AppError>
     let ran = run_once(&spec, &args, RUN_TIMEOUT, OUTPUT_CAP)
         .map_err(|_| AppError::PdfToolUnavailable)?;
     if ran.stdout_over_cap {
-        return Err(AppError::ArchiveLimitExceeded);
+        return Err(AppError::CheckLimitReached);
     }
     let Some(status) = ran.status else {
         return Err(AppError::PdfToolFailed);

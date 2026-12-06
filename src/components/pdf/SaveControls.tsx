@@ -73,7 +73,7 @@ export function SaveStatusView({ status, onConfirm }: { status: SaveStatus; onCo
       return (
         <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
           <Loader2 className="size-4 animate-spin" /> Saving. MetaForge checks the copy in several ways before it saves it, which can
-          take a minute for a large file.
+          take several minutes for a large file.
         </p>
       );
     case "cancelled":

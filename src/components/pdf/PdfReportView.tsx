@@ -46,6 +46,7 @@ function Findings({ report }: { report: PdfReport }) {
     ["XMP metadata on pages, pictures or fonts", `${report.objectMetadataCount}`],
     ["Private data of the programs that edited it", `${report.pieceInfoCount}`],
     ["Page thumbnails", `${report.thumbnailCount}`],
+    ["Details of included files, merged documents or layers", `${report.producerInfoCount}`],
     ["Comments that name their author", `${report.annotationAuthorCount}`],
     ["Filled-in form fields", `${report.formValueCount}`],
     ["File identifier (/ID), which can link copies", report.hasDocumentId ? "Yes" : "No"],

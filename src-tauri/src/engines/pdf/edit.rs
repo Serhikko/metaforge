@@ -98,7 +98,7 @@ pub fn save_pdf_edit(
         mode,
         final_os_times,
         allow_cloud_recall,
-        |input| edit_private(qpdf, input, request, &changes),
+        |qpdf, input| edit_private(qpdf, input, request, &changes),
     )
 }
 
@@ -881,10 +881,11 @@ fn edit_notes(verified: &Verified, xmp: &XmpNote, id: FirstId, shared_xmp: usize
         .saturating_sub(usize::from(kept.catalog_xmp) + shared_xmp)
         + kept.piece_info
         + kept.last_modified
-        + kept.thumbnails;
+        + kept.thumbnails
+        + kept.producer_info;
     if other_metadata > 0 {
         notes.push(
-            "This PDF also has metadata that Edit does not change (XMP attached to pages or pictures, application data or thumbnails); Strip removes it."
+            "This PDF also has metadata that Edit does not change (XMP attached to pages or pictures, application data, thumbnails, or details of included files, merged documents or layers); Strip removes it."
                 .to_owned(),
         );
     }

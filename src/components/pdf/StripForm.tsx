@@ -19,7 +19,8 @@ export function StripForm({ busy, canSave, onStrip }: StripFormProps) {
         <h3 className="text-sm font-semibold">Strip metadata</h3>
         <p className="text-sm text-muted-foreground">
           Removes the document information, the XMP metadata attached to the document and to its pages, pictures and fonts,
-          the private data of the programs that edited the file and the page thumbnails, and gives the file a new identifier.
+          the private data of the programs that made or edited the file (including the details they keep of included files,
+          merged documents and layers) and the page thumbnails, and gives the file a new identifier.
           Pages, comments and form fields are kept. Pictures and attached files are kept unchanged, with any metadata inside
           them (such as camera details).
         </p>

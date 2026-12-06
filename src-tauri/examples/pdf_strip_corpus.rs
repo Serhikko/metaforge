@@ -12,7 +12,8 @@
 //! The driver then checks each output without the engine's help: `qpdf --check` (when it reports
 //! warnings, also on the original, and every warning of the copy must be reported for the original at
 //! least as often), the page count, the output's qpdf JSON searched for any `/Metadata`, `/PieceInfo`,
-//! `/LastModified` or `/Thumb` key and a trailer `/Info`, and pages 1, 2 and last of input and output
+//! `/LastModified` or `/Thumb` key, any entry of pdfTeX's (`/PTEX.…`), any `/CreatorInfo`, a structure
+//! element's `/Info` and a trailer `/Info`, and pages 1, 2 and last of input and output
 //! (every page of a copy with check warnings) rendered with `pdftoppm` and compared pixel by pixel.
 //! With `--baseline <results.jsonl>` (from a `pdf_corpus_spike` run with qpdf as the writer), the
 //! summary also lists the files plain qpdf saved but the engine refused, by reason.
@@ -97,6 +98,7 @@ struct InspectCounts {
     object_metadata: usize,
     piece_info: usize,
     thumbnails: usize,
+    producer_info: usize,
     annotation_authors: usize,
     form_values: usize,
     signed: bool,
@@ -121,6 +123,7 @@ impl From<&PdfReport> for InspectCounts {
             object_metadata: report.object_metadata_count,
             piece_info: report.piece_info_count,
             thumbnails: report.thumbnail_count,
+            producer_info: report.producer_info_count,
             annotation_authors: report.annotation_author_count,
             form_values: report.form_value_count,
             signed: report.is_signed,
@@ -262,8 +265,8 @@ struct FileResult {
     worker: Option<WorkerReport>,
     #[serde(flatten)]
     checks: CopyChecks,
-    /// Stripped keys (with counts), a trailer `/Info` or, with `--anonymise-comments`, comment authors
-    /// and dates still found in the output's qpdf JSON.
+    /// Stripped keys and producers' entries (with counts), a trailer `/Info` or, with
+    /// `--anonymise-comments`, comment authors and dates still found in the output's qpdf JSON.
     leftover_keys: Option<Vec<String>>,
     seconds: f64,
 }
@@ -274,9 +277,10 @@ impl FileResult {
     }
 }
 
-/// The stripped keys (with how often each appears), a trailer `/Info` and, with `--anonymise-comments`,
-/// comment authors and dates ([`comment_leftovers`]) found in the output's qpdf JSON, read by qpdf rather
-/// than by the engine. `None` when qpdf could not read the output.
+/// The stripped keys and producers' entries ([`producer_leftovers`]) (with how often each appears), a
+/// trailer `/Info` and, with `--anonymise-comments`, comment authors and dates ([`comment_leftovers`])
+/// found in the output's qpdf JSON, read by qpdf rather than by the engine. `None` when qpdf could not
+/// read the output.
 fn leftover_keys(tools: &Tools, pdf: &Path) -> Option<Vec<String>> {
     let ran = run(
         Command::new(&tools.checkers.qpdf)
@@ -305,6 +309,9 @@ fn leftover_keys(tools: &Tools, pdf: &Path) -> Option<Vec<String>> {
     if json["qpdf"][1]["trailer"]["value"].get("/Info").is_some() {
         found.push("trailer /Info".to_owned());
     }
+    for (entry, count) in producer_leftovers(&json) {
+        found.push(format!("{entry} x{count}"));
+    }
     if tools.anonymise {
         let (authors, dates) = comment_leftovers(&json);
         if authors > 0 {
@@ -315,6 +322,45 @@ fn leftover_keys(tools: &Tools, pdf: &Path) -> Option<Vec<String>> {
         }
     }
     Some(found)
+}
+
+/// The producers' entries Strip removes besides the stripped keys, in qpdf's JSON of an output, each with
+/// how often it appears: pdfTeX's (`/PTEX.…`), `/CreatorInfo` and a structure element's `/Info`. Written
+/// here again rather than taken from the engine: a structure element is typed `/StructElem`, or has a
+/// name as `/S` and a reference as `/P`.
+fn producer_leftovers(json: &serde_json::Value) -> BTreeMap<&'static str, usize> {
+    fn walk(value: &serde_json::Value, found: &mut BTreeMap<&'static str, usize>) {
+        match value {
+            serde_json::Value::Object(dict) => {
+                let text = |key: &str| dict.get(key).and_then(serde_json::Value::as_str);
+                let structure = text("/Type") == Some("/StructElem")
+                    || (text("/S").is_some_and(|kind| kind.starts_with('/'))
+                        && text("/P").is_some_and(|parent| parent.ends_with(" R")));
+                for (key, item) in dict {
+                    if key.starts_with("/PTEX.") {
+                        *found.entry("/PTEX.").or_default() += 1;
+                    } else if key == "/CreatorInfo" {
+                        *found.entry("/CreatorInfo").or_default() += 1;
+                    } else if key == "/Info" && structure {
+                        *found.entry("structure element /Info").or_default() += 1;
+                    }
+                    walk(item, found);
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, found)),
+            _ => {}
+        }
+    }
+    let mut found = BTreeMap::new();
+    for object in json["qpdf"][1]
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.values())
+    {
+        walk(&object["value"], &mut found);
+        walk(&object["stream"]["dict"], &mut found);
+    }
+    found
 }
 
 /// Comments in qpdf's JSON of an output (`--json-key=pages --json-key=qpdf`) that still name an author
@@ -511,6 +557,10 @@ fn summarise(
         ("XMP on other parts", files_with(&|c| c.object_metadata > 0)),
         ("/PieceInfo", files_with(&|c| c.piece_info > 0)),
         ("thumbnails", files_with(&|c| c.thumbnails > 0)),
+        (
+            "producer details (pdfTeX, structure /Info, layer creators)",
+            files_with(&|c| c.producer_info > 0),
+        ),
         ("comment authors", files_with(&|c| c.annotation_authors > 0)),
         ("form values", files_with(&|c| c.form_values > 0)),
         ("a signature", files_with(&|c| c.signed)),
@@ -611,7 +661,7 @@ fn summarise(
     s.lists(vec![
         ("Page count differs", page_mismatch),
         (
-            "Leftovers (stripped keys, trailer /Info, comment authors or dates)",
+            "Leftovers (stripped keys, producer entries, trailer /Info, comment authors or dates)",
             leftovers,
         ),
         (

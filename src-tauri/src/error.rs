@@ -121,6 +121,16 @@ pub enum AppError {
         "MetaForge's PDF component did not finish with this file (it may be too large or too complex). Your original file was not modified."
     )]
     PdfToolFailed,
+    /// Larger than the most the PDF engine opens (`engines::pdf::MAX_PDF_BYTES`; "MB" as File Explorer
+    /// counts it, 1,048,576 bytes).
+    #[error("This PDF is larger than 512 MB, the largest file MetaForge opens.")]
+    PdfTooLarge,
+    /// The checks of a changed copy before it is saved ran out of their limits: the file opened, but it
+    /// holds more than they can read.
+    #[error(
+        "This PDF holds more text and data than MetaForge can check before saving, so nothing was saved. Your original file was not modified."
+    )]
+    CheckLimitReached,
     /// A bundled tool is in place but cannot be used on this computer; the text says why.
     #[error("{0}")]
     ToolCannotRun(String),
@@ -166,6 +176,8 @@ impl AppError {
             Self::PdfSigned => "pdf_signed",
             Self::PdfToolUnavailable => "pdf_tool_unavailable",
             Self::PdfToolFailed => "pdf_tool_failed",
+            Self::PdfTooLarge => "pdf_too_large",
+            Self::CheckLimitReached => "check_limit_reached",
             Self::ToolCannotRun(_) => "tool_cannot_run",
             Self::Internal => "internal",
         }

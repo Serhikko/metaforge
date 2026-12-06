@@ -280,20 +280,33 @@ impl Node {
         self.as_text().is_some_and(|text| text == name)
     }
 
-    /// Removes every entry named in `keys` from this dictionary and from every dictionary nested inside it;
+    /// Removes every entry for which `remove(dictionary, key)` holds from this dictionary and from every
+    /// dictionary nested inside it (each dictionary is judged as it was, before any of its entries went);
     /// returns how many were removed.
-    pub fn remove_keys(&mut self, keys: &[&str]) -> usize {
+    pub fn remove_entries(
+        &mut self,
+        remove: &impl Fn(&BTreeMap<String, Node>, &str) -> bool,
+    ) -> usize {
         match self {
             Self::Dict(dict) => {
-                let before = dict.len();
-                dict.retain(|key, _| !keys.contains(&key.as_str()));
-                let mut removed = before - dict.len();
+                let doomed: Vec<String> = dict
+                    .keys()
+                    .filter(|key| remove(dict, key))
+                    .cloned()
+                    .collect();
+                for key in &doomed {
+                    dict.remove(key);
+                }
+                let mut removed = doomed.len();
                 for value in dict.values_mut() {
-                    removed += value.remove_keys(keys);
+                    removed += value.remove_entries(remove);
                 }
                 removed
             }
-            Self::Array(items) => items.iter_mut().map(|item| item.remove_keys(keys)).sum(),
+            Self::Array(items) => items
+                .iter_mut()
+                .map(|item| item.remove_entries(remove))
+                .sum(),
             Self::Leaf(_) => 0,
         }
     }
@@ -533,14 +546,24 @@ mod tests {
     }
 
     #[test]
-    fn removes_keys_at_every_depth() {
+    fn removes_entries_at_every_depth() {
         let text = r#"{"/Metadata":"5 0 R","/Kids":[{"/Metadata":"6 0 R","/A":1}],"/B":{"/PieceInfo":{}}}"#;
         let mut node = Node::parse(&raw(text)).unwrap();
-        assert_eq!(node.remove_keys(&["/Metadata", "/PieceInfo"]), 3);
+        let named =
+            |_: &BTreeMap<String, Node>, key: &str| ["/Metadata", "/PieceInfo"].contains(&key);
+        assert_eq!(node.remove_entries(&named), 3);
         assert_eq!(
             serde_json::to_string(&node).unwrap(),
             r#"{"/B":{},"/Kids":[{"/A":1}]}"#
         );
+        // Each dictionary is judged with all its entries: /X goes only where /Y is beside it.
+        let text = r#"{"/X":1,"/Y":2,"/Z":{"/X":3}}"#;
+        let mut node = Node::parse(&raw(text)).unwrap();
+        let beside_y = |dict: &BTreeMap<String, Node>, key: &str| {
+            dict.contains_key("/Y") && (key == "/X" || key == "/Y")
+        };
+        assert_eq!(node.remove_entries(&beside_y), 2);
+        assert_eq!(serde_json::to_string(&node).unwrap(), r#"{"/Z":{"/X":3}}"#);
     }
 
     #[test]

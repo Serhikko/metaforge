@@ -27,8 +27,13 @@ use crate::engines::exiftool::sidecar::SidecarSpec;
 use crate::error::AppError;
 use crate::platform::{self, KillOnCloseJob};
 
-/// One qpdf run may take this long. The slowest file in the M4 corpus took under 18 seconds to write.
+/// One qpdf run may take this long on a file of up to [`TIMEOUT_STEP_BYTES`]. The slowest file in the M4
+/// corpus took under 18 seconds to write.
 const RUN_TIMEOUT: Duration = Duration::from_secs(120);
+/// A save's runs on a larger file may take [`RUN_TIMEOUT`] for each part of this size, whole or begun
+/// ([`Qpdf::for_file_of`]): `qpdf --check` decodes every picture, JPEG ones too, so checking a copy takes
+/// longer the more picture data it holds (ADR-016).
+const TIMEOUT_STEP_BYTES: u64 = 128 * 1024 * 1024;
 /// Memory one qpdf process may commit. qpdf peaked at 74.7 MB on the M4 corpus.
 const PROCESS_MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
 /// qpdf's messages are short; anything beyond this is cut off.
@@ -70,6 +75,15 @@ impl Qpdf {
     fn with_run_timeout(mut self, run_timeout: Duration) -> Self {
         self.run_timeout = run_timeout;
         self
+    }
+
+    /// This runner with each run's deadline set for a file of `bytes` bytes: its deadline once for each
+    /// [`TIMEOUT_STEP_BYTES`], whole or begun.
+    pub(crate) fn for_file_of(&self, bytes: u64) -> Self {
+        let steps = u32::try_from(bytes.div_ceil(TIMEOUT_STEP_BYTES).max(1)).unwrap_or(u32::MAX);
+        let mut runner = self.clone();
+        runner.run_timeout = self.run_timeout.saturating_mul(steps);
+        runner
     }
 
     /// The bundled ExifTool, whose PDF reader checks every written copy before it is saved (PLAN §5.2,
@@ -396,6 +410,23 @@ mod tests {
             stderr: stderr.to_owned(),
             stderr_truncated: false,
         }
+    }
+
+    #[test]
+    fn a_larger_file_gets_a_deadline_for_each_part_of_it() {
+        let qpdf = Qpdf::new(PathBuf::from("qpdf.exe"), PathBuf::from("private"));
+        let deadline = |bytes| qpdf.for_file_of(bytes).run_timeout;
+        assert_eq!(deadline(0), RUN_TIMEOUT);
+        assert_eq!(deadline(TIMEOUT_STEP_BYTES), RUN_TIMEOUT);
+        assert_eq!(deadline(TIMEOUT_STEP_BYTES + 1), RUN_TIMEOUT * 2);
+        assert_eq!(deadline(4 * TIMEOUT_STEP_BYTES), RUN_TIMEOUT * 4);
+        assert_eq!(deadline(u64::MAX), RUN_TIMEOUT.saturating_mul(u32::MAX));
+        // A test's shorter deadline is scaled the same way.
+        let short = qpdf.with_run_timeout(Duration::from_secs(1));
+        assert_eq!(
+            short.for_file_of(3 * TIMEOUT_STEP_BYTES).run_timeout,
+            Duration::from_secs(3)
+        );
     }
 
     /// A run that passes its deadline is stopped and reported as a tool failure, never waited for. PING

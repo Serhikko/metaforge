@@ -55,9 +55,13 @@ use json::{JsonError, Node, PdfJson, PdfObject, is_reference, update_document};
 pub use qpdf::Qpdf;
 use qpdf::{Judgement, judge, only_inherited_warnings};
 
-/// Largest PDF the engine opens: the v1 cap proposed after the M4 spike (largest file tested 124.6 MB,
-/// qpdf peak memory 25.7 MB on it). Pending the project owner's confirmation (PLAN M4 checklist).
-pub const MAX_PDF_BYTES: u64 = 128 * 1024 * 1024;
+/// Largest PDF the engine opens (ADR-016), refused as [`AppError::PdfTooLarge`], whose message names it.
+/// The size alone costs little memory: qpdf streams the data it copies. A save needs free space of four
+/// times the file's size, and takes longer the more its pictures and text decode to: `qpdf --check`
+/// decodes every picture, JPEG ones too (a 1 GiB file of JPEG pictures took 93 s to check, so a save's
+/// qpdf runs get more time on larger files, [`Qpdf::for_file_of`]); the checks of the changed copy have
+/// limits of their own ([`AppError::CheckLimitReached`]).
+pub const MAX_PDF_BYTES: u64 = 512 * 1024 * 1024;
 /// Most JSON the engine reads from qpdf (about 200 bytes per object, so roughly 300,000 objects).
 const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
 /// Most standard output read from a qpdf run that is not a JSON read.
@@ -76,22 +80,31 @@ const MAX_FORM_FIELDS: usize = 100_000;
 const MAX_FIELD_DEPTH: usize = 32;
 
 /// Dictionary entries Strip removes wherever they appear: XMP packets, application private data with
-/// its modification date, and page thumbnails.
+/// its modification date, and page thumbnails. Strip also removes the entries of [`is_producer_entry`].
 pub const STRIPPED_KEYS: [&str; 4] = ["/Metadata", "/PieceInfo", "/LastModified", "/Thumb"];
-/// [`STRIPPED_KEYS`] as qpdf's JSON writes them (quoted).
-const STRIPPED_TOKENS: [&str; 4] = [
+/// What an entry pdfTeX writes starts with (`/PTEX.FileName`, `/PTEX.InfoDict`...).
+const PTEX_PREFIX: &str = "/PTEX.";
+/// The entries Strip removes ([`STRIPPED_KEYS`] and those of [`is_producer_entry`]) as qpdf's JSON writes
+/// them (quoted; for pdfTeX's, the start of the name).
+const STRIPPED_TOKENS: [&str; 7] = [
     "\"/Metadata\"",
     "\"/PieceInfo\"",
     "\"/LastModified\"",
     "\"/Thumb\"",
+    "\"/PTEX.",
+    "\"/CreatorInfo\"",
+    "\"/Info\"",
 ];
 
 /// Text that marks an object as worth opening up during a scan (quoted, as qpdf's JSON writes names).
-const SCANNED_TOKENS: [&str; 17] = [
+const SCANNED_TOKENS: [&str; 20] = [
     "\"/Metadata\"",
     "\"/PieceInfo\"",
     "\"/LastModified\"",
     "\"/Thumb\"",
+    "\"/PTEX.",
+    "\"/CreatorInfo\"",
+    "\"/Info\"",
     "\"/Sig\"",
     "\"/DocTimeStamp\"",
     "\"/JavaScript\"",
@@ -141,6 +154,10 @@ pub struct PdfReport {
     /// Private data left by the applications that edited the file (`/PieceInfo`).
     pub piece_info_count: usize,
     pub thumbnail_count: usize,
+    /// Dictionaries in which the programs that made the file keep details outside `/Info`: about the PDFs
+    /// pdfTeX included, the documents Acrobat merged, and the program that made each layer
+    /// ([`is_producer_entry`]).
+    pub producer_info_count: usize,
     /// Comments that carry an author name (other than the "Author" an anonymising Strip writes).
     pub annotation_author_count: usize,
     /// Form fields that hold a filled-in value.
@@ -229,14 +246,15 @@ pub fn save_pdf_strip(
         mode,
         final_os_times,
         allow_cloud_recall,
-        |input| strip_private(qpdf, input, request),
+        |qpdf, input| strip_private(qpdf, input, request),
     )
 }
 
 /// The save every PDF change shares: the verified original is copied into a private file, `work` turns
-/// that copy into a checked output, and the output is copied into a staged file beside the original,
-/// compared byte for byte and committed by the safe-replace pipeline. The outcome's warnings end with the
-/// notes `work` returned.
+/// that copy into a checked output (with a qpdf runner whose deadlines fit the file's size,
+/// [`Qpdf::for_file_of`]), and the output is copied into a staged file beside the original, compared byte
+/// for byte and committed by the safe-replace pipeline. The outcome's warnings end with the notes `work`
+/// returned.
 #[allow(clippy::too_many_arguments)]
 fn save_checked(
     qpdf: &Qpdf,
@@ -246,7 +264,7 @@ fn save_checked(
     mode: SaveMode,
     final_os_times: TargetOsTimestamps,
     allow_cloud_recall: bool,
-    work: impl FnOnce(&PrivateTempFile) -> Result<Checked, AppError>,
+    work: impl FnOnce(&Qpdf, &PrivateTempFile) -> Result<Checked, AppError>,
 ) -> Result<ReplaceOutcome, SaveError> {
     // Every copy is read back by ExifTool before it is saved ([`crosscheck`]): without it, nothing is done.
     qpdf.exiftool().ok_or(AppError::PdfToolUnavailable)?;
@@ -263,8 +281,9 @@ fn save_checked(
         .unwrap_or("pdf")
         .to_owned();
 
-    let input = copy_to_private(qpdf, &mut verified_input.file, verified_input.snapshot.size)?;
-    let checked = work(&input)?;
+    let size = verified_input.snapshot.size;
+    let input = copy_to_private(qpdf, &mut verified_input.file, size)?;
+    let checked = work(&qpdf.for_file_of(size), &input)?;
     drop(input);
 
     let output_len = std::fs::metadata(checked.output.path())
@@ -369,7 +388,12 @@ fn strip_private(
         .trailer()
         .ok()
         .and_then(|trailer| trailer.dict().map(|d| d.contains_key("/Info")));
-    if kept.metadata_keys + kept.piece_info + kept.last_modified + kept.thumbnails != 0
+    if kept.metadata_keys
+        + kept.piece_info
+        + kept.last_modified
+        + kept.thumbnails
+        + kept.producer_info
+        != 0
         || has_info != Some(false)
     {
         return Err(AppError::VerificationFailed);
@@ -703,9 +727,7 @@ fn copy_to_private<R: Read + Seek>(
     reader: &mut R,
     size: u64,
 ) -> Result<PrivateTempFile, AppError> {
-    if size > MAX_PDF_BYTES {
-        return Err(AppError::ArchiveLimitExceeded);
-    }
+    check_size(size)?;
     match route_reader(reader)? {
         RouteDecision::Pdf => {}
         _ => {
@@ -727,6 +749,14 @@ fn copy_to_private<R: Read + Seek>(
         return Err(AppError::FileChanged);
     }
     Ok(private)
+}
+
+/// Refuses a PDF larger than [`MAX_PDF_BYTES`].
+fn check_size(size: u64) -> Result<(), AppError> {
+    if size > MAX_PDF_BYTES {
+        return Err(AppError::PdfTooLarge);
+    }
+    Ok(())
 }
 
 /// Runs qpdf's JSON read of a private file and judges the run.
@@ -756,6 +786,16 @@ fn json_error(error: JsonError) -> AppError {
         JsonError::Malformed(_) => AppError::PdfDamaged,
         JsonError::Unexpected => AppError::PdfToolFailed,
     }
+}
+
+/// The `"N G R"` the trailer's `/Info` points to, when it points to an object.
+fn info_target(doc: &PdfJson) -> Result<Option<String>, JsonError> {
+    Ok(doc
+        .trailer()?
+        .dict()
+        .and_then(|d| d.get("/Info"))
+        .and_then(Node::as_text)
+        .filter(|text| is_reference(text)))
 }
 
 /// The keys (`"obj:N G R"`) of every object the trailer leads to: the objects qpdf writes. The others are
@@ -807,6 +847,8 @@ struct Findings {
     piece_info: usize,
     last_modified: usize,
     thumbnails: usize,
+    /// Dictionaries holding an entry of [`is_producer_entry`].
+    producer_info: usize,
     signed: bool,
     javascript: bool,
     embedded_files: bool,
@@ -822,6 +864,8 @@ struct Findings {
 
 fn scan(doc: &PdfJson) -> Result<Findings, JsonError> {
     let reachable = reachable(doc);
+    // The document information is reported on its own, and pdfTeX's version in it goes with it.
+    let info_object = info_target(doc)?.map(|target| format!("obj:{target}"));
     let mut findings = Findings {
         // Every object but the trailer that the trailer does not lead to.
         unused_objects: doc.objects.len().saturating_sub(reachable.len() + 1),
@@ -835,9 +879,10 @@ fn scan(doc: &PdfJson) -> Result<Findings, JsonError> {
             continue;
         }
         let object = PdfObject::parse(raw)?;
+        let in_info = info_object.as_deref() == Some(*key);
         object
             .node()
-            .for_each_dict(&mut |dict| visit(dict, &mut findings));
+            .for_each_dict(&mut |dict| visit(dict, in_info, &mut findings));
     }
     let Some(catalog) = doc.catalog()? else {
         return Ok(findings);
@@ -872,12 +917,15 @@ fn scan(doc: &PdfJson) -> Result<Findings, JsonError> {
     Ok(findings)
 }
 
-fn visit(dict: &BTreeMap<String, Node>, findings: &mut Findings) {
+/// Counts what `dict` holds into `findings`; `in_info` says it is (in) the document information.
+fn visit(dict: &BTreeMap<String, Node>, in_info: bool, findings: &mut Findings) {
     let name_is = |key: &str, name: &str| dict.get(key).is_some_and(|v| v.is_name(name));
     findings.metadata_keys += usize::from(dict.contains_key("/Metadata"));
     findings.piece_info += usize::from(dict.contains_key("/PieceInfo"));
     findings.last_modified += usize::from(dict.contains_key("/LastModified"));
     findings.thumbnails += usize::from(dict.contains_key("/Thumb"));
+    findings.producer_info +=
+        usize::from(!in_info && dict.keys().any(|key| is_producer_entry(dict, key)));
     let signature_dict = (name_is("/Type", "/Sig") || name_is("/Type", "/DocTimeStamp"))
         && dict.contains_key("/Contents");
     // A signature field with a value. Fields that inherit their type are found by `walk_fields`.
@@ -995,6 +1043,7 @@ fn report(
             .saturating_sub(usize::from(findings.catalog_xmp)),
         piece_info_count: findings.piece_info,
         thumbnail_count: findings.thumbnails,
+        producer_info_count: findings.producer_info,
         annotation_author_count: findings.annotation_authors,
         form_value_count: findings.form_values,
         is_signed: findings.signed,
@@ -1071,11 +1120,12 @@ fn info_value(value: &Node) -> InfoValue {
 
 /// The update for Strip.
 ///
-/// For each [`STRIPPED_KEYS`] entry in an object the file uses, the object the entry points to is emptied
-/// (replaced with null; qpdf then leaves out every entry that points to it) when it is what the entry says
-/// ([`may_empty`]). Otherwise, or when the entry holds its value directly, the object holding the entry is
-/// replaced whole without the entries. The trailer loses `/Info` (whose dictionary is also emptied when it
-/// is plainly one, [`is_info_dict`]) and gets `ids` as its `/ID` (as `b:` hex).
+/// For each entry Strip removes ([`STRIPPED_KEYS`] and those of [`is_producer_entry`]) in an object the
+/// file uses, the object the entry points to is emptied (replaced with null; qpdf then leaves out every
+/// entry that points to it) when it is what the entry says ([`may_empty`]). Otherwise, or when the entry
+/// holds its value directly, the object holding the entry is replaced whole without the entries. The
+/// trailer loses `/Info` (whose dictionary is also emptied when it is plainly one, [`is_info_dict`]) and
+/// gets `ids` as its `/ID` (as `b:` hex).
 ///
 /// Emptying rather than rewriting keeps most objects out of the update: qpdf's JSON shows text strings
 /// decoded (`u:`), and an object sent back with such text would be written in qpdf's encoding of it, not
@@ -1091,6 +1141,13 @@ fn strip_update(doc: &PdfJson, ids: [&str; 2], anonymise: bool) -> Result<Vec<u8
     let pointers = pointer_counts(doc, &reachable);
     // ...and how often by each stripped entry; with the entries each object holds.
     let mut keyed: BTreeMap<(&str, String), usize> = BTreeMap::new();
+    // The trailer's /Info goes too, so a structure element's /Info pointing to the same dictionary is
+    // still the only other entry that does.
+    let info_target = info_target(doc).map_err(json_error)?;
+    if let Some(target) = &info_target {
+        *keyed.entry(("/Info", target.clone())).or_default() += 1;
+    }
+    let info_object = info_target.as_ref().map(|target| format!("obj:{target}"));
     let mut holders = Vec::new();
     for key in &reachable {
         let Some(raw) = doc.objects.get(*key) else {
@@ -1103,10 +1160,15 @@ fn strip_update(doc: &PdfJson, ids: [&str; 2], anonymise: bool) -> Result<Vec<u8
             continue;
         }
         let object = PdfObject::parse(raw).map_err(json_error)?;
+        // The document information goes with the trailer's /Info (emptied below, or no longer used), so
+        // pdfTeX's version in it is no reason to rewrite it.
+        let in_info = info_object.as_deref() == Some(*key);
         let mut entries: Vec<(&str, Option<String>)> = Vec::new();
         object.node().for_each_dict(&mut |dict| {
-            for name in STRIPPED_KEYS {
-                if let Some(value) = dict.get(name) {
+            for (entry, value) in dict {
+                if let Some(name) = stripped_as(dict, entry)
+                    && !(in_info && is_producer_entry(dict, entry))
+                {
                     entries.push((name, value.as_text().filter(|text| is_reference(text))));
                 }
             }
@@ -1143,7 +1205,7 @@ fn strip_update(doc: &PdfJson, ids: [&str; 2], anonymise: bool) -> Result<Vec<u8
             }
         }
         if rewrite {
-            object.node_mut().remove_keys(&STRIPPED_KEYS);
+            object.node_mut().remove_entries(&strips);
             replacements.insert(key.to_owned(), object);
         }
     }
@@ -1181,17 +1243,13 @@ fn strip_update(doc: &PdfJson, ids: [&str; 2], anonymise: bool) -> Result<Vec<u8
         }
     }
 
-    let mut trailer = doc.trailer().map_err(json_error)?;
-    if let Some(target) = trailer
-        .dict()
-        .and_then(|d| d.get("/Info"))
-        .and_then(Node::as_text)
-        .filter(|text| is_reference(text))
+    if let Some(target) = info_target
         && let Some(info) = doc.object(&target).transpose().map_err(json_error)?
         && is_info_dict(&info)
     {
         emptied.insert(target);
     }
+    let mut trailer = doc.trailer().map_err(json_error)?;
     // An emptied object replaces any rewrite of it.
     for target in emptied {
         replacements.insert(
@@ -1200,7 +1258,7 @@ fn strip_update(doc: &PdfJson, ids: [&str; 2], anonymise: bool) -> Result<Vec<u8
         );
     }
 
-    trailer.node_mut().remove_keys(&STRIPPED_KEYS);
+    trailer.node_mut().remove_entries(&strips);
     let dict = trailer
         .node_mut()
         .as_dict_mut()
@@ -1233,8 +1291,11 @@ fn strip_update(doc: &PdfJson, ids: [&str; 2], anonymise: bool) -> Result<Vec<u8
 
 /// Whether the object a stripped entry points to may be emptied instead of rewriting the object holding
 /// the entry. An XMP stream always may (it is metadata wherever else it is used). Thumbnails, private
-/// application data and modification dates may only when nothing but such entries points to them
-/// (`only_this_entry`) and they have the expected form, so a crafted entry cannot empty, say, a page.
+/// application data, modification dates and the dictionaries [`is_producer_entry`] entries point to may
+/// only when nothing but such entries points to them (`only_this_entry`) and they have the expected form,
+/// so a crafted entry cannot empty, say, a page; those dictionaries must hold only values
+/// ([`is_info_dict`]). `name` is as [`stripped_as`] gives it: pdfTeX's entries other than
+/// `/PTEX.InfoDict` hold their values directly, so their holder is always rewritten.
 fn may_empty(name: &str, target: &PdfObject, only_this_entry: bool) -> bool {
     match name {
         "/Metadata" => is_xmp_stream(target),
@@ -1245,8 +1306,60 @@ fn may_empty(name: &str, target: &PdfObject, only_this_entry: bool) -> bool {
                 && matches!(target, PdfObject::Value(leaf @ Node::Leaf(_))
                     if leaf.as_text().is_some_and(|text| text.starts_with("u:") || text.starts_with("b:")))
         }
+        "/PTEX.InfoDict" | "/Info" | "/CreatorInfo" => only_this_entry && is_info_dict(target),
         _ => false,
     }
+}
+
+/// Whether Strip removes the entry `key` of `dict`: one of [`STRIPPED_KEYS`] or of [`is_producer_entry`].
+pub(super) fn strips(dict: &BTreeMap<String, Node>, key: &str) -> bool {
+    stripped_as(dict, key).is_some()
+}
+
+/// For an entry Strip removes, the name [`may_empty`] goes by: the entry's own, or [`PTEX_PREFIX`] for
+/// pdfTeX's entries other than `/PTEX.InfoDict`. `None` for an entry Strip keeps.
+fn stripped_as(dict: &BTreeMap<String, Node>, key: &str) -> Option<&'static str> {
+    if let Some(name) = STRIPPED_KEYS.into_iter().find(|name| *name == key) {
+        return Some(name);
+    }
+    if !is_producer_entry(dict, key) {
+        return None;
+    }
+    Some(match key {
+        "/PTEX.InfoDict" => "/PTEX.InfoDict",
+        "/CreatorInfo" => "/CreatorInfo",
+        "/Info" => "/Info",
+        _ => PTEX_PREFIX,
+    })
+}
+
+/// Whether `key` of `dict` is an entry in which a program that made the file keeps details of its own
+/// outside `/Info` (ADR-017), which Strip removes along with [`STRIPPED_KEYS`]:
+/// - every entry pdfTeX writes (`/PTEX.…`): on each PDF it includes, the file's name (which can hold a
+///   folder path), the page and a copy of the file's document information (`/PTEX.InfoDict`); and in the
+///   document information, its own and such copies, pdfTeX's version;
+/// - the document information Acrobat keeps on the structure elements of the documents it merges (`/Info`
+///   on a `/Part` or `/Document` element, [`is_structure_element`]);
+/// - the program that made a layer (`/CreatorInfo`, in the layer's `/Usage`).
+fn is_producer_entry(dict: &BTreeMap<String, Node>, key: &str) -> bool {
+    key.starts_with(PTEX_PREFIX)
+        || key == "/CreatorInfo"
+        || (key == "/Info" && is_structure_element(dict))
+}
+
+/// A structure element of a tagged PDF: typed `/StructElem`, or with what the specification requires of
+/// one, a structure type (`/S`, a name) and a parent (`/P`, a reference).
+fn is_structure_element(dict: &BTreeMap<String, Node>) -> bool {
+    dict.get("/Type")
+        .is_some_and(|kind| kind.is_name("/StructElem"))
+        || (dict
+            .get("/S")
+            .and_then(Node::as_text)
+            .is_some_and(|kind| kind.starts_with('/'))
+            && dict
+                .get("/P")
+                .and_then(Node::as_text)
+                .is_some_and(|parent| is_reference(&parent)))
 }
 
 /// Whether a value holds a decoded text string (`u:`) anywhere inside it.
@@ -1511,6 +1624,24 @@ mod tests {
             Err(AppError::VerificationFailed)
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn refuses_files_over_the_size_cap_and_names_it() {
+        assert_eq!(check_size(MAX_PDF_BYTES), Ok(()));
+        assert_eq!(check_size(MAX_PDF_BYTES + 1), Err(AppError::PdfTooLarge));
+        // The refusal names the cap as File Explorer shows sizes (1 MB is 1,048,576 bytes, 1 GB 1,024 MB).
+        let mib = MAX_PDF_BYTES / (1024 * 1024);
+        let named = if mib.is_multiple_of(1024) {
+            format!("{} GB", mib / 1024)
+        } else {
+            format!("{mib} MB")
+        };
+        let message = AppError::PdfTooLarge.to_string();
+        assert!(
+            message.contains(&format!("larger than {named},")),
+            "{message}"
+        );
     }
 
     #[test]

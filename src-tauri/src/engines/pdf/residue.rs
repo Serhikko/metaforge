@@ -38,7 +38,7 @@
 //! All the values are looked for in one pass over each text ([`Finder`]), so the work grows with the
 //! text, not with the number of values, and each place a value occurs is then tested for the word
 //! boundaries it needs. The search has limits, so that a crafted file cannot keep a save busy for long. A
-//! copy is refused ([`AppError::ArchiveLimitExceeded`]) when its streams need more than
+//! copy is refused ([`AppError::CheckLimitReached`]) when its streams need more than
 //! [`MAX_FETCH_RUNS`] qpdf runs, give more than [`MAX_SEARCH_OUTPUT`] bytes of qpdf output or
 //! [`MAX_SEARCH_TEXT`] bytes of text to compare, when its text holds more than [`MAX_SEARCH_PLACES`]
 //! places where a value occurs, or when it holds a single stream whose data is too large for one run.
@@ -1493,7 +1493,7 @@ impl Default for Limits {
 
 /// What the search of one copy has used of its limits ([`MAX_FETCH_RUNS`], [`MAX_SEARCH_OUTPUT`],
 /// [`MAX_SEARCH_TEXT`], [`MAX_SEARCH_PLACES`]). Going over one refuses the copy
-/// ([`AppError::ArchiveLimitExceeded`]).
+/// ([`AppError::CheckLimitReached`]).
 #[derive(Debug, Default)]
 struct Budget {
     limits: Limits,
@@ -1507,7 +1507,7 @@ impl Budget {
     fn run(&mut self) -> Result<(), AppError> {
         self.runs += 1;
         if self.runs > self.limits.runs {
-            return Err(AppError::ArchiveLimitExceeded);
+            return Err(AppError::CheckLimitReached);
         }
         Ok(())
     }
@@ -1527,7 +1527,7 @@ impl Budget {
     fn spend(used: &mut u64, bytes: usize, limit: u64) -> Result<(), AppError> {
         *used = used.saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
         if *used > limit {
-            return Err(AppError::ArchiveLimitExceeded);
+            return Err(AppError::CheckLimitReached);
         }
         Ok(())
     }
@@ -1539,9 +1539,10 @@ type Runner<'r> = dyn FnMut(&[&str]) -> Result<Ran, AppError> + 'r;
 
 /// Asks qpdf (through `run`, working in `dir`, the private folder that holds `file`) for the decoded data
 /// of `streams` in `file` and calls `visit` with each stream's reference and data, one stream at a time.
-/// A run whose JSON is over the cap is split in two; a single stream over it cannot be searched, so the
-/// copy is refused ([`AppError::ArchiveLimitExceeded`]), as it is when the runs go over `budget`. Data
-/// qpdf could not decode (its dictionary still names a filter) is skipped.
+/// A run whose JSON is over the cap (qpdf's [`AppError::ArchiveLimitExceeded`]) is split in two; a single
+/// stream over it cannot be searched, so the copy is refused ([`AppError::CheckLimitReached`]), as it is
+/// when the runs go over `budget`. Data qpdf could not decode (its dictionary still names a filter) is
+/// skipped.
 fn fetch_streams(
     run: &mut Runner<'_>,
     dir: &Path,
@@ -1576,6 +1577,7 @@ fn fetch_streams(
             fetch_streams(run, dir, file, first, budget, visit)?;
             return fetch_streams(run, dir, file, second, budget, visit);
         }
+        Err(AppError::ArchiveLimitExceeded) => return Err(AppError::CheckLimitReached),
         ran => ran?,
     };
     budget.output(ran.stdout.len())?;
@@ -2539,18 +2541,15 @@ mod tests {
         for _ in 0..MAX_FETCH_RUNS {
             budget.run().unwrap();
         }
-        assert_eq!(budget.run(), Err(AppError::ArchiveLimitExceeded));
+        assert_eq!(budget.run(), Err(AppError::CheckLimitReached));
         let mut budget = Budget::default();
         budget.output(MAX_JSON_BYTES).unwrap();
-        assert_eq!(
-            budget.output(usize::MAX),
-            Err(AppError::ArchiveLimitExceeded)
-        );
+        assert_eq!(budget.output(usize::MAX), Err(AppError::CheckLimitReached));
         let mut budget = Budget::default();
         budget.text(1).unwrap();
         assert_eq!(
             budget.text(usize::try_from(MAX_SEARCH_TEXT).unwrap()),
-            Err(AppError::ArchiveLimitExceeded)
+            Err(AppError::CheckLimitReached)
         );
         let mut budget = Budget {
             limits: Limits {
@@ -2561,7 +2560,7 @@ mod tests {
         };
         budget.place().unwrap();
         budget.place().unwrap();
-        assert_eq!(budget.place(), Err(AppError::ArchiveLimitExceeded));
+        assert_eq!(budget.place(), Err(AppError::CheckLimitReached));
     }
 
     /// A budget with the default limits except those `change` sets.
@@ -2593,7 +2592,7 @@ mod tests {
         let mut spent = budget(|limits| limits.places = places - 1);
         assert_eq!(
             finder.find(&run, &mut spent, |_| true).unwrap_err(),
-            AppError::ArchiveLimitExceeded
+            AppError::CheckLimitReached
         );
         // The value that stands on its own is found, if it is asked for.
         let text = format!("{run} {}", "a".repeat(1000));
@@ -2652,7 +2651,7 @@ mod tests {
         let mut spent = budget(|limits| limits.text = used - 1);
         assert_eq!(
             stream_sources(content, false, true, &finder, &mut spent),
-            Err(AppError::ArchiveLimitExceeded)
+            Err(AppError::CheckLimitReached)
         );
     }
 
@@ -2682,7 +2681,7 @@ mod tests {
         assert_eq!(spent.places, 3);
         assert_eq!(
             search(&mut budget(|limits| limits.places = 2)),
-            Err(AppError::ArchiveLimitExceeded)
+            Err(AppError::CheckLimitReached)
         );
     }
 
@@ -2765,7 +2764,7 @@ mod tests {
         assert_eq!(seen.len(), 7);
         assert!(spent.output > 7 * cap, "{}", spent.output);
         // Each limit refuses the copy.
-        let refused = Err(AppError::ArchiveLimitExceeded);
+        let refused = Err(AppError::CheckLimitReached);
         assert_eq!(fetch(1, budget(|limits| limits.runs = 14)).0, refused);
         assert_eq!(
             fetch(1, budget(|limits| limits.output = 3 * cap - 1)).0,

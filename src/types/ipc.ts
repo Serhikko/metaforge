@@ -74,6 +74,8 @@ export interface PdfReport {
   objectMetadataCount: number;
   pieceInfoCount: number;
   thumbnailCount: number;
+  /** Places where the programs that made the file keep details of included files, merged documents or layers. */
+  producerInfoCount: number;
   annotationAuthorCount: number;
   formValueCount: number;
   isSigned: boolean;

@@ -14,8 +14,8 @@ use metaforge_lib::engines::FieldEdit;
 use metaforge_lib::engines::exiftool::launch_spec;
 use metaforge_lib::engines::pdf::xmp::{self, Field, PdfaId};
 use metaforge_lib::engines::pdf::{
-    InfoValue, PdfEditRequest, PdfReport, PdfStripRequest, Qpdf, inspect_pdf, inspect_pdf_reader,
-    save_pdf_edit, save_pdf_strip,
+    InfoValue, MAX_PDF_BYTES, PdfEditRequest, PdfReport, PdfStripRequest, Qpdf, inspect_pdf,
+    inspect_pdf_reader, save_pdf_edit, save_pdf_strip,
 };
 use metaforge_lib::engines::timestamps::typed_time::TypedTime;
 use metaforge_lib::error::AppError;
@@ -899,6 +899,21 @@ fn other_files_are_refused_before_qpdf_runs() {
 }
 
 #[test]
+fn files_over_the_size_cap_are_refused_before_anything_is_copied() {
+    let Some(scratch) = Scratch::new("too-large") else {
+        return;
+    };
+    let path = scratch.write("report.pdf", &rich_pdf());
+    let mut file = fs::File::open(&path).unwrap();
+    // The size given (the one the registry recorded) is checked before anything is read.
+    assert_eq!(
+        inspect_pdf_reader(&scratch.qpdf, &mut file, MAX_PDF_BYTES + 1),
+        Err(AppError::PdfTooLarge)
+    );
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
 fn a_missing_qpdf_is_reported_plainly() {
     let Some(scratch) = Scratch::new("missing") else {
         return;
@@ -950,6 +965,233 @@ fn strip_empties_metadata_objects_that_other_parts_still_point_to() {
         "0.10 0 0 0.25 0 0 cm 1 0 0 RG 0 0 m 100.125 100 l S"
     ));
     assert!(scratch.qpdf_check_passes(&outcome.output_path));
+}
+
+/// A tagged one-page document with what the programs that made it keep outside `/Info`: a figure pdfTeX
+/// included (object 5, with its file name and page and a copy of its document information, object 6,
+/// which holds pdfTeX's version too), the document information Acrobat keeps on the structure elements of
+/// merged documents (objects 12 and 13; element 9 has no `/Type`), and the program that made a layer
+/// (object 11, the layer's `/Usage`). The document information (object 14) holds pdfTeX's version.
+fn producer_objects() -> Vec<String> {
+    vec![
+        "<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot 7 0 R /OCProperties << /OCGs [10 0 R] /D << /Order [10 0 R] >> >> >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /XObject << /Fm1 5 0 R >> /Properties << /L1 10 0 R >> >> >>".to_owned(),
+        stream("", "/OC /L1 BDC q 1 0 0 1 10 10 cm /Fm1 Do Q EMC"),
+        stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 50 50] /PTEX.FileName (D:/projects/harbour/figures/lamps.pdf) /PTEX.PageNumber 1 /PTEX.InfoDict 6 0 R",
+            "0 0 m 50 50 l S",
+        ),
+        "<< /Producer (Fabricated Plotter 2.1) /Author (Jane Example) /CreationDate (D:20240301120000Z) /PTEX.Fullbanner (This is pdfTeX, Version 3.141592653-2.6-1.40.24) >>".to_owned(),
+        "<< /Type /StructTreeRoot /K 8 0 R >>".to_owned(),
+        "<< /Type /StructElem /S /Document /P 7 0 R /K 9 0 R /Info 12 0 R >>".to_owned(),
+        "<< /S /Part /P 8 0 R /K [] /Info 13 0 R >>".to_owned(),
+        "<< /Type /OCG /Name (Harbour lamps) /Usage 11 0 R >>".to_owned(),
+        "<< /CreatorInfo << /Creator (Inkwell Illustrator 9) /Subtype /Artwork >> >>".to_owned(),
+        "<< /Title (Merged harbour survey) /Author (Jane Example) /ModDate (D:20240302090000Z) >>".to_owned(),
+        "<< /Title (Lamp counts) /Producer (Fabricated Writer 5) /CreationDate (D:20231101080000Z) >>".to_owned(),
+        "<< /Title (Harbour survey) /Producer (pdfTeX-1.40.25) /PTEX.Fullbanner (This is pdfTeX, Version 3.141592653-2.6-1.40.25) >>".to_owned(),
+    ]
+}
+
+/// The trailer of [`producer_objects`], holding one of pdfTeX's entries too, which Strip removes there
+/// as well.
+const PRODUCER_TRAILER: &str =
+    "/Root 1 0 R /Info 14 0 R /PTEX.Fullbanner (This is pdfTeX, Version 3.141592653-2.6-1.40.25)";
+
+/// The entries of the producers' own that a copy still holds, read from qpdf's JSON of it: pdfTeX's
+/// (`/PTEX.…`), `/CreatorInfo`, and `/Info` on a structure element (`/S` beside it).
+fn producer_entries(objects: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    fn walk(value: &serde_json::Value, found: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(dict) => {
+                for (key, item) in dict {
+                    if key.starts_with("/PTEX.")
+                        || key == "/CreatorInfo"
+                        || (key == "/Info" && dict.contains_key("/S"))
+                    {
+                        found.push(key.clone());
+                    }
+                    walk(item, found);
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for object in objects.values() {
+        walk(&object["value"], &mut found);
+        walk(&object["stream"]["dict"], &mut found);
+    }
+    found
+}
+
+#[test]
+fn strip_removes_what_producers_keep_outside_info() {
+    let Some(scratch) = Scratch::new("producers") else {
+        return;
+    };
+    let objects = producer_objects();
+    // As written, and with every object that may be packed in an object stream.
+    let files = [
+        ("plain.pdf", build_pdf("1.7", &objects, PRODUCER_TRAILER)),
+        (
+            "packed.pdf",
+            build_packed_pdf(
+                "1.7",
+                &objects,
+                &[&[1, 2, 3], &[6, 7, 8, 9, 10, 11, 12, 13, 14]],
+                PRODUCER_TRAILER,
+            ),
+        ),
+    ];
+    for (name, original) in files {
+        let path = scratch.write(name, &original);
+        assert!(scratch.qpdf_check_passes(&path), "{name}");
+        // The figure, its copied information, the two structure elements and the layer's usage; pdfTeX's
+        // version in the document information is counted with it.
+        assert_eq!(
+            scratch.inspect(&path).unwrap().producer_info_count,
+            5,
+            "{name}"
+        );
+        let id = scratch.add(&path);
+        let outcome = scratch.strip(id, false).unwrap();
+        assert!(scratch.qpdf_check_passes(&outcome.output_path), "{name}");
+        let output = fs::read(&outcome.output_path).unwrap();
+        for removed in [
+            "lamps.pdf",
+            "Fabricated Plotter",
+            "Jane Example",
+            "pdfTeX",
+            "Merged harbour survey",
+            "Lamp counts",
+            "Fabricated Writer",
+            "Inkwell Illustrator",
+        ] {
+            assert!(!contains(&output, removed), "{name}: {removed}");
+        }
+        // The figure's drawing and the layer are kept.
+        assert!(contains(&output, "0 0 m 50 50 l S"), "{name}");
+        let written = scratch.qpdf_objects(&outcome.output_path);
+        assert_eq!(producer_entries(&written), Vec::<String>::new(), "{name}");
+        assert!(
+            written
+                .values()
+                .any(|object| object["value"]["/Name"] == "u:Harbour lamps"),
+            "{name}"
+        );
+        assert!(
+            written
+                .values()
+                .filter(|object| object["value"].get("/S").is_some())
+                .count()
+                >= 2,
+            "{name}"
+        );
+        assert_eq!(
+            scratch
+                .inspect(&outcome.output_path)
+                .unwrap()
+                .producer_info_count,
+            0
+        );
+        assert!(
+            !has_warning(&outcome, "other parts of the document"),
+            "{name}: {:?}",
+            outcome.warnings
+        );
+    }
+    // Edit leaves these details as they are, and says that Strip removes them. (Edit rewrites the
+    // trailer, so one holding text, as `PRODUCER_TRAILER` does, would refuse the file.)
+    let path = scratch.write(
+        "edit.pdf",
+        &build_pdf("1.7", &objects, "/Root 1 0 R /Info 14 0 R"),
+    );
+    let id = scratch.add(&path);
+    let request = PdfEditRequest {
+        title: set("Harbour survey, revised"),
+        ..PdfEditRequest::default()
+    };
+    let outcome = scratch.edit(id, &request).unwrap();
+    assert!(
+        has_warning(
+            &outcome,
+            "details of included files, merged documents or layers"
+        ),
+        "{:?}",
+        outcome.warnings
+    );
+    assert!(contains(
+        &fs::read(&outcome.output_path).unwrap(),
+        "lamps.pdf"
+    ));
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn strip_refuses_producer_details_it_cannot_remove_exactly() {
+    let Some(scratch) = Scratch::new("producers-inexact") else {
+        return;
+    };
+    // A layer holding its usage directly, beside its name; a structure element holding its information
+    // directly, beside its alternative text. Either must be rewritten, and both hold text.
+    let mut layer = producer_objects();
+    layer[9] = "<< /Type /OCG /Name (Harbour lamps) /Usage << /CreatorInfo << /Creator (Inkwell Illustrator 9) /Subtype /Artwork >> >> >>".to_owned();
+    let mut element = producer_objects();
+    element[8] =
+        "<< /S /Part /P 8 0 R /K [] /Alt (Lamp diagram) /Info << /Title (Lamp counts) >> >>"
+            .to_owned();
+    for (name, objects) in [("layer.pdf", layer), ("element.pdf", element)] {
+        let original = build_pdf("1.7", &objects, PRODUCER_TRAILER);
+        let path = scratch.write(name, &original);
+        let id = scratch.add(&path);
+        let error = scratch.strip(id, false).unwrap_err().error;
+        assert!(
+            matches!(&error, AppError::UnsupportedFormat(message) if message.contains("stores some text")),
+            "{name}: {error:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original, "{name}");
+    }
+    assert_eq!(scratch.docs_entries(), ["element.pdf", "layer.pdf"]);
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn strip_lets_the_document_information_go_with_what_it_holds() {
+    let Some(scratch) = Scratch::new("producers-info") else {
+        return;
+    };
+    // The Document element shares the document information, beside its own title: the information is
+    // emptied, and the element keeps its title.
+    let mut shared = producer_objects();
+    shared[7] = "<< /Type /StructElem /S /Document /P 7 0 R /K 9 0 R /T (Survey) /Info 14 0 R >>"
+        .to_owned();
+    // The document information holds pdfTeX's version beside a date held in another object (as some
+    // editors save it), so it is not emptied; nothing uses it once the trailer no longer points to it.
+    let mut indirect = producer_objects();
+    indirect[13] = "<< /Title (Harbour survey) /CreationDate 15 0 R /PTEX.Fullbanner (This is pdfTeX, Version 3.141592653-2.6-1.40.25) >>".to_owned();
+    indirect.push("(D:20240301120000Z)".to_owned());
+    for (name, objects) in [("shared.pdf", shared), ("indirect.pdf", indirect)] {
+        let path = scratch.write(name, &build_pdf("1.7", &objects, PRODUCER_TRAILER));
+        let id = scratch.add(&path);
+        let outcome = scratch.strip(id, false).unwrap();
+        let output = fs::read(&outcome.output_path).unwrap();
+        assert!(!contains(&output, "pdfTeX"), "{name}");
+        assert!(!contains(&output, "Harbour survey"), "{name}");
+        let written = scratch.qpdf_objects(&outcome.output_path);
+        assert_eq!(producer_entries(&written), Vec::<String>::new(), "{name}");
+        assert!(scratch.qpdf_check_passes(&outcome.output_path), "{name}");
+    }
+    let written = scratch.qpdf_objects(&scratch.root.join("docs").join("shared_clean.pdf"));
+    assert!(
+        written
+            .values()
+            .any(|object| object["value"]["/T"] == "u:Survey"),
+        "the element's title is kept"
+    );
+    scratch.assert_private_folder_empty();
 }
 
 #[test]
