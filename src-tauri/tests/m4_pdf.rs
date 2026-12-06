@@ -576,6 +576,120 @@ fn strip_merges_incremental_updates_into_one_revision() {
 }
 
 #[test]
+fn edit_reads_the_latest_revision_and_merges_the_updates() {
+    let Some(scratch) = Scratch::new("edit-incremental") else {
+        return;
+    };
+    let mut bytes = edit_pdf(false);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let previous_xref: usize = text
+        .rsplit_once("startxref\n")
+        .and_then(|(_, rest)| rest.lines().next())
+        .and_then(|line| line.parse().ok())
+        .unwrap();
+    // The update gives the catalog a new XMP packet (object 5 again) and the trailer a new /Info (object
+    // 13). The first revision's values stay in the file, unused: its /Info (object 9), with the author,
+    // the Cyrillic title, the CJK subject and an extra entry, and its packet, with the creating tool.
+    let bom = char::from_u32(0xFEFF).unwrap();
+    let packet = format!(
+        "<?xpacket begin=\"{bom}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+         <x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+         <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+         xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:CreatorTool=\"Revised Editor 3.0\">\n\
+         <dc:creator><rdf:Seq><rdf:li>Revised Author</rdf:li></rdf:Seq></dc:creator>\n\
+         </rdf:Description></rdf:RDF></x:xmpmeta>\n\
+         <?xpacket end=\"w\"?>"
+    );
+    let packet_offset = bytes.len();
+    bytes.extend_from_slice(
+        format!(
+            "5 0 obj\n{}\nendobj\n",
+            stream("/Type /Metadata /Subtype /XML", &packet)
+        )
+        .as_bytes(),
+    );
+    let info_offset = bytes.len();
+    bytes.extend_from_slice(
+        b"13 0 obj\n<< /Author (Revised Author) /Title (Revised title) /Subject (Revised subject) >>\nendobj\n",
+    );
+    let xref = bytes.len();
+    bytes.extend_from_slice(
+        format!(
+            "xref\n5 1\n{packet_offset:010} 00000 n \n13 1\n{info_offset:010} 00000 n \n\
+             trailer\n<< /Size 14 /Root 1 0 R /Info 13 0 R /Prev {previous_xref} \
+             /ID [<{ORIGINAL_ID}><{ORIGINAL_ID}>] >>\nstartxref\n{xref}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    let path = scratch.write("updated.pdf", &bytes);
+    // What the copy must not hold: the first revision's values, and the update's values of the fields
+    // the request sets.
+    let replaced = [
+        "Jane Example",
+        "Fictional Unit",
+        "Fictional Writer",
+        "Fictional Editor",
+        "Old title",
+        "Revised Author",
+        "Revised title",
+    ];
+    for value in replaced {
+        assert!(contains(&bytes, value), "{value} is not in the original");
+    }
+    let report = scratch.inspect(&path).unwrap();
+    assert!(!report.needs_repair && report.has_xmp);
+    assert_eq!(
+        info_text(&report, "Author").as_deref(),
+        Some("Revised Author")
+    );
+    assert_eq!(info_text(&report, "Department"), None);
+    assert_eq!(report.unused_object_count, 1);
+
+    let id = scratch.add(&path);
+    let request = PdfEditRequest {
+        title: set("New title"),
+        author: set("New Author"),
+        ..PdfEditRequest::default()
+    };
+    let outcome = scratch.edit(id, &request).unwrap();
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+    let output = fs::read(&outcome.output_path).unwrap();
+    assert!(!contains(&output, "/Prev"));
+
+    // The copy holds the latest revision as edited, and nothing of the first one.
+    let after = scratch.inspect(&outcome.output_path).unwrap();
+    let mut info: Vec<(String, Option<String>)> = after
+        .info
+        .iter()
+        .map(|entry| (entry.key.clone(), info_text(&after, &entry.key)))
+        .collect();
+    info.sort();
+    assert_eq!(
+        info,
+        [
+            ("Author".to_owned(), Some("New Author".to_owned())),
+            ("Subject".to_owned(), Some("Revised subject".to_owned())),
+            ("Title".to_owned(), Some("New title".to_owned())),
+        ]
+    );
+    for value in replaced {
+        assert!(!contains(&output, value), "{value} is still in the copy");
+    }
+    // Edit's packet keeps what only the latest packet had for a field the request leaves alone.
+    let written = packets(&output);
+    assert_eq!(written.len(), 1);
+    let written = String::from_utf8(written[0].clone()).unwrap();
+    assert!(written.contains("New Author") && written.contains("New title"));
+    assert!(written.contains("Revised subject") && written.contains("Revised Editor 3.0"));
+
+    let (first, second) = ids(&output);
+    assert_eq!(first, ORIGINAL_ID);
+    assert_ne!(second, ORIGINAL_ID);
+    assert!(has_warning(&outcome, "permanent file identifier"));
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
 fn strip_handles_object_and_cross_reference_streams() {
     let Some(scratch) = Scratch::new("objstm") else {
         return;

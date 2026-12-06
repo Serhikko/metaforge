@@ -50,6 +50,8 @@ pub struct Qpdf {
     program: PathBuf,
     private_dir: PathBuf,
     exiftool: Option<SidecarSpec>,
+    /// How long one run may take: [`RUN_TIMEOUT`], shorter only in tests.
+    run_timeout: Duration,
 }
 
 impl Qpdf {
@@ -60,7 +62,14 @@ impl Qpdf {
             program,
             private_dir,
             exiftool: None,
+            run_timeout: RUN_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    fn with_run_timeout(mut self, run_timeout: Duration) -> Self {
+        self.run_timeout = run_timeout;
+        self
     }
 
     /// The bundled ExifTool, whose PDF reader checks every written copy before it is saved (PLAN §5.2,
@@ -116,7 +125,7 @@ impl Qpdf {
         // One byte past the cap tells a cut-off message stream apart from one that ends exactly there.
         let stderr_reader = thread::spawn(move || read_capped(stderr, STDERR_CAP + 1));
 
-        let deadline = Instant::now() + RUN_TIMEOUT;
+        let deadline = Instant::now() + self.run_timeout;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
@@ -387,6 +396,29 @@ mod tests {
             stderr: stderr.to_owned(),
             stderr_truncated: false,
         }
+    }
+
+    /// A run that passes its deadline is stopped and reported as a tool failure, never waited for. PING
+    /// stands in for a qpdf that hangs: it runs with the cleared environment and takes about 30 seconds.
+    #[cfg(windows)]
+    #[test]
+    fn a_run_past_its_deadline_is_stopped() {
+        let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let program = PathBuf::from(system_root).join("System32").join("PING.EXE");
+        let private_dir =
+            std::env::temp_dir().join(format!("metaforge-qpdf-deadline-{}", std::process::id()));
+        std::fs::create_dir_all(&private_dir).unwrap();
+        let qpdf = Qpdf::new(program, private_dir.clone()).with_run_timeout(Duration::from_secs(1));
+
+        let started = Instant::now();
+        let result = qpdf.run(&["-n", "30", "127.0.0.1"], 64 * 1024);
+        let took = started.elapsed();
+        assert!(matches!(result, Err(AppError::PdfToolFailed)), "{result:?}");
+        assert!(
+            took >= Duration::from_secs(1) && took < Duration::from_secs(15),
+            "{took:?}"
+        );
+        let _ = std::fs::remove_dir_all(&private_dir);
     }
 
     #[test]
