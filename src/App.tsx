@@ -1,18 +1,24 @@
+import { useState } from "react";
 import { FilePlus2, UploadCloud } from "lucide-react";
 import { FileQueue } from "@/components/FileQueue";
 import { TopBar } from "@/components/layout/TopBar";
+import { PdfPanel } from "@/components/pdf/PdfPanel";
 import { Button } from "@/components/ui/button";
 import { useExifToolStatus } from "@/hooks/useExifToolStatus";
 import { useFiles } from "@/hooks/useFiles";
 import { useTheme } from "@/hooks/useTheme";
 import { cn } from "@/lib/utils";
 import { visibleText } from "@/lib/visible-text";
+import type { FileId } from "@/types/ipc";
 
 export default function App() {
   const { theme, toggle } = useTheme();
   const exiftool = useExifToolStatus();
   const queue = useFiles();
+  const [openId, setOpenId] = useState<FileId | null>(null);
   const hasFiles = queue.files.length > 0;
+  // A file removed from the list closes its panel.
+  const openFile = queue.files.find((file) => file.id === openId) ?? null;
 
   return (
     <div className="flex h-full flex-col">
@@ -33,7 +39,17 @@ export default function App() {
                 <FilePlus2 /> Add files
               </Button>
             </div>
-            <FileQueue files={queue.files} checks={queue.checks} onCheck={queue.checkFile} onForget={queue.forgetFile} />
+            <FileQueue
+              files={queue.files}
+              checks={queue.checks}
+              openId={openFile?.id ?? null}
+              onOpen={(id) => setOpenId((current) => (current === id ? null : id))}
+              onCheck={queue.checkFile}
+              onForget={queue.forgetFile}
+            />
+            {openFile ? (
+              <PdfPanel key={openFile.id} file={openFile} onClose={() => setOpenId(null)} onFileReplaced={queue.replaceFile} />
+            ) : null}
           </>
         ) : (
           <section className={cn("grid flex-1 place-items-center rounded-xl border border-dashed", queue.dragActive && "border-ring")}>
@@ -42,8 +58,8 @@ export default function App() {
               <div className="space-y-1">
                 <h1 className="text-lg font-semibold tracking-tight">Drop files here to inspect them</h1>
                 <p className="text-sm text-muted-foreground">
-                  Office documents, PDFs, images, video and audio. Inspection and cleaning arrive in later milestones; this preview
-                  only registers files.
+                  Office documents, PDFs, images, video and audio. In this preview, PDFs can be inspected, stripped and edited;
+                  other files are only listed so far.
                 </p>
               </div>
               <Button onClick={queue.pickFiles} disabled={queue.busy}>

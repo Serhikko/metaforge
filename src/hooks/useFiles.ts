@@ -12,6 +12,8 @@ export interface FilesState {
   pickFiles: () => void;
   forgetFile: (id: FileId) => void;
   checkFile: (id: FileId) => void;
+  /** Takes the entry Rust returned after a save replaced the original. */
+  replaceFile: (file: FileSummary) => void;
   dismissNotices: () => void;
 }
 
@@ -85,10 +87,19 @@ export function useFiles(): FilesState {
       .catch((cause: unknown) => setError(errorMessage(cause)));
   }, []);
 
+  const replaceFile = useCallback((file: FileSummary) => {
+    // Only an entry still listed is updated: a file removed meanwhile does not come back.
+    setFiles((current) => current.map((known) => (known.id === file.id ? file : known)));
+    // The entry now matches the saved file, so an earlier check badge no longer applies.
+    setChecks((current) =>
+      file.id in current ? Object.fromEntries(Object.entries(current).filter(([key]) => key !== file.id)) : current,
+    );
+  }, []);
+
   const dismissNotices = useCallback(() => {
     setRejected([]);
     setError(null);
   }, []);
 
-  return { files, rejected, checks, dragActive, busy, error, pickFiles, forgetFile, checkFile, dismissNotices };
+  return { files, rejected, checks, dragActive, busy, error, pickFiles, forgetFile, checkFile, replaceFile, dismissNotices };
 }

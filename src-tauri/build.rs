@@ -7,6 +7,9 @@ const COMMANDS: &[&str] = &[
     "forget_file",
     "check_file",
     "exiftool_status",
+    "inspect_pdf",
+    "strip_pdf",
+    "edit_pdf",
 ];
 
 fn main() {

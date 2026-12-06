@@ -8,6 +8,11 @@ import type {
   FileCheckStatus,
   FileId,
   FileSummary,
+  PdfEditRequest,
+  PdfReport,
+  PdfStripRequest,
+  SaveChoice,
+  SaveResult,
 } from "@/types/ipc";
 
 // Every command below is declared in src-tauri/build.rs and allowed in src-tauri/capabilities/main.json.
@@ -18,6 +23,14 @@ export const ipc = {
   forgetFile: (id: FileId) => invoke<null>("forget_file", { id }),
   checkFile: (id: FileId) => invoke<FileCheckStatus>("check_file", { id }),
   exiftoolStatus: () => invoke<ExifToolStatus>("exiftool_status"),
+  /** allowCloudRecall: the user agreed that an online-only file may be downloaded to read it. */
+  inspectPdf: (id: FileId, allowCloudRecall: boolean) => invoke<PdfReport>("inspect_pdf", { id, allowCloudRecall }),
+  /** null when the user cancelled the Save As dialog. */
+  stripPdf: (id: FileId, request: PdfStripRequest, save: SaveChoice, allowCloudRecall: boolean) =>
+    invoke<SaveResult | null>("strip_pdf", { id, request, save, allowCloudRecall }),
+  /** null when the user cancelled the Save As dialog. */
+  editPdf: (id: FileId, request: PdfEditRequest, save: SaveChoice, allowCloudRecall: boolean) =>
+    invoke<SaveResult | null>("edit_pdf", { id, request, save, allowCloudRecall }),
 };
 
 // Event names emitted by Rust (src-tauri/src/events.rs).
@@ -44,4 +57,9 @@ export function errorMessage(error: unknown): string {
   if (isAppError(error)) return error.message;
   if (typeof error === "string") return error;
   return "Something went wrong. Please try again.";
+}
+
+/** The stable code of a rejected invoke() (AppError::code in Rust), or null when it is not an AppError. */
+export function errorCode(error: unknown): string | null {
+  return isAppError(error) ? error.code : null;
 }

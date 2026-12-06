@@ -1,0 +1,33 @@
+import { useState } from "react";
+import { Eraser } from "lucide-react";
+import { Button } from "@/components/ui/button";
+
+interface StripFormProps {
+  disabled: boolean;
+  onStrip: (anonymiseCommentAuthors: boolean) => void;
+}
+
+/** Strip (PLAN §5.2): what it removes, the comment option and the button. */
+export function StripForm({ disabled, onStrip }: StripFormProps) {
+  const [anonymise, setAnonymise] = useState(false);
+  return (
+    <section className="space-y-3 rounded-md border p-3">
+      <div className="space-y-1">
+        <h3 className="text-sm font-semibold">Strip metadata</h3>
+        <p className="text-sm text-muted-foreground">
+          Removes the document information, every XMP packet, the private data of the programs that edited the file and the
+          page thumbnails, and gives the file a new identifier. Pages, pictures, comments and form fields are kept.
+        </p>
+      </div>
+      <label className="flex items-start gap-2 text-sm">
+        <input type="checkbox" className="mt-1" checked={anonymise} disabled={disabled} onChange={(event) => setAnonymise(event.target.checked)} />
+        <span>
+          Also anonymise comments: keep them, but show &quot;Author&quot; as each one&apos;s author and remove their dates.
+        </span>
+      </label>
+      <Button onClick={() => onStrip(anonymise)} disabled={disabled}>
+        <Eraser /> Strip and save
+      </Button>
+    </section>
+  );
+}

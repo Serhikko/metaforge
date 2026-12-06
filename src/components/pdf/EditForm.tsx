@@ -1,0 +1,203 @@
+import { useId, useState } from "react";
+import { Save } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { hasHiddenCharacters } from "@/lib/visible-text";
+import type { FieldEdit, PdfEditRequest, PdfReport, TypedTime } from "@/types/ipc";
+
+/** Edit's request without the signature permission, which the panel adds. */
+export type EditChanges = Omit<PdfEditRequest, "allowBreakingSignature">;
+
+type Op = "leave" | "set" | "clear";
+
+interface FieldState {
+  op: Op;
+  value: string;
+}
+
+const TEXT_FIELDS = [
+  { field: "title", key: "Title", label: "Title" },
+  { field: "author", key: "Author", label: "Author" },
+  { field: "subject", key: "Subject", label: "Subject" },
+  { field: "keywords", key: "Keywords", label: "Keywords" },
+  { field: "creator", key: "Creator", label: "Creating application" },
+  { field: "producer", key: "Producer", label: "PDF producer" },
+] as const;
+
+const DATE_FIELDS = [
+  { field: "created", key: "CreationDate", label: "Created" },
+  { field: "modified", key: "ModDate", label: "Modified" },
+] as const;
+
+type TextField = (typeof TEXT_FIELDS)[number]["field"];
+type DateField = (typeof DATE_FIELDS)[number]["field"];
+type Fields = Record<TextField | DateField, FieldState>;
+
+/** Most characters Rust accepts for a value (MAX_VALUE_CHARS in engines/pdf/edit.rs). */
+const MAX_VALUE_CHARS = 4096;
+
+/**
+ * The value a "Change" box starts with: the current text, when the report holds all of it and it has no
+ * hidden characters (an invisible or reordering character would be copied into the box unseen).
+ */
+function currentText(report: PdfReport, key: string): string {
+  const entry = report.info.find((candidate) => candidate.key === key);
+  if (entry?.value.kind !== "text" || entry.value.truncated || hasHiddenCharacters(entry.value.text)) return "";
+  return entry.value.text;
+}
+
+function initialFields(report: PdfReport): Fields {
+  const leave = (value: string): FieldState => ({ op: "leave", value });
+  return {
+    title: leave(currentText(report, "Title")),
+    author: leave(currentText(report, "Author")),
+    subject: leave(currentText(report, "Subject")),
+    keywords: leave(currentText(report, "Keywords")),
+    creator: leave(currentText(report, "Creator")),
+    producer: leave(currentText(report, "Producer")),
+    created: leave(""),
+    modified: leave(""),
+  };
+}
+
+function textEdit({ op, value }: FieldState): FieldEdit<string> {
+  return op === "set" ? { op, value } : { op };
+}
+
+/**
+ * A datetime-local value as a zone-less time, which Edit writes without a time zone. The input leaves out
+ * the seconds when they are zero, and Rust wants them.
+ */
+function dateEdit({ op, value }: FieldState): FieldEdit<TypedTime> {
+  if (op !== "set") return { op };
+  return { op, value: { kind: "local", iso: value.length === 16 ? `${value}:00` : value } };
+}
+
+const controlClass = "h-8 rounded-md border bg-background px-2 text-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50";
+
+interface FieldRowProps {
+  label: string;
+  state: FieldState;
+  onChange: (state: FieldState) => void;
+  disabled: boolean;
+  kind: "text" | "date";
+}
+
+function FieldRow({ label, state, onChange, disabled, kind }: FieldRowProps) {
+  const id = useId();
+  return (
+    <div className="grid grid-cols-[9rem_6.5rem_minmax(0,1fr)] items-center gap-2">
+      <label htmlFor={`${id}-op`} className="text-sm">
+        {label}
+      </label>
+      <select
+        id={`${id}-op`}
+        className={controlClass}
+        value={state.op}
+        disabled={disabled}
+        onChange={(event) => onChange({ ...state, op: event.target.value as Op })}
+      >
+        <option value="leave">Keep</option>
+        <option value="set">Change</option>
+        <option value="clear">Remove</option>
+      </select>
+      {state.op === "set" ? (
+        kind === "text" ? (
+          <input
+            type="text"
+            className={`${controlClass} selectable min-w-0`}
+            aria-label={`New ${label.toLowerCase()}`}
+            value={state.value}
+            maxLength={MAX_VALUE_CHARS}
+            autoComplete="off"
+            disabled={disabled}
+            onChange={(event) => onChange({ ...state, value: event.target.value })}
+          />
+        ) : (
+          <input
+            type="datetime-local"
+            step={1}
+            max="9999-12-31T23:59:59"
+            className={`${controlClass} selectable min-w-0`}
+            aria-label={`New ${label.toLowerCase()} date and time`}
+            value={state.value}
+            disabled={disabled}
+            onChange={(event) => onChange({ ...state, value: event.target.value })}
+          />
+        )
+      ) : (
+        <span className="text-xs text-muted-foreground">{state.op === "leave" ? "Kept as it is" : "Removed"}</span>
+      )}
+    </div>
+  );
+}
+
+interface EditFormProps {
+  report: PdfReport;
+  disabled: boolean;
+  onEdit: (changes: EditChanges) => void;
+}
+
+/** Edit (PLAN §5.2). Mount it anew for each inspection (key it by the revision), so it starts from the report. */
+export function EditForm({ report, disabled, onEdit }: EditFormProps) {
+  const [fields, setFields] = useState<Fields>(() => initialFields(report));
+  const [removeOtherEntries, setRemoveOtherEntries] = useState(false);
+  const [newDocumentId, setNewDocumentId] = useState(false);
+
+  const update = (field: TextField | DateField) => (state: FieldState) => setFields((current) => ({ ...current, [field]: state }));
+  const changesSomething = removeOtherEntries || newDocumentId || Object.values(fields).some((state) => state.op !== "leave");
+  const dateMissing = DATE_FIELDS.some(({ field }) => fields[field].op === "set" && fields[field].value === "");
+
+  const submit = () =>
+    onEdit({
+      title: textEdit(fields.title),
+      author: textEdit(fields.author),
+      subject: textEdit(fields.subject),
+      keywords: textEdit(fields.keywords),
+      creator: textEdit(fields.creator),
+      producer: textEdit(fields.producer),
+      created: dateEdit(fields.created),
+      modified: dateEdit(fields.modified),
+      removeOtherEntries,
+      newDocumentId,
+    });
+
+  return (
+    <section className="space-y-3 rounded-md border p-3">
+      <div className="space-y-1">
+        <h3 className="text-sm font-semibold">Edit document information</h3>
+        <p className="text-sm text-muted-foreground">
+          Changes the fields below and keeps the file&apos;s XMP metadata in step with them. A field set to an empty value is
+          removed. Dates are saved without a time zone.
+        </p>
+      </div>
+      <div className="space-y-2">
+        {TEXT_FIELDS.map(({ field, label }) => (
+          <FieldRow key={field} label={label} kind="text" state={fields[field]} onChange={update(field)} disabled={disabled} />
+        ))}
+        {DATE_FIELDS.map(({ field, label }) => (
+          <FieldRow key={field} label={label} kind="date" state={fields[field]} onChange={update(field)} disabled={disabled} />
+        ))}
+      </div>
+      <label className="flex items-start gap-2 text-sm">
+        <input
+          type="checkbox"
+          className="mt-1"
+          checked={removeOtherEntries}
+          disabled={disabled}
+          onChange={(event) => setRemoveOtherEntries(event.target.checked)}
+        />
+        <span>Remove every other document information entry (all but the fields above and /Trapped).</span>
+      </label>
+      {report.hasDocumentId ? (
+        <label className="flex items-start gap-2 text-sm">
+          <input type="checkbox" className="mt-1" checked={newDocumentId} disabled={disabled} onChange={(event) => setNewDocumentId(event.target.checked)} />
+          <span>Give the file a new permanent identifier. Otherwise it keeps the original&apos;s, which can link the two.</span>
+        </label>
+      ) : null}
+      {dateMissing ? <p className="text-xs text-warning">Choose a date and time for each date you change.</p> : null}
+      <Button onClick={submit} disabled={disabled || !changesSomething || dateMissing}>
+        <Save /> Save the changes
+      </Button>
+    </section>
+  );
+}

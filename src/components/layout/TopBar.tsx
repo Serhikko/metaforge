@@ -40,7 +40,7 @@ export function TopBar({ theme, onToggleTheme, exiftool }: { theme: Theme; onTog
       <div className="flex items-center gap-2">
         <span className="grid size-6 place-items-center rounded-md bg-primary text-xs font-semibold text-primary-foreground">M</span>
         <span className="text-sm font-semibold tracking-tight">MetaForge</span>
-        <span className="text-xs text-muted-foreground">M1 preview</span>
+        <span className="text-xs text-muted-foreground">M4 preview</span>
       </div>
       <div className="flex items-center gap-2">
         <ExifToolBadge status={exiftool} />

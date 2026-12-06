@@ -21,7 +21,7 @@ use sidecar::SidecarSpec;
 
 /// Where the bundle puts ExifTool, relative to the resource directory
 /// (tauri.conf.json maps `resources/exiftool/` to `exiftool/`).
-const EXIFTOOL_RESOURCE: &str = "exiftool/exiftool.exe";
+pub(crate) const EXIFTOOL_RESOURCE: &str = "exiftool/exiftool.exe";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

@@ -19,6 +19,7 @@ mod window;
 use std::sync::Arc;
 
 use engines::exiftool::ExifToolService;
+use engines::pdf::service::PdfService;
 use registry::FileRegistry;
 use safety::staging::StagingJournal;
 use tauri::Manager;
@@ -35,6 +36,9 @@ pub fn run() -> tauri::Result<()> {
             commands::forget_file,
             commands::check_file,
             commands::exiftool_status,
+            commands::inspect_pdf,
+            commands::strip_pdf,
+            commands::edit_pdf,
         ])
         .setup(|app| {
             window::create_main_window(app)?;
@@ -48,10 +52,15 @@ pub fn run() -> tauri::Result<()> {
                 .unwrap_or_else(|_| std::env::temp_dir().join("metaforge"));
             let journal = Arc::new(StagingJournal::open(data_dir.join("staging-journal")));
             app.manage(Arc::clone(&journal));
-            let sidecar_tmp = data_dir.join("sidecar").join("tmp");
+            // The private folder the bundled programs work in is swept before the PDF engine can use it,
+            // so the sweep never removes a copy a PDF job is working on. It is one local folder, so this
+            // is quick; the journal, which can name files in many folders, is swept in the background.
+            let sidecar_dir = data_dir.join("sidecar");
+            let _ = safety::staging::sweep_private_dirs(&[sidecar_dir.join("tmp").as_path()]);
+            let pdf = PdfService::from_app(app.handle(), &sidecar_dir);
+            app.manage(Arc::new(pdf));
             tauri::async_runtime::spawn_blocking(move || {
                 let _ = journal.sweep();
-                let _ = safety::staging::sweep_private_dirs(&[sidecar_tmp.as_path()]);
             });
             engines::exiftool::start_probe(app.handle());
             Ok(())

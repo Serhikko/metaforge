@@ -32,6 +32,7 @@ pub mod edit;
 pub mod json;
 pub mod qpdf;
 mod residue;
+pub mod service;
 pub mod xmp;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,7 +41,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 use crate::registry::{FileId, FileRegistry};
@@ -174,8 +175,9 @@ pub enum InfoValue {
     Other { raw: String },
 }
 
-/// Options for [`save_pdf_strip`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Options for [`save_pdf_strip`]. Both are off unless the request says otherwise.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct PdfStripRequest {
     /// Must be `true` to strip a digitally signed PDF: the copy's signature will no longer be valid.
     pub allow_breaking_signature: bool,
