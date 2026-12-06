@@ -1,0 +1,72 @@
+PDF engine Edit over 500 files (qpdf: qpdf version 12.4.2; pdftoppm: pdftoppm version 26.08.0; pages rendered at 50 dpi)
+Request: a title in accented Latin letters, a subject of two Chinese characters, the author cleared, other fields kept, signed files confirmed
+
+Worker processes:
+   500  ok
+Edit:
+   443  ok
+    25  pdf_damaged: This PDF is damaged, or built in a way MetaForge cannot read exactly, so it was not changed. Saving it again from a PDF program may fix this.
+    28  pdf_encrypted: This PDF is encrypted (it has a password or permission restrictions). MetaForge does not change encrypted PDFs; remove the protection in a PDF program first.
+     1  unsupported_format: This PDF stores some text in a way MetaForge cannot rewrite exactly, so it was not changed.
+     1  unsupported_format: This PDF's document information is stored in a way MetaForge cannot update safely, so it was not changed.
+     2  unsupported_format: This file is not a PDF.
+
+Saved copies (443):
+   435  qpdf --check exit Some(0)
+     8  qpdf --check exit Some(3)
+     8  of the copies with check warnings: qpdf --check on the original reports each of them at least as often (compared here, file names and numbers set aside)
+     0  of the copies with check warnings: a warning the original's check does not report as often, or not compared
+     8  outcomes that say content was already damaged (0 of them with a clean check); 0 copies with check warnings and no such note
+     0  page count differs from the input, or could not be read
+     0  copies whose /Info, catalog XMP or /ID is not as expected, or that qpdf could not read
+  Rendered pages compared: 886 (pages 1, 2 and last; every page, up to 300, of the copies with check warnings)
+   886  identical
+     0  originals changed by the save (copy mode must leave them as they were)
+     0  files left something in the engine's private folder
+
+What the copies hold (443 read through qpdf):
+  1378  /Info entries of the originals other than title, author and subject, each found unchanged unless listed below (in 325 copies)
+     1  originals whose /Info is not document information (nothing of it kept)
+   163  originals with an /Info author (ASCII text)
+    19  originals with an /Info author (other text)
+   214  catalog XMP packets replaced (the original had one); 229 copies without one, as their originals
+     0  of the originals' packets could not be read here (no PDF/A or PDF/UA check)
+     6  with PDF/A identification 1A in the original's packet
+    38  with PDF/A identification 1B in the original's packet
+     9  with PDF/A identification 2B in the original's packet
+     1  with PDF/A identification 2U in the original's packet
+     3  with PDF/A identification 3A in the original's packet
+     1  with PDF/A identification 3U in the original's packet
+     3  with PDF/A identification 4 in the original's packet
+     3  with PDF/UA identification in the original's packet
+   108  first /ID added
+   334  first /ID kept
+     1  first /ID new without a note
+    26  copies with XMP streams other than the catalog's (231 streams, 231 of them read here)
+
+Notes given with the saved copies:
+     8  Some content in this PDF (such as a picture or a page's drawing) was already damaged in the original; it was copied unchanged.
+   334  The copy keeps the original's permanent file identifier, which can link the two files.
+    18  The digital signature in this PDF is not valid in the edited copy.
+    57  This PDF also has metadata that Edit does not change (XMP attached to pages or pictures, application data or thumbnails); Strip removes it.
+    61  This PDF claims to be an archival PDF (PDF/A). The edited copy keeps the claim, but MetaForge does not check the PDF/A rules, so a PDF/A checker may no longer accept it.
+     3  This PDF was marked as accessible (PDF/UA) in its XMP metadata; the edited copy no longer carries that mark.
+   214  This PDF's XMP metadata was replaced with a short version that holds only the document information; anything else it held, such as editing history and document IDs, was removed.
+
+The original's author (text of 3 or more characters, 161 copies), where it still occurs:
+    10  in an /Info entry the request kept (a creating application, for example)
+    85  in the original's catalog packet; 2 in the copy's (in values of fields the request left alone)
+     2  in XMP streams Edit does not change; 2 of these copies have the note that Edit leaves such metadata
+     4  in uncompressed XMP packets in the copy's bytes; 86 in the original's
+
+Engine peak working set: 74.1 MB (for a 2.2 MB file)
+Slowest file: 10.3 s to edit (a 2.2 MB file)
+Total time over all files (incl. checks): 821 s
+
+Against the plain qpdf run: 443 saved by both; 15 saved by plain qpdf but refused by the engine; 0 saved only by the engine
+    13  pdf_damaged: This PDF is damaged, or built in a way MetaForge cannot read exactly, so it was not changed. Saving it again from a PDF program may fix this.
+        cc-main-2021-31/0000160.pdf, cc-main-2021-31/0000665.pdf, cc-main-2021-31/0000840.pdf, pdfassoc-pdf-differences/UnknownFilter/UnknownFilter-PageContentStream.pdf, pdfassoc-pdf-differences/UnknownFilter/UnknownFilter-objstm.pdf, pdfassoc-safedocs/CompactedSyntax/CompactedPDFSyntaxTest.pdf, pdfassoc-safedocs/Dialects/Dialect-DictIsStream.pdf, pdfassoc-safedocs/Dialects/Dialect-StreamIsDict.pdf, pdfjs/issue1293r.pdf, tika/testAnnotations.pdf, tika/testMicrosoftIRMServices.pdf, tika/testPDF_jsActionOnPage.pdf, and 1 more
+     1  unsupported_format: This PDF stores some text in a way MetaForge cannot rewrite exactly, so it was not changed.
+        tika/testExtraSpaces.pdf
+     1  unsupported_format: This PDF's document information is stored in a way MetaForge cannot update safely, so it was not changed.
+        py-pdf-sample-files/013-reportlab-overlay/reportlab-overlay.pdf

@@ -18,7 +18,7 @@ Strip:
 Inspected files (482), how many carry:
     21  needs repair
     17  encrypted (owner password only)
-   359  /Info entries
+   358  /Info entries
      0  more than 64 /Info entries
    363  a document /ID
    230  document XMP
@@ -48,8 +48,8 @@ Saved outputs (440):
      0  files left something in the engine's private folder
 
 Engine peak working set: 55.2 MB (for a 2.2 MB file)
-Slowest file: 8.2 s to inspect and strip (a 2.2 MB file)
-Total time over all files (incl. checks): 585 s
+Slowest file: 11.5 s to inspect and strip (a 2.2 MB file)
+Total time over all files (incl. checks): 721 s
 
 Against the plain qpdf run: 440 saved by both; 18 saved by plain qpdf but refused by the engine; 0 saved only by the engine
     13  pdf_damaged: This PDF is damaged, or built in a way MetaForge cannot read exactly, so it was not changed. Saving it again from a PDF program may fix this.

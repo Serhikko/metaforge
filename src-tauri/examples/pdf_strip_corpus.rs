@@ -25,32 +25,29 @@
 //! With `--anonymise-comments`, Strip is asked to anonymise comment authors, and the leftover check also
 //! counts comments that still name an author other than "Author" or still carry a date.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::error::Error;
-use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+mod corpus;
 
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Instant;
+
+use corpus::{
+    AnyResult, CopyChecks, Outcome, RENDER_DPI, SavedCopy, Summary, TOOL_TIMEOUT, Timing, bump,
+    masked, millis, run,
+};
 use metaforge_lib::engines::pdf::{PdfReport, PdfStripRequest, Qpdf, inspect_pdf, save_pdf_strip};
 use metaforge_lib::registry::{FileId, FileRegistry, Registration};
 use metaforge_lib::safety::replace::{SaveMode, TargetOsTimestamps};
 use metaforge_lib::safety::staging::StagingJournal;
 use serde::{Deserialize, Serialize};
 
-type AnyResult<T> = Result<T, Box<dyn Error>>;
-
 const REPORT_PREFIX: &str = "STRIP_WORKER_REPORT ";
 /// Asks Strip to anonymise comment authors; passed on to each worker.
 const ANONYMISE_FLAG: &str = "--anonymise-comments";
-/// The engine runs qpdf up to four times per file, each with its own 120 s deadline.
-const WORKER_TIMEOUT: Duration = Duration::from_secs(600);
-const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
-const RENDER_DPI: &str = "50";
-/// Pages rendered for a copy saved with `qpdf --check` warnings (all of them, up to this many).
-const MAX_PAGES_RENDERED: u64 = 300;
 const STRIPPED_KEYS: [&str; 4] = ["/Metadata", "/PieceInfo", "/LastModified", "/Thumb"];
 
 // ------------------------------------------------------------------------------------------------
@@ -127,32 +124,6 @@ impl From<&PdfReport> for InspectCounts {
             unused_objects: report.unused_object_count,
         }
     }
-}
-
-fn short(text: &str) -> String {
-    text.replace(['\r', '\n'], " ").chars().take(240).collect()
-}
-
-/// `text` with the scratch folder and the user profile replaced by labels, shortened.
-fn masked(text: &str, scratch: &Path) -> String {
-    let mut text = text.to_owned();
-    let scratch = scratch.display().to_string();
-    text = text
-        .replace(&scratch, "<scratch>")
-        .replace(&scratch.replace('\\', "/"), "<scratch>");
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        let profile = profile.to_string_lossy().into_owned();
-        if !profile.is_empty() {
-            text = text
-                .replace(&profile, "<profile>")
-                .replace(&profile.replace('\\', "/"), "<profile>");
-        }
-    }
-    short(&text)
-}
-
-fn millis(since: Instant) -> u64 {
-    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn run_worker(
@@ -251,100 +222,14 @@ fn strip_one(
     Ok(())
 }
 
-#[cfg(windows)]
-fn peak_memory() -> (Option<u64>, Option<u64>) {
-    use windows_sys::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-    let size = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).unwrap_or(u32::MAX);
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size,
-        ..PROCESS_MEMORY_COUNTERS::default()
-    };
-    // SAFETY: `counters` is a writable PROCESS_MEMORY_COUNTERS whose `cb` holds its size, and the
-    // pseudo-handle returned by GetCurrentProcess is always valid for the calling process.
-    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
-    if ok == 0 {
-        (None, None)
-    } else {
-        (
-            Some(counters.PeakWorkingSetSize as u64),
-            Some(counters.PeakPagefileUsage as u64),
-        )
-    }
-}
-
-#[cfg(not(windows))]
-fn peak_memory() -> (Option<u64>, Option<u64>) {
-    (None, None)
-}
-
 // ------------------------------------------------------------------------------------------------
 // Driver
 // ------------------------------------------------------------------------------------------------
 
 struct Tools {
-    qpdf: PathBuf,
-    pdftoppm: PathBuf,
+    checkers: corpus::Tools,
     /// Strip is asked to anonymise comment authors (`--anonymise-comments`).
     anonymise: bool,
-}
-
-struct Ran {
-    code: Option<i32>,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
-}
-
-fn run(command: &mut Command, timeout: Duration) -> AnyResult<Ran> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut out = child.stdout.take().ok_or("no stdout pipe")?;
-    let mut err = child.stderr.take().ok_or("no stderr pipe")?;
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out.read_to_end(&mut buf);
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err.read_to_end(&mut buf);
-        buf
-    });
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
-        }
-        if started.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    };
-    let stdout = out_reader.join().map_err(|_| "stdout reader failed")?;
-    let stderr = err_reader.join().map_err(|_| "stderr reader failed")?;
-    Ok(Ran {
-        code: status.and_then(|s| s.code()),
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
-        timed_out: status.is_none(),
-    })
-}
-
-#[derive(Serialize, Clone)]
-struct PageCheck {
-    page: u64,
-    status: String,
-    differing_pixels: Option<u64>,
-    pixels: Option<u64>,
 }
 
 #[derive(Serialize, Clone)]
@@ -353,17 +238,11 @@ struct FileResult {
     bytes: u64,
     worker_status: String,
     worker: Option<WorkerReport>,
-    qpdf_out: Option<i32>,
-    qpdf_out_note: Option<String>,
-    pages_in: Option<u64>,
-    pages_out: Option<u64>,
+    #[serde(flatten)]
+    checks: CopyChecks,
     /// Stripped keys (with counts), a trailer `/Info` or, with `--anonymise-comments`, comment authors
     /// and dates still found in the output's qpdf JSON.
     leftover_keys: Option<Vec<String>>,
-    /// For an output whose `qpdf --check` exits 3: `inherited` when the original's check reports each of
-    /// its warnings at least as often, `new: ...` with the ones it does not, or why it could not be compared.
-    check_vs_original: Option<String>,
-    raster: Vec<PageCheck>,
     seconds: f64,
 }
 
@@ -373,114 +252,12 @@ impl FileResult {
     }
 }
 
-/// qpdf's first three message lines about `pdf`, with its path replaced by `label`.
-fn qpdf_note(ran: &Ran, pdf: &Path, label: &str) -> Option<String> {
-    let path = pdf.display().to_string();
-    let lines: Vec<String> = ran
-        .stderr
-        .lines()
-        .chain(ran.stdout.lines())
-        .filter(|line| line.contains("WARNING") || line.contains("error") || line.contains("qpdf:"))
-        .take(3)
-        .map(|line| line.replace(&path, label))
-        .collect();
-    (!lines.is_empty()).then(|| short(&lines.join(" | ")))
-}
-
-fn qpdf_check(tools: &Tools, pdf: &Path) -> (Option<i32>, Option<String>) {
-    match run(
-        Command::new(&tools.qpdf).arg("--check").arg(pdf),
-        TOOL_TIMEOUT,
-    ) {
-        Ok(ran) if ran.timed_out => (None, Some("qpdf timed out".to_owned())),
-        Ok(ran) => (ran.code, qpdf_note(&ran, pdf, "<output>")),
-        Err(e) => (None, Some(short(&e.to_string()))),
-    }
-}
-
-/// qpdf's warning and error lines about `pdf`, each with the file's path replaced and every run of digits
-/// replaced by `#` (qpdf renumbers objects and moves offsets when it writes), and how often each occurs.
-/// Written for this driver, apart from the engine's own comparison (`only_inherited_warnings`).
-fn check_kinds(ran: &Ran, pdf: &Path) -> BTreeMap<String, usize> {
-    let path = pdf.display().to_string();
-    let mut kinds = BTreeMap::new();
-    for line in ran.stderr.lines().chain(ran.stdout.lines()) {
-        let line = line.trim();
-        if !(line.starts_with("WARNING") || line.starts_with("ERROR")) {
-            continue;
-        }
-        let line = line
-            .replace(&path, "<file>")
-            .replace(&path.replace('\\', "/"), "<file>");
-        let mut kind = String::with_capacity(line.len());
-        let mut in_number = false;
-        for c in line.chars() {
-            if c.is_ascii_digit() {
-                if !in_number {
-                    kind.push('#');
-                }
-                in_number = true;
-            } else {
-                kind.push(c);
-                in_number = false;
-            }
-        }
-        bump(&mut kinds, kind);
-    }
-    kinds
-}
-
-/// Compares `qpdf --check` on a saved copy that has warnings with `qpdf --check` on its original: every
-/// warning of the copy must be reported for the original at least as often.
-fn compare_with_original(tools: &Tools, input: &Path, output: &Path, scratch: &Path) -> String {
-    let check = |pdf: &Path| {
-        run(
-            Command::new(&tools.qpdf).arg("--check").arg(pdf),
-            TOOL_TIMEOUT,
-        )
-    };
-    let (before, after) = match (check(input), check(output)) {
-        (Ok(before), Ok(after)) if !before.timed_out && !after.timed_out => (before, after),
-        _ => return "not-compared: qpdf did not finish".to_owned(),
-    };
-    if !matches!(before.code, Some(0 | 3)) || after.code != Some(3) {
-        return format!(
-            "not-compared: exits {:?} (original) and {:?} (copy)",
-            before.code, after.code
-        );
-    }
-    let original = check_kinds(&before, input);
-    let new: Vec<String> = check_kinds(&after, output)
-        .into_iter()
-        .filter(|(kind, count)| original.get(kind).is_none_or(|seen| count > seen))
-        .map(|(kind, count)| format!("{kind} x{count}"))
-        .collect();
-    if new.is_empty() {
-        "inherited".to_owned()
-    } else {
-        masked(&format!("new: {}", new.join(" | ")), scratch)
-    }
-}
-
-fn qpdf_pages(tools: &Tools, pdf: &Path) -> Option<u64> {
-    let ran = run(
-        Command::new(&tools.qpdf).arg("--show-npages").arg(pdf),
-        TOOL_TIMEOUT,
-    )
-    .ok()?;
-    // Exit 3 means the count was printed but qpdf also had warnings.
-    if !matches!(ran.code, Some(0 | 3)) {
-        return None;
-    }
-    ran.stdout.lines().next()?.trim().parse().ok()
-}
-
 /// The stripped keys (with how often each appears), a trailer `/Info` and, with `--anonymise-comments`,
 /// comment authors and dates ([`comment_leftovers`]) found in the output's qpdf JSON, read by qpdf rather
 /// than by the engine. `None` when qpdf could not read the output.
 fn leftover_keys(tools: &Tools, pdf: &Path) -> Option<Vec<String>> {
     let ran = run(
-        Command::new(&tools.qpdf)
+        Command::new(&tools.checkers.qpdf)
             .args([
                 "--json=2",
                 "--json-key=pages",
@@ -591,109 +368,16 @@ fn comment_leftovers(json: &serde_json::Value) -> (usize, usize) {
     found
 }
 
-/// Renders one page to a PPM file and returns its bytes, or `None` when pdftoppm fails.
-fn render(tools: &Tools, pdf: &Path, page: u64, prefix: &Path) -> Option<Vec<u8>> {
-    let page_text = page.to_string();
-    let ran = run(
-        Command::new(&tools.pdftoppm)
-            .args([
-                "-r",
-                RENDER_DPI,
-                "-f",
-                &page_text,
-                "-l",
-                &page_text,
-                "-singlefile",
-            ])
-            .arg(pdf)
-            .arg(prefix),
-        TOOL_TIMEOUT,
-    )
-    .ok()?;
-    let ppm = PathBuf::from(format!("{}.ppm", prefix.display()));
-    let data = if ran.code == Some(0) {
-        fs::read(&ppm).ok()
-    } else {
-        None
-    };
-    let _ = fs::remove_file(&ppm);
-    data
-}
-
-fn parse_ppm(data: &[u8]) -> Option<(usize, usize, &[u8])> {
-    if !data.starts_with(b"P6") {
-        return None;
-    }
-    let mut i = 2;
-    let mut numbers = [0usize; 3];
-    for number in &mut numbers {
-        while data.get(i).is_some_and(u8::is_ascii_whitespace) {
-            i += 1;
-        }
-        let start = i;
-        while data.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
-        *number = std::str::from_utf8(data.get(start..i)?)
-            .ok()?
-            .parse()
-            .ok()?;
-    }
-    let pixels = data.get(i + 1..)?;
-    let [width, height, max] = numbers;
-    if max != 255 || pixels.len() != width.checked_mul(height)?.checked_mul(3)? {
-        return None;
-    }
-    Some((width, height, pixels))
-}
-
-fn compare_page(
+fn check_file(
+    index: usize,
+    file: &Path,
+    corpus_dir: &Path,
+    work: &Path,
     tools: &Tools,
-    input: &Path,
-    output: &Path,
-    page: u64,
-    scratch: &Path,
-) -> PageCheck {
-    let a = render(tools, input, page, &scratch.join(format!("in_p{page}")));
-    let b = render(tools, output, page, &scratch.join(format!("out_p{page}")));
-    let mut check = PageCheck {
-        page,
-        status: String::new(),
-        differing_pixels: None,
-        pixels: None,
-    };
-    check.status = match (a, b) {
-        (None, None) => "render-failed-both".to_owned(),
-        (None, Some(_)) => "render-failed-input".to_owned(),
-        (Some(_), None) => "render-failed-output".to_owned(),
-        (Some(a), Some(b)) => match (parse_ppm(&a), parse_ppm(&b)) {
-            (Some((wa, ha, pa)), Some((wb, hb, pb))) if wa == wb && ha == hb => {
-                let differing = pa
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .zip(pb.as_chunks::<3>().0)
-                    .filter(|(x, y)| x != y)
-                    .count() as u64;
-                check.differing_pixels = Some(differing);
-                check.pixels = Some((wa * ha) as u64);
-                if differing == 0 {
-                    "identical".to_owned()
-                } else {
-                    "differs".to_owned()
-                }
-            }
-            (Some(_), Some(_)) => "size-differs".to_owned(),
-            _ => "unreadable-image".to_owned(),
-        },
-    };
-    check
-}
-
-fn check_file(index: usize, file: &Path, corpus: &Path, work: &Path, tools: &Tools) -> FileResult {
+) -> FileResult {
     let started = Instant::now();
     let relative = file
-        .strip_prefix(corpus)
+        .strip_prefix(corpus_dir)
         .unwrap_or(file)
         .to_string_lossy()
         .replace('\\', "/");
@@ -702,139 +386,33 @@ fn check_file(index: usize, file: &Path, corpus: &Path, work: &Path, tools: &Too
     let render_dir = work.join("render").join(format!("{index:05}"));
     let _ = fs::remove_file(&output);
 
+    let mut args = vec![
+        OsStr::new("--worker"),
+        file.as_os_str(),
+        output.as_os_str(),
+        tools.checkers.qpdf.as_os_str(),
+        scratch.as_os_str(),
+    ];
+    if tools.anonymise {
+        args.push(OsStr::new(ANONYMISE_FLAG));
+    }
+    let (worker_status, worker) =
+        corpus::run_worker_process::<WorkerReport>(&args, REPORT_PREFIX, &scratch);
     let mut result = FileResult {
         file: relative,
         bytes: fs::metadata(file).map(|m| m.len()).unwrap_or(0),
-        worker_status: String::new(),
-        worker: None,
-        qpdf_out: None,
-        qpdf_out_note: None,
-        pages_in: None,
-        pages_out: None,
+        worker_status,
+        worker,
+        checks: CopyChecks::default(),
         leftover_keys: None,
-        check_vs_original: None,
-        raster: Vec::new(),
         seconds: 0.0,
     };
-
-    let worker = match std::env::current_exe() {
-        Ok(exe) => run(
-            Command::new(exe)
-                .arg("--worker")
-                .arg(file)
-                .arg(&output)
-                .arg(&tools.qpdf)
-                .arg(&scratch)
-                .args(tools.anonymise.then_some(ANONYMISE_FLAG)),
-            WORKER_TIMEOUT,
-        )
-        .map_err(|e| e.to_string()),
-        Err(e) => Err(e.to_string()),
-    };
-    match worker {
-        Err(e) => result.worker_status = format!("spawn-failed: {}", short(&e)),
-        Ok(ran) if ran.timed_out => result.worker_status = "timeout".to_owned(),
-        Ok(ran) => {
-            let report = ran
-                .stdout
-                .lines()
-                .find_map(|l| l.strip_prefix(REPORT_PREFIX))
-                .and_then(|json| serde_json::from_str::<WorkerReport>(json).ok());
-            result.worker_status = match (&report, ran.code) {
-                (Some(_), Some(0)) => "ok".to_owned(),
-                (Some(_), code) => format!("reported-then-exit-{code:?}"),
-                // A panic message names its source file, which for a dependency is under the user
-                // profile (Cargo's registry).
-                (None, code) => format!(
-                    "crash-exit-{code:?}: {}",
-                    masked(ran.stderr.trim(), &scratch)
-                ),
-            };
-            result.worker = report;
-        }
-    }
-
     if result.saved() && output.is_file() {
-        let (code, note) = qpdf_check(tools, &output);
-        result.qpdf_out = code;
-        result.qpdf_out_note = note;
-        result.pages_in = qpdf_pages(tools, file);
-        result.pages_out = qpdf_pages(tools, &output);
+        result.checks = corpus::check_copy(&tools.checkers, file, &output, &scratch, &render_dir);
         result.leftover_keys = leftover_keys(tools, &output);
-        let _ = fs::create_dir_all(&render_dir);
-        let mut sample = BTreeSet::from([1]);
-        if let Some(n) = result.pages_in.filter(|&n| n > 0) {
-            if result.qpdf_out == Some(3) {
-                // A copy saved with check warnings: every page, up to a limit.
-                sample.extend(1..=n.min(MAX_PAGES_RENDERED));
-            } else {
-                sample.insert(n.min(2));
-                sample.insert(n);
-            }
-        }
-        if result.qpdf_out == Some(3) {
-            result.check_vs_original = Some(compare_with_original(tools, file, &output, &scratch));
-        }
-        for page in sample {
-            result
-                .raster
-                .push(compare_page(tools, file, &output, page, &render_dir));
-        }
-        let _ = fs::remove_dir_all(&render_dir);
     }
     result.seconds = started.elapsed().as_secs_f64();
     result
-}
-
-fn collect_pdfs(dir: &Path, found: &mut Vec<PathBuf>) -> AnyResult<()> {
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect_pdfs(&path, found)?;
-        } else if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-        {
-            found.push(path);
-        }
-    }
-    Ok(())
-}
-
-/// `file` → the spike's `save` outcome, from a `pdf_corpus_spike` results file.
-fn read_baseline(path: &Path) -> AnyResult<BTreeMap<String, String>> {
-    let mut saves = BTreeMap::new();
-    for line in fs::read_to_string(path)?.lines() {
-        let value: serde_json::Value = serde_json::from_str(line)?;
-        if let Some(file) = value["file"].as_str() {
-            let save = value["worker"]["save"].as_str().unwrap_or("no-report");
-            saves.insert(file.to_owned(), save.to_owned());
-        }
-    }
-    Ok(saves)
-}
-
-fn tool_version(exe: &Path, flag: &str) -> String {
-    run(Command::new(exe).arg(flag), TOOL_TIMEOUT).map_or_else(
-        |_| "unknown".to_owned(),
-        |ran| {
-            format!("{}{}", ran.stdout, ran.stderr)
-                .lines()
-                .next()
-                .unwrap_or("unknown")
-                .trim()
-                .to_owned()
-        },
-    )
-}
-
-fn megabytes(bytes: u64) -> f64 {
-    bytes as f64 / (1024.0 * 1024.0)
-}
-
-/// Adds one to `key`'s count.
-fn bump(counts: &mut BTreeMap<String, usize>, key: impl Into<String>) {
-    *counts.entry(key.into()).or_default() += 1;
 }
 
 fn summarise(
@@ -842,19 +420,14 @@ fn summarise(
     tools: &Tools,
     baseline: Option<&BTreeMap<String, String>>,
 ) -> String {
-    let mut out = String::new();
-    let mut line = |text: String| {
-        out.push_str(&text);
-        out.push('\n');
-    };
+    let mut s = Summary::default();
     let total = results.len();
-    line(format!(
-        "PDF engine Strip over {total} files (qpdf: {}; pdftoppm: {}; pages rendered at {RENDER_DPI} dpi)",
-        tool_version(&tools.qpdf, "--version"),
-        tool_version(&tools.pdftoppm, "-v"),
+    s.line(format!(
+        "PDF engine Strip over {total} files ({}; pages rendered at {RENDER_DPI} dpi)",
+        tools.checkers.versions()
     ));
     if tools.anonymise {
-        line("Comment authors anonymised (--anonymise-comments)".to_owned());
+        s.line("Comment authors anonymised (--anonymise-comments)");
     }
 
     let mut workers = BTreeMap::new();
@@ -879,19 +452,13 @@ fn summarise(
             );
         }
     }
-    line(String::new());
-    line("Worker processes:".to_owned());
-    for (status, n) in &workers {
-        line(format!("  {n:4}  {status}"));
-    }
-    line("Inspection:".to_owned());
-    for (outcome, n) in &inspected {
-        line(format!("  {n:4}  {outcome}"));
-    }
-    line("Strip:".to_owned());
-    for (outcome, n) in &stripped {
-        line(format!("  {n:4}  {outcome}"));
-    }
+    s.blank();
+    s.line("Worker processes:");
+    s.counts(&workers);
+    s.line("Inspection:");
+    s.counts(&inspected);
+    s.line("Strip:");
+    s.counts(&stripped);
 
     // What the inspection found, over the files it read.
     let counts: Vec<&InspectCounts> = results
@@ -900,8 +467,8 @@ fn summarise(
         .collect();
     let files_with =
         |test: &dyn Fn(&InspectCounts) -> bool| counts.iter().filter(|c| test(c)).count();
-    line(String::new());
-    line(format!(
+    s.blank();
+    s.line(format!(
         "Inspected files ({}), how many carry:",
         counts.len()
     ));
@@ -930,190 +497,76 @@ fn summarise(
         ("a PDF/A output intent", files_with(&|c| c.pdfa)),
         ("unused objects", files_with(&|c| c.unused_objects > 0)),
     ] {
-        line(format!("  {n:4}  {label}"));
+        s.line(format!("  {n:4}  {label}"));
     }
     let unused: usize = counts.iter().map(|c| c.unused_objects).sum();
-    line(format!("        ({unused} unused objects in all)"));
+    s.line(format!("        ({unused} unused objects in all)"));
 
     // Independent checks of every saved output.
     let saved: Vec<&FileResult> = results.iter().filter(|r| r.saved()).collect();
-    line(String::new());
-    line(format!("Saved outputs ({}):", saved.len()));
-    let mut check_codes = BTreeMap::new();
-    for r in &saved {
-        bump(
-            &mut check_codes,
-            format!("qpdf --check exit {:?}", r.qpdf_out),
-        );
-    }
-    for (code, n) in &check_codes {
-        line(format!("  {n:4}  {code}"));
-    }
-    // Copies with check warnings, compared here with `qpdf --check` on their originals.
-    let warned: Vec<&&FileResult> = saved.iter().filter(|r| r.qpdf_out == Some(3)).collect();
-    let inherited = warned
+    let copies: Vec<SavedCopy> = saved
         .iter()
-        .filter(|r| r.check_vs_original.as_deref() == Some("inherited"))
-        .count();
-    let not_inherited: Vec<String> = warned
-        .iter()
-        .filter(|r| r.check_vs_original.as_deref() != Some("inherited"))
-        .map(|r| format!("{}: {:?}", r.file, r.check_vs_original))
+        .map(|r| SavedCopy {
+            file: &r.file,
+            checks: &r.checks,
+            damage_note: r.worker.as_ref().is_some_and(|w| w.damage_note),
+        })
         .collect();
-    line(format!(
-        "  {inherited:4}  of the copies with check warnings: qpdf --check on the original reports each of them at least as often (compared here, file names and numbers set aside)"
-    ));
-    line(format!(
-        "  {:4}  of the copies with check warnings: a warning the original's check does not report as often, or not compared",
-        not_inherited.len()
-    ));
-    let noted = |note: bool, clean: bool| {
-        saved
-            .iter()
-            .filter(|r| {
-                r.worker.as_ref().is_some_and(|w| w.damage_note == note)
-                    && (r.qpdf_out == Some(0)) == clean
-            })
-            .count()
-    };
-    line(format!(
-        "  {:4}  outcomes that say content was already damaged ({} of them with a clean check); {} copies with check warnings and no such note",
-        noted(true, false) + noted(true, true),
-        noted(true, true),
-        noted(false, false)
-    ));
-    let page_mismatch: Vec<&str> = saved
-        .iter()
-        .filter(|r| r.pages_in.is_none() || r.pages_in != r.pages_out)
-        .map(|r| r.file.as_str())
-        .collect();
-    line(format!(
-        "  {:4}  page count differs from the input, or could not be read",
-        page_mismatch.len()
-    ));
+    s.blank();
+    s.line(format!("Saved outputs ({}):", saved.len()));
+    let (not_inherited, page_mismatch) = corpus::check_lines(&mut s, &copies);
     let leftovers: Vec<String> = saved
         .iter()
         .filter(|r| r.leftover_keys.as_ref().is_none_or(|keys| !keys.is_empty()))
         .map(|r| format!("{} ({:?})", r.file, r.leftover_keys))
         .collect();
-    line(format!(
+    s.line(format!(
         "  {:4}  output still has a stripped key, a trailer /Info or (with --anonymise-comments) a comment author or date, or qpdf could not read it",
         leftovers.len()
     ));
-    let mut pages = BTreeMap::new();
-    let mut differing = Vec::new();
-    for r in &saved {
-        for check in &r.raster {
-            bump(&mut pages, check.status.clone());
-            if check.status != "identical" {
-                differing.push(format!(
-                    "{} page {}: {} ({:?} of {:?} pixels)",
-                    r.file, check.page, check.status, check.differing_pixels, check.pixels
-                ));
-            }
-        }
-    }
-    let sampled: usize = pages.values().sum();
-    line(format!(
-        "  Rendered pages compared: {sampled} (pages 1, 2 and last; every page, up to {MAX_PAGES_RENDERED}, of the copies with check warnings)"
-    ));
-    for (status, n) in &pages {
-        line(format!("  {n:4}  {status}"));
-    }
+    let differing = corpus::raster_lines(&mut s, &copies);
     let private_left = results
         .iter()
         .filter(|r| r.worker.as_ref().is_some_and(|w| w.private_left > 0))
         .count();
-    line(format!(
+    s.line(format!(
         "  {private_left:4}  files left something in the engine's private folder"
     ));
 
     // Time and memory of the engine itself.
-    line(String::new());
-    let peak = results
+    s.blank();
+    let timings: Vec<Timing> = results
         .iter()
-        .filter_map(|r| Some((r.worker.as_ref()?.peak_working_set?, r)))
-        .max_by_key(|(peak, _)| *peak);
-    if let Some((peak, r)) = peak {
-        line(format!(
-            "Engine peak working set: {:.1} MB (for a {:.1} MB file)",
-            megabytes(peak),
-            megabytes(r.bytes)
-        ));
-    }
-    let slowest = results
-        .iter()
-        .filter_map(|r| {
-            let w = r.worker.as_ref()?;
-            Some((w.inspect_ms + w.strip_ms, r))
+        .map(|r| Timing {
+            bytes: r.bytes,
+            peak: r.worker.as_ref().and_then(|w| w.peak_working_set),
+            millis: r.worker.as_ref().map(|w| w.inspect_ms + w.strip_ms),
+            seconds: r.seconds,
         })
-        .max_by_key(|(ms, _)| *ms);
-    if let Some((ms, r)) = slowest {
-        line(format!(
-            "Slowest file: {:.1} s to inspect and strip (a {:.1} MB file)",
-            ms as f64 / 1000.0,
-            megabytes(r.bytes)
-        ));
-    }
-    let seconds: f64 = results.iter().map(|r| r.seconds).sum();
-    line(format!(
-        "Total time over all files (incl. checks): {seconds:.0} s"
-    ));
+        .collect();
+    corpus::time_lines(&mut s, &timings, "to inspect and strip");
 
     if let Some(baseline) = baseline {
-        line(String::new());
-        let mut refused = BTreeMap::new();
-        let mut examples: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-        let mut both = 0;
-        let mut only_engine = Vec::new();
-        for r in results {
-            let plain = baseline.get(&r.file).map(String::as_str);
-            match (plain == Some("ok"), r.saved()) {
-                (true, true) => both += 1,
-                (true, false) => {
-                    let reason = r.worker.as_ref().map_or_else(
+        let outcomes: Vec<Outcome> = results
+            .iter()
+            .map(|r| Outcome {
+                file: &r.file,
+                refused: (!r.saved()).then(|| {
+                    r.worker.as_ref().map_or_else(
                         || r.worker_status.clone(),
                         |w| match &w.strip_message {
                             Some(message) => format!("{}: {message}", w.strip),
                             None => w.strip.clone(),
                         },
-                    );
-                    bump(&mut refused, reason.clone());
-                    examples.entry(reason).or_default().push(&r.file);
-                }
-                (false, true) => only_engine.push(r.file.as_str()),
-                (false, false) => {}
-            }
-        }
-        line(format!(
-            "Against the plain qpdf run: {both} saved by both; {} saved by plain qpdf but refused by the engine; {} saved only by the engine",
-            refused.values().sum::<usize>(),
-            only_engine.len()
-        ));
-        for (reason, n) in &refused {
-            line(format!("  {n:4}  {reason}"));
-            let files = &examples[reason];
-            let listed: Vec<&str> = files.iter().take(12).copied().collect();
-            line(format!(
-                "        {}{}",
-                listed.join(", "),
-                if files.len() > listed.len() {
-                    format!(", and {} more", files.len() - listed.len())
-                } else {
-                    String::new()
-                }
-            ));
-        }
-        for file in only_engine {
-            line(format!("  saved only by the engine: {file}"));
-        }
+                    )
+                }),
+            })
+            .collect();
+        corpus::baseline_lines(&mut s, baseline, &outcomes);
     }
 
-    for (title, list) in [
-        (
-            "Page count differs",
-            page_mismatch.iter().map(|f| (*f).to_owned()).collect(),
-        ),
+    s.lists(vec![
+        ("Page count differs", page_mismatch),
         (
             "Leftovers (stripped keys, trailer /Info, comment authors or dates)",
             leftovers,
@@ -1123,24 +576,8 @@ fn summarise(
             not_inherited,
         ),
         ("Pages that are not identical", differing),
-    ] {
-        let list: Vec<String> = list;
-        if !list.is_empty() {
-            line(String::new());
-            line(format!("{title}:"));
-            for item in list {
-                line(format!("  {item}"));
-            }
-        }
-    }
-    out
-}
-
-fn arg_value(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .cloned()
+    ]);
+    s.into_text()
 }
 
 fn main() -> AnyResult<()> {
@@ -1152,31 +589,29 @@ fn main() -> AnyResult<()> {
         let scratch = PathBuf::from(args.get(5).ok_or("missing scratch folder")?);
         let anonymise = args.get(6).map(String::as_str) == Some(ANONYMISE_FLAG);
         let mut report = run_worker(&input, &output, &qpdf, &scratch, anonymise);
-        (report.peak_working_set, report.peak_private) = peak_memory();
+        (report.peak_working_set, report.peak_private) = corpus::peak_memory();
         println!("{REPORT_PREFIX}{}", serde_json::to_string(&report)?);
         return Ok(());
     }
 
     let usage = "usage: pdf_strip_corpus <corpus-dir> <work-dir> --qpdf <exe> --pdftoppm <exe> [--jobs N] [--baseline <results.jsonl>] [--anonymise-comments]";
-    let corpus = PathBuf::from(args.get(1).ok_or(usage)?);
+    let corpus_dir = PathBuf::from(args.get(1).ok_or(usage)?);
     let work = PathBuf::from(args.get(2).ok_or(usage)?);
-    // The worker processes run in other folders, so tool paths are made absolute here.
     let tools = Arc::new(Tools {
-        qpdf: std::path::absolute(arg_value(&args, "--qpdf").ok_or(usage)?)?,
-        pdftoppm: std::path::absolute(arg_value(&args, "--pdftoppm").ok_or(usage)?)?,
+        checkers: corpus::Tools::from_args(&args, usage)?,
         anonymise: args.iter().any(|a| a == ANONYMISE_FLAG),
     });
-    let jobs: usize = arg_value(&args, "--jobs")
+    let jobs: usize = corpus::arg_value(&args, "--jobs")
         .and_then(|j| j.parse().ok())
         .unwrap_or(6)
         .max(1);
-    let baseline = match arg_value(&args, "--baseline") {
-        Some(path) => Some(read_baseline(Path::new(&path))?),
+    let baseline = match corpus::arg_value(&args, "--baseline") {
+        Some(path) => Some(corpus::read_baseline(Path::new(&path))?),
         None => None,
     };
 
     let mut files = Vec::new();
-    collect_pdfs(&corpus, &mut files)?;
+    corpus::collect_pdfs(&corpus_dir, &mut files)?;
     files.sort();
     for dir in ["out", "scratch", "render"] {
         fs::create_dir_all(work.join(dir))?;
@@ -1184,38 +619,13 @@ fn main() -> AnyResult<()> {
     let work = std::path::absolute(&work)?;
     eprintln!("{} PDF files, {jobs} at a time", files.len());
 
-    let queue: Arc<Mutex<VecDeque<(usize, PathBuf)>>> =
-        Arc::new(Mutex::new(files.into_iter().enumerate().collect()));
-    let results: Arc<Mutex<Vec<FileResult>>> = Arc::new(Mutex::new(Vec::new()));
-    let mut handles = Vec::new();
-    for _ in 0..jobs {
-        let queue = Arc::clone(&queue);
-        let results = Arc::clone(&results);
+    let mut results = {
         let tools = Arc::clone(&tools);
-        let corpus = corpus.clone();
         let work = work.clone();
-        handles.push(std::thread::spawn(move || {
-            loop {
-                let next = match queue.lock() {
-                    Ok(mut q) => q.pop_front(),
-                    Err(_) => None,
-                };
-                let Some((index, file)) = next else { break };
-                let result = check_file(index, &file, &corpus, &work, &tools);
-                if let Ok(mut all) = results.lock() {
-                    all.push(result);
-                    if all.len() % 25 == 0 {
-                        eprintln!("{} done", all.len());
-                    }
-                }
-            }
-        }));
-    }
-    for handle in handles {
-        handle.join().map_err(|_| "a worker thread failed")?;
-    }
-
-    let mut results = results.lock().map_err(|_| "results lock poisoned")?.clone();
+        corpus::run_all(files, jobs, move |index, file| {
+            check_file(index, file, &corpus_dir, &work, &tools)
+        })?
+    };
     results.sort_by(|a, b| a.file.cmp(&b.file));
     let mut jsonl = String::new();
     for r in &results {
