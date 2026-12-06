@@ -36,6 +36,25 @@ type Fields = Record<TextField | DateField, FieldState>;
 const MAX_VALUE_CHARS = 4096;
 
 /**
+ * Characters as Rust counts them (code points). `length`, and an input's maxLength, count UTF-16 units, in
+ * which an emoji is two; maxLength would also cut a long paste short without saying so.
+ */
+function characterCount(text: string): number {
+  return Array.from(text).length;
+}
+
+/**
+ * A date the form can send: what a datetime-local input gives (without seconds when they are zero), for a
+ * year from 1 to 9999, the range Rust accepts. The input itself lets longer years through.
+ */
+const DATE_VALUE = /^(\d{4})-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/;
+
+function dateInRange(value: string): boolean {
+  const year = DATE_VALUE.exec(value)?.[1];
+  return year !== undefined && Number(year) >= 1;
+}
+
+/**
  * The value a "Change" box starts with: the current text, when the report holds all of it and it has no
  * hidden characters (an invisible or reordering character would be copied into the box unseen).
  */
@@ -107,7 +126,6 @@ function FieldRow({ label, state, onChange, disabled, kind }: FieldRowProps) {
             className={`${controlClass} selectable min-w-0`}
             aria-label={`New ${label.toLowerCase()}`}
             value={state.value}
-            maxLength={MAX_VALUE_CHARS}
             autoComplete="off"
             disabled={disabled}
             onChange={(event) => onChange({ ...state, value: event.target.value })}
@@ -140,7 +158,7 @@ interface EditFormProps {
   onEdit: (changes: EditChanges) => void;
 }
 
-/** Edit (PLAN §5.2). Mount it anew for each inspection (key it by the revision), so it starts from the report. */
+/** Edit (PLAN §5.2). Mount it anew for each reading of the file (key it by the reading's key), so it starts from the report. */
 export function EditForm({ report, busy, canSave, onEdit }: EditFormProps) {
   const [fields, setFields] = useState<Fields>(() => initialFields(report));
   const [removeOtherEntries, setRemoveOtherEntries] = useState(false);
@@ -148,7 +166,10 @@ export function EditForm({ report, busy, canSave, onEdit }: EditFormProps) {
 
   const update = (field: TextField | DateField) => (state: FieldState) => setFields((current) => ({ ...current, [field]: state }));
   const changesSomething = removeOtherEntries || newDocumentId || Object.values(fields).some((state) => state.op !== "leave");
-  const dateMissing = DATE_FIELDS.some(({ field }) => fields[field].op === "set" && fields[field].value === "");
+  const datesSet = DATE_FIELDS.map(({ field }) => fields[field]).filter((state) => state.op === "set");
+  const dateMissing = datesSet.some((state) => state.value === "");
+  const dateOutOfRange = datesSet.some((state) => state.value !== "" && !dateInRange(state.value));
+  const tooLong = TEXT_FIELDS.filter(({ field }) => fields[field].op === "set" && characterCount(fields[field].value) > MAX_VALUE_CHARS);
 
   const submit = () =>
     onEdit({
@@ -169,9 +190,15 @@ export function EditForm({ report, busy, canSave, onEdit }: EditFormProps) {
       <div className="space-y-1">
         <h3 className="text-sm font-semibold">Edit document information</h3>
         <p className="text-sm text-muted-foreground">
-          Changes the fields below and keeps the file&apos;s XMP metadata in step with them. A field set to an empty value is
-          removed. Dates are saved without a time zone.
+          Changes the fields below. A field set to an empty value is removed. Dates are saved without a time zone.
         </p>
+        {report.hasXmp ? (
+          <p className="text-sm text-muted-foreground">
+            This file also has XMP metadata. It is replaced by a short version that holds only these fields (and the
+            file&apos;s PDF/A claim, if it makes one). Everything else in it, such as editing history, document IDs, rights
+            statements and an accessibility (PDF/UA) mark, is removed.
+          </p>
+        ) : null}
       </div>
       <div className="space-y-2">
         {TEXT_FIELDS.map(({ field, label }) => (
@@ -198,7 +225,16 @@ export function EditForm({ report, busy, canSave, onEdit }: EditFormProps) {
         </label>
       ) : null}
       {dateMissing ? <p className="text-xs text-warning">Choose a date and time for each date you change.</p> : null}
-      <Button onClick={submit} disabled={busy || !canSave || !changesSomething || dateMissing}>
+      {dateOutOfRange ? <p className="text-xs text-warning">Choose dates between the years 1 and 9999.</p> : null}
+      {tooLong.map(({ field, label }) => (
+        <p key={field} className="text-xs text-warning">
+          {label} is too long: it may have at most 4,096 characters.
+        </p>
+      ))}
+      <Button
+        onClick={submit}
+        disabled={busy || !canSave || !changesSomething || dateMissing || dateOutOfRange || tooLong.length > 0}
+      >
         <Save /> Save the changes
       </Button>
     </section>

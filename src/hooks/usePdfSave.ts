@@ -7,7 +7,8 @@ export type SaveStatus =
   | { state: "saving" }
   | { state: "saved"; result: SaveResult }
   | { state: "cancelled" }
-  | { state: "failed"; code: string | null; message: string };
+  /** `context` is what the refused save was started with (see usePdfSave). */
+  | { state: "failed"; code: string | null; message: string; context: string };
 
 /** What the user agreed to after MetaForge refused and asked. */
 export interface Confirmations {
@@ -34,15 +35,19 @@ export type SaveRunner = (confirmations: Confirmations) => Promise<SaveResult | 
 /**
  * Runs one save at a time. Every new save starts without confirmations; confirm() answers the refusal of
  * the last one and runs it again, so each confirmation covers only the save it was given for.
+ *
+ * Answering repeats the refused save exactly as it was started, so a save is started with a `context`: a
+ * token for everything on screen it was started with. The caller offers an answer only while its context
+ * is still the refused save's, and confirm() checks it again.
  * onBusyChange hears when a save starts and when it has finished, whatever its result.
  */
 export function usePdfSave(onSaved: (result: SaveResult) => void, onBusyChange: (busy: boolean) => void) {
   const [status, setStatus] = useState<SaveStatus>({ state: "idle" });
-  const last = useRef<{ runner: SaveRunner; confirmations: Confirmations } | null>(null);
+  const last = useRef<{ runner: SaveRunner; confirmations: Confirmations; context: string } | null>(null);
 
   const run = useCallback(
-    (runner: SaveRunner, confirmations: Confirmations) => {
-      last.current = { runner, confirmations };
+    (runner: SaveRunner, confirmations: Confirmations, context: string) => {
+      last.current = { runner, confirmations, context };
       setStatus({ state: "saving" });
       onBusyChange(true);
       runner(confirmations)
@@ -54,18 +59,20 @@ export function usePdfSave(onSaved: (result: SaveResult) => void, onBusyChange: 
           setStatus({ state: "saved", result });
           onSaved(result);
         })
-        .catch((cause: unknown) => setStatus({ state: "failed", code: errorCode(cause), message: errorMessage(cause) }))
+        .catch((cause: unknown) =>
+          setStatus({ state: "failed", code: errorCode(cause), message: errorMessage(cause), context }),
+        )
         .finally(() => onBusyChange(false));
     },
     [onSaved, onBusyChange],
   );
 
-  const save = useCallback((runner: SaveRunner) => run(runner, NONE), [run]);
+  const save = useCallback((runner: SaveRunner, context: string) => run(runner, NONE, context), [run]);
 
   const confirm = useCallback(
-    (answer: keyof Confirmations) => {
+    (answer: keyof Confirmations, context: string) => {
       const previous = last.current;
-      if (previous) run(previous.runner, { ...previous.confirmations, [answer]: true });
+      if (previous?.context === context) run(previous.runner, { ...previous.confirmations, [answer]: true }, context);
     },
     [run],
   );
