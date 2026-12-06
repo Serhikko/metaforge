@@ -26,6 +26,7 @@ getrandom = "0.4.3"
 dunce = "1.0.5"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 quick-xml = { version = "=0.42.0", default-features = false }
+aho-corasick = "1.1.5"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

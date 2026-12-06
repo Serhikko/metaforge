@@ -11,7 +11,9 @@
 //! of the pages it reads, and warns when it cannot decode a stream or read a profile. Those streams are
 //! not metadata, and the save copies them unchanged, so such a warning about the copy is accepted when
 //! ExifTool gives it about the original just as often ([`read`]), as qpdf's warnings about damage the
-//! original already had are.
+//! original already had are. ExifTool then reads the original too, in a second run with the same deadline
+//! and limits; when that run fails, whatever the reason, the copy's warnings cannot be shown to be the
+//! original's, and the copy is refused ([`AppError::VerificationFailed`]).
 //!
 //! ExifTool reads the document information (`/Info`), the catalog's XMP packet, and the XMP packets and
 //! application data of the pages and page-tree nodes directly under the root of the page tree. It names each
@@ -160,7 +162,8 @@ impl Reading {
 /// The start of each warning ExifTool gives about stream data the save copies unchanged and that check 6
 /// does not rely on: a stream it cannot decode (`Image::ExifTool::PDF::DecodeStream`), and a colour
 /// profile it cannot read (`Image::ExifTool::ICC_Profile`, and the PDF reader's message when that fails).
-const COPIED_DATA_WARNINGS: [&str; 14] = [
+/// One more such warning names a tag of the profile ([`about_profile_text`]).
+const COPIED_DATA_WARNINGS: [&str; 15] = [
     "Unsupported Filter ",
     "FlateDecode Predictor ",
     "Error inflating stream",
@@ -175,12 +178,14 @@ const COPIED_DATA_WARNINGS: [&str; 14] = [
     "Bad ICC_Profile table ",
     "Invalid ICC ",
     "Truncated ICC meta dictionary",
+    "Corrupted ICC meta dictionary",
 ];
 
 /// Reads the written copy `copy` with ExifTool and judges the reading ([`judge`]). A warning that is not
 /// minor refuses the copy, unless it is about stream data the save copies unchanged
 /// ([`COPIED_DATA_WARNINGS`]) and ExifTool gives it about the original (`original`, the private copy the
-/// save started from) at least as often.
+/// save started from) at least as often. A failure of that second run, whatever its reason, refuses the
+/// copy as [`AppError::VerificationFailed`]: its warnings cannot be shown to be the original's.
 pub(super) fn read(
     qpdf: &Qpdf,
     copy: &PrivateTempFile,
@@ -204,13 +209,26 @@ pub(super) fn read(
     Ok(reading)
 }
 
-/// Whether every warning is about stream data the save copies unchanged ([`COPIED_DATA_WARNINGS`]).
+/// Whether every warning is about stream data the save copies unchanged ([`COPIED_DATA_WARNINGS`],
+/// [`about_profile_text`]).
 fn about_copied_data(warnings: &BTreeMap<String, usize>) -> bool {
     warnings.keys().all(|text| {
         COPIED_DATA_WARNINGS
             .iter()
             .any(|start| text.starts_with(start))
+            || about_profile_text(text)
     })
+}
+
+/// Whether `text` is the warning ExifTool gives about a text tag of a colour profile that holds fewer
+/// translations than it says it has: `Corrupted <tag> data`, with the tag named as in ExifTool's table of
+/// profile tags, whose names are letters and digits only. No other warning of the readers a PDF goes
+/// through has that form; the one about Brotli-compressed data in content credentials
+/// (`Corrupted Brotli '<type>' data`) does not.
+fn about_profile_text(text: &str) -> bool {
+    text.strip_prefix("Corrupted ")
+        .and_then(|rest| rest.strip_suffix(" data"))
+        .is_some_and(|tag| !tag.is_empty() && tag.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
 /// Whether the original gives every warning about the copy at least as often.
@@ -841,6 +859,30 @@ mod tests {
             r#"[{"File:ID-FileType:FileType":"PDF","ExifTool:ID-Warning:Warning":"Error reading Info object"}]"#,
         );
         assert!(!about_copied_data(&warnings(&warned)));
+    }
+
+    #[test]
+    fn knows_the_warnings_about_colour_profiles_by_their_wording() {
+        let only = |text: &str| BTreeMap::from([(text.to_owned(), 1)]);
+        for text in [
+            "Corrupted ProfileDescription data",
+            "Corrupted DeviceModelDesc data",
+            "Corrupted ICC meta dictionary",
+            "Truncated ICC meta dictionary",
+            "Invalid ICC meta record size",
+        ] {
+            assert!(about_copied_data(&only(text)), "{text}");
+        }
+        // Content credentials are metadata, and their warning names no profile tag.
+        for text in [
+            "Corrupted Brotli 'jumd' data",
+            "Corrupted Ricoh RMETA data",
+            "Corrupted  data",
+            "Corrupted data",
+            "Corrupted ProfileDescription data in XMP",
+        ] {
+            assert!(!about_copied_data(&only(text)), "{text}");
+        }
     }
 
     #[test]

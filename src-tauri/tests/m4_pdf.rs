@@ -2523,6 +2523,38 @@ fn profile_pdf(name: &str, profile: &str) -> Vec<u8> {
     build_pdf("1.7", &objects, "/Root 1 0 R /Info 6 0 R")
 }
 
+/// Big-endian 32-bit numbers, as ICC profiles store them.
+fn be32(numbers: &[u32]) -> Vec<u8> {
+    numbers
+        .iter()
+        .flat_map(|number| number.to_be_bytes())
+        .collect()
+}
+
+/// The stream of an RGB colour space whose ICC profile has one tag, `signature`, holding `data`: a header
+/// and tag table ExifTool reads, then the tag's data at offset 256. The stream has no filter, because
+/// ExifTool 13.64 reads an `/ASCIIHexDecode` stream as empty (it deletes the hex digits rather than
+/// keeping them), so every byte of the profile is kept below 128 for the text the PDF is built from.
+fn icc_stream(signature: &[u8; 4], data: &[u8]) -> String {
+    const START: u32 = 256;
+    let length = u32::try_from(data.len()).unwrap();
+    assert!(length < 128, "the profile's size must stay in ASCII bytes");
+    let mut profile = vec![0; 128];
+    profile[..4].copy_from_slice(&(START + length).to_be_bytes());
+    profile[8..12].copy_from_slice(&[4, 0x30, 0, 0]);
+    profile[12..16].copy_from_slice(b"mntr");
+    profile[16..20].copy_from_slice(b"RGB ");
+    profile[20..24].copy_from_slice(b"XYZ ");
+    profile[36..40].copy_from_slice(b"acsp");
+    profile.extend_from_slice(&be32(&[1]));
+    profile.extend_from_slice(signature);
+    profile.extend_from_slice(&be32(&[START, length]));
+    profile.resize(usize::try_from(START).unwrap(), 0);
+    profile.extend_from_slice(data);
+    let text = String::from_utf8(profile).expect("every byte of the profile is ASCII");
+    stream("/N 3", &text)
+}
+
 #[test]
 fn colour_profiles_exiftool_cannot_read_do_not_stop_a_save() {
     let Some(scratch) = Scratch::new("profiles") else {
@@ -2530,7 +2562,18 @@ fn colour_profiles_exiftool_cannot_read_do_not_stop_a_save() {
     };
     // ExifTool warns about each of these profiles, in the original as in the copy, which keeps the
     // stream's bytes: data that is not a profile at all, a profile compressed in a way ExifTool cannot
-    // undo, and compressed data that is damaged (which qpdf's check reports for the original too).
+    // undo, compressed data that is damaged (which qpdf's check reports for the original too), a text tag
+    // that says it holds two translations but has room for one, and a metadata dictionary whose entry
+    // points into its own table.
+    let short_text = [
+        b"mluc\0\0\0\0".as_slice(),
+        &be32(&[2, 12]),
+        b"enUS",
+        &be32(&[8, 28]),
+        &[0, b'T', 0, b'e', 0, b's', 0, b't'],
+    ]
+    .concat();
+    let bad_dictionary = [b"dict\0\0\0\0".as_slice(), &be32(&[1, 16, 1, 4, 1, 4])].concat();
     let cases = [
         (
             "not-a-profile.pdf",
@@ -2549,6 +2592,16 @@ fn colour_profiles_exiftool_cannot_read_do_not_stop_a_save() {
                 &stream("/N 3 /Filter /FlateDecode", "not compressed"),
             ),
             false,
+        ),
+        (
+            "short-text.pdf",
+            profile_pdf("Cs1", &icc_stream(b"desc", &short_text)),
+            true,
+        ),
+        (
+            "bad-dictionary.pdf",
+            profile_pdf("DefaultRGB", &icc_stream(b"meta", &bad_dictionary)),
+            true,
         ),
     ];
     for (name, original, sound) in cases {

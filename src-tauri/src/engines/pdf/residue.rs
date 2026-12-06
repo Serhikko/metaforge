@@ -17,9 +17,11 @@
 //! Values are compared ignoring case, runs of white space, invisible characters (soft hyphens,
 //! zero-width spaces, byte-order marks) and the form of apostrophes, as whole words. Scripts written
 //! without spaces between words are compared without word boundaries: Thai, Lao, Tibetan, Myanmar, Khmer
-//! and the Tai scripts, Chinese, Japanese, Yi, and Korean, whose particles are written joined to the word
-//! before them. A value shorter than three characters (two in those scripts) or without a letter is not
-//! searched for: it would match almost anywhere.
+//! and the Tai scripts, Javanese, Balinese and Buginese, Chinese, Japanese, Yi, Tangut, Khitan and
+//! Nushu, and Korean, whose particles are written joined to the word before them. Fullwidth Latin
+//! letters and digits, though written among them, separate words as Latin does. A value shorter than
+//! three characters (two in those scripts) or without a letter is not searched for: it would match
+//! almost anywhere.
 //!
 //! Where a value is found decides what happens (the project owner's decision):
 //!
@@ -33,10 +35,13 @@
 //!   with one note per field naming the places (the other document information entries share one, and
 //!   so do comment authors); the value itself is never repeated.
 //!
-//! The search has limits, so that a crafted file cannot keep a save busy for long. A copy is refused
-//! ([`AppError::ArchiveLimitExceeded`]) when its streams need more than [`MAX_FETCH_RUNS`] qpdf runs,
-//! give more than [`MAX_SEARCH_OUTPUT`] bytes of qpdf output or [`MAX_SEARCH_TEXT`] bytes of text to
-//! compare, or hold a single stream whose data is too large for one run.
+//! All the values are looked for in one pass over each text ([`Finder`]), so the work grows with the
+//! text, not with the number of values, and each place a value occurs is then tested for the word
+//! boundaries it needs. The search has limits, so that a crafted file cannot keep a save busy for long. A
+//! copy is refused ([`AppError::ArchiveLimitExceeded`]) when its streams need more than
+//! [`MAX_FETCH_RUNS`] qpdf runs, give more than [`MAX_SEARCH_OUTPUT`] bytes of qpdf output or
+//! [`MAX_SEARCH_TEXT`] bytes of text to compare, when its text holds more than [`MAX_SEARCH_PLACES`]
+//! places where a value occurs, or when it holds a single stream whose data is too large for one run.
 //!
 //! Not found: text drawn with fonts whose character codes are not the letters themselves (often the case
 //! with embedded subset fonts) or that use encodings of their own, text drawn one letter at a time at
@@ -44,13 +49,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
+use std::path::Path;
 
+use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
 use super::comments::{self, ANONYMISED_AUTHOR};
 use super::json::{self, JsonError, Node, PdfJson, PdfObject, is_reference};
-use super::qpdf::judge;
+use super::qpdf::{Ran, judge};
 use super::xmp::{self, Field, OldPacket};
 use super::{MAX_JSON_BYTES, Qpdf, is_xmp_stream, reachable, typed_as_other_part};
 use crate::error::AppError;
@@ -75,6 +82,13 @@ const MAX_FETCH_RUNS: usize = 256;
 const MAX_SEARCH_OUTPUT: u64 = 4 * 1024 * 1024 * 1024;
 /// Most bytes of text compared for one copy, all readings of all its streams together.
 const MAX_SEARCH_TEXT: u64 = 2 * 1024 * 1024 * 1024;
+/// Most places where a value searched for occurs, in all the text compared for one copy (its strings
+/// too). The values are looked for in one pass over each text, whatever their number, but each place one
+/// occurs is then tested on its own ([`stands_alone`]), so a text holding a value at nearly every byte
+/// would otherwise keep the search busy.
+const MAX_SEARCH_PLACES: u64 = 1 << 26;
+// Each value has one bit of a `u64` in [`Finder::find`].
+const _: () = assert!(MAX_NEEDLES <= 64);
 /// A `TJ` adjustment at least this far to the right (in thousandths of the font size) is a word space.
 const WORD_SPACE: f64 = -180.0;
 
@@ -134,9 +148,6 @@ struct Needle {
     /// just after it.
     bound_start: bool,
     bound_end: bool,
-    /// For each prefix of `text` (by its length in bytes, less one), the length of the longest shorter
-    /// prefix that also ends it: the table with which [`contains`] tries every place in linear time.
-    borders: Vec<usize>,
 }
 
 impl Needle {
@@ -156,7 +167,6 @@ impl Needle {
             source,
             bound_start: text.chars().next().is_some_and(spaced_word_char),
             bound_end: !cut && text.chars().next_back().is_some_and(spaced_word_char),
-            borders: borders(text.as_bytes()),
             text,
         })
     }
@@ -403,10 +413,11 @@ pub(super) fn search(
     if removed.needles.is_empty() {
         return Ok(Vec::new());
     }
+    let finder = Finder::new(&removed.needles)?;
+    let mut budget = Budget::default();
     let mut hits = Hits::default();
     let app_data = app_data_objects(written).map_err(|_| AppError::VerificationFailed)?;
-    search_objects(written, removed, policy, &app_data, &mut hits)
-        .map_err(|_| AppError::VerificationFailed)?;
+    search_objects(written, &finder, policy, &app_data, &mut budget, &mut hits)?;
     if let Policy::Edit {
         packet: Some(fields),
         ..
@@ -415,7 +426,7 @@ pub(super) fn search(
         for (field, values) in *fields {
             for value in values {
                 let text = normalize(value);
-                for needle in matching(&removed.needles, &[text.as_str()]) {
+                for needle in finder.find(&text, &mut budget, |_| true)? {
                     hits.record(policy, needle.source, Place::DocumentXmp(*field), false);
                 }
             }
@@ -438,10 +449,11 @@ pub(super) fn search(
         .map(|stream| (stream.reference.as_str(), stream))
         .collect();
     let other_encodings = removed.needs_other_encodings();
-    let mut budget = Budget::default();
+    let mut run = |args: &[&str]| qpdf.run(args, MAX_JSON_BYTES);
     for batch in batches(&streams) {
         fetch_streams(
-            qpdf,
+            &mut run,
+            qpdf.private_dir(),
             output,
             batch,
             &mut budget,
@@ -450,16 +462,7 @@ pub(super) fn search(
                     return Ok(());
                 };
                 let xmp = stream.xmp || looks_like_xmp(data);
-                let mut found = BTreeSet::new();
-                each_reading(data, xmp, other_encodings, &mut |text| {
-                    budget.text(text.len())?;
-                    for needle in &removed.needles {
-                        if !found.contains(&needle.source) && contains(text, needle) {
-                            found.insert(needle.source);
-                        }
-                    }
-                    Ok(())
-                })?;
+                let found = stream_sources(data, xmp, other_encodings, &finder, budget)?;
                 let place = if xmp {
                     Place::Xmp(&stream.reference)
                 } else if app_data.contains(&stream.reference) {
@@ -664,43 +667,54 @@ fn app_data_objects(doc: &PdfJson) -> Result<BTreeSet<String>, JsonError> {
 }
 
 /// Searches the strings of every object of the copy; those of the objects in `app_data` are application
-/// data.
+/// data. The strings' places count against `budget` as the streams' do.
 fn search_objects(
     written: &PdfJson,
-    removed: &Removed,
+    finder: &Finder,
     policy: &Policy,
     app_data: &BTreeSet<String>,
+    budget: &mut Budget,
     hits: &mut Hits,
-) -> Result<(), JsonError> {
-    let trailer = written.trailer()?;
+) -> Result<(), AppError> {
+    let json = |_: JsonError| AppError::VerificationFailed;
+    let trailer = written.trailer().map_err(json)?;
     let info_entry = trailer.dict().and_then(|d| d.get("/Info"));
     let info = info_entry
         .and_then(Node::as_text)
         .filter(|text| is_reference(text))
         .map(|reference| format!("obj:{reference}"));
-    let record_info = |entries: &BTreeMap<String, Node>, hits: &mut Hits| {
+    // The visitors below cannot return an error, so the first one (a budget used up) is kept here, and
+    // no string is searched after it.
+    let mut failure = None;
+    let record_info = |entries: &BTreeMap<String, Node>,
+                       budget: &mut Budget,
+                       failure: &mut Option<AppError>,
+                       hits: &mut Hits| {
         for (entry, value) in entries {
             each_string(value, &mut |text| {
-                for needle in matching(&removed.needles, &[text]) {
+                find_in_string(finder, text, budget, failure, |needle| {
                     hits.record(policy, needle.source, Place::Info(entry), false);
-                }
+                });
             });
         }
     };
     // The trailer's own strings are its file identifier; an /Info held in it directly is searched.
     if let Some(Node::Dict(entries)) = info_entry {
-        record_info(entries, hits);
+        record_info(entries, budget, &mut failure, hits);
     }
     let mut serial = 0usize;
     for (key, raw) in &written.objects {
+        if failure.is_some() {
+            break;
+        }
         if key == "trailer" || (!raw.get().contains("\"u:") && !raw.get().contains("\"b:")) {
             continue;
         }
-        let object = PdfObject::parse(raw)?;
+        let object = PdfObject::parse(raw).map_err(json)?;
         if info.as_deref() == Some(key.as_str())
             && let Node::Dict(entries) = object.node()
         {
-            record_info(entries, hits);
+            record_info(entries, budget, &mut failure, hits);
             continue;
         }
         let held = key
@@ -714,15 +728,33 @@ fn search_objects(
             },
             &mut serial,
             &mut |context, text, raw_text| {
-                for needle in matching(&removed.needles, &[text]) {
-                    let place = context.place();
-                    let anonymised = raw_text.trim() == ANONYMISED_AUTHOR;
+                let place = context.place();
+                let anonymised = raw_text.trim() == ANONYMISED_AUTHOR;
+                find_in_string(finder, text, budget, &mut failure, |needle| {
                     hits.record(policy, needle.source, place, anonymised);
-                }
+                });
             },
         );
     }
-    Ok(())
+    failure.map_or(Ok(()), Err)
+}
+
+/// Calls `record` with each needle `finder` finds in the string `text`, unless the search of an earlier
+/// string went over `budget` (kept in `failure`, as is this one's going over it).
+fn find_in_string(
+    finder: &Finder,
+    text: &str,
+    budget: &mut Budget,
+    failure: &mut Option<AppError>,
+    mut record: impl FnMut(&Needle),
+) {
+    if failure.is_some() {
+        return;
+    }
+    match finder.find(text, budget, |_| true) {
+        Ok(found) => found.into_iter().for_each(&mut record),
+        Err(error) => *failure = Some(error),
+    }
 }
 
 /// Where a string sits: the dictionary holding it (with its number in the search), the key, and whether
@@ -843,8 +875,9 @@ fn text_from_bytes(bytes: &[u8]) -> String {
     }
 }
 
-/// The byte order of a string stored as UTF-16 without a byte-order mark, as some writers store Latin
-/// text: at least two characters, every other byte zero and none of the others.
+/// The byte order of a string stored as UTF-16 without a byte-order mark, as some writers store Latin-1
+/// text: at least two characters, every other byte zero and none of the others (so every character is
+/// below U+0100; a name with other letters stored so is read as PDFDocEncoding, and not found).
 fn unmarked_utf16(bytes: &[u8]) -> Option<bool> {
     if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
         return None;
@@ -953,16 +986,29 @@ fn looks_like_text(data: &[u8]) -> bool {
     controls <= data.len() / 100
 }
 
+/// RDF's namespace. XMP allows a packet whose top element is this namespace's `RDF`.
+const RDF_NAMESPACE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+
 /// Whether stream data is an XMP packet by how it starts (after a byte-order mark and white space): with
-/// a packet header, an `x:xmpmeta` element (`x:xapmeta` in older packets), or an XML declaration that
-/// such an element follows closely.
+/// a packet header, an `x:xmpmeta` element (`x:xapmeta` in older packets), an `RDF` element in RDF's
+/// namespace (`rdf:RDF`, under any prefix), or an XML declaration that such an element follows closely.
+/// The names are compared in lower case, as the start is read in the compared form.
 fn looks_like_xmp(data: &[u8]) -> bool {
     let (head, _) = read_as_text(&data[..data.len().min(1024)], true, Encoding::PdfDoc);
-    let element = |text: &str| text.contains("<x:xmpmeta") || text.contains("<x:xapmeta");
+    let rdf = head.contains(RDF_NAMESPACE);
+    // `tag`: what follows a `<`.
+    let top = |tag: &str| {
+        let name = tag
+            .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .next()
+            .unwrap_or_default();
+        name == "x:xmpmeta"
+            || name == "x:xapmeta"
+            || (rdf && (name == "rdf" || name.ends_with(":rdf")))
+    };
     head.starts_with("<?xpacket")
-        || head.starts_with("<x:xmpmeta")
-        || head.starts_with("<x:xapmeta")
-        || (head.starts_with("<?xml") && element(&head))
+        || head.strip_prefix('<').is_some_and(top)
+        || (head.starts_with("<?xml") && head.split('<').skip(1).any(top))
 }
 
 /// Calls `visit` with each reading of a stream's data in the compared form, one at a time so that only
@@ -1010,6 +1056,26 @@ fn each_reading(
     Ok(())
 }
 
+/// The sources of the needles that stand on their own in some reading of a stream's data
+/// ([`each_reading`]); each reading is charged to `budget`'s text.
+fn stream_sources(
+    data: &[u8],
+    xmp: bool,
+    other_encodings: bool,
+    finder: &Finder,
+    budget: &mut Budget,
+) -> Result<BTreeSet<Source>, AppError> {
+    let mut found = BTreeSet::new();
+    each_reading(data, xmp, other_encodings, &mut |text| {
+        budget.text(text.len())?;
+        for needle in finder.find(text, budget, |needle| !found.contains(&needle.source))? {
+            found.insert(needle.source);
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
 /// Characters with XML's character references and its five named entities replaced by the characters
 /// they stand for. A reference has at most 10 characters between its `&` and its `;`, so the reader never
 /// looks further ahead than that: each character is looked at a bounded number of times.
@@ -1017,6 +1083,9 @@ struct Entities<I> {
     chars: I,
     /// Characters read ahead and not given yet.
     ahead: VecDeque<char>,
+    /// The characters looked at after an `&`, which the tests bound.
+    #[cfg(test)]
+    looked: usize,
 }
 
 impl<I: Iterator<Item = char>> Entities<I> {
@@ -1024,6 +1093,8 @@ impl<I: Iterator<Item = char>> Entities<I> {
         Self {
             chars,
             ahead: VecDeque::new(),
+            #[cfg(test)]
+            looked: 0,
         }
     }
 }
@@ -1042,6 +1113,10 @@ impl<I: Iterator<Item = char>> Iterator for Entities<I> {
         // The name read so far is the first `index` characters after the `&`.
         let mut name = [0u8; 10];
         for index in 0..=name.len() {
+            #[cfg(test)]
+            {
+                self.looked += 1;
+            }
             let next = match self.ahead.get(index) {
                 Some(&next) => next,
                 None => match self.chars.next() {
@@ -1141,9 +1216,11 @@ fn normalize(text: &str) -> String {
 }
 
 /// A character of a script written without spaces between words: Thai, Lao, Tibetan, Myanmar, Khmer and
-/// the Tai scripts, Chinese (with its radicals, strokes and compatibility forms), Japanese kana, Korean
+/// the Tai scripts, Javanese, Balinese and Buginese, Chinese (with its radicals, strokes and
+/// compatibility forms), Japanese kana, Korean
 /// (whose particles are written joined to the word before them), Yi, Tangut, Khitan and Nushu, and the
-/// fullwidth and halfwidth forms used with them.
+/// fullwidth and halfwidth forms used with them, except fullwidth Latin letters and digits, which
+/// separate words as Latin does.
 fn unspaced(c: char) -> bool {
     matches!(
         u32::from(c),
@@ -1152,18 +1229,24 @@ fn unspaced(c: char) -> bool {
             | 0x1100..=0x11FF // Hangul Jamo
             | 0x1780..=0x17FF // Khmer
             | 0x1950..=0x19FF // Tai Le, New Tai Lue, Khmer symbols
+            | 0x1A00..=0x1A1F // Buginese
             | 0x1A20..=0x1AAF // Tai Tham
+            | 0x1B00..=0x1B7F // Balinese
             | 0x2E80..=0x2FDF // CJK and Kangxi radicals
             | 0x2FF0..=0x31FF // CJK symbols and punctuation, kana, Bopomofo, Hangul compatibility jamo
             | 0x3200..=0x9FFF // enclosed CJK, CJK compatibility, CJK ideographs
             | 0xA000..=0xA4CF // Yi
             | 0xA960..=0xA97F // Hangul Jamo Extended-A
+            | 0xA980..=0xA9DF // Javanese
             | 0xA9E0..=0xA9FF // Myanmar Extended-B
             | 0xAA60..=0xAADF // Myanmar Extended-A, Tai Viet
             | 0xAC00..=0xD7FF // Hangul syllables, Hangul Jamo Extended-B
             | 0xF900..=0xFAFF // CJK compatibility ideographs
             | 0xFE30..=0xFE4F // CJK compatibility forms
-            | 0xFF00..=0xFFEF // halfwidth and fullwidth forms
+            | 0xFF00..=0xFF0F // fullwidth punctuation (then fullwidth digits, left out)
+            | 0xFF1A..=0xFF20 // fullwidth punctuation (then fullwidth capital letters, left out)
+            | 0xFF3B..=0xFF40 // fullwidth punctuation (then fullwidth small letters, left out)
+            | 0xFF5B..=0xFFEF // fullwidth punctuation, halfwidth kana and Hangul, fullwidth symbols
             | 0x16FE0..=0x18D8F // ideographic symbols, Tangut, Khitan
             | 0x1AFF0..=0x1B2FF // kana supplements and extensions, Nushu
             | 0x20000..=0x323AF // CJK ideographs, extensions B onwards
@@ -1187,58 +1270,69 @@ fn searchable(text: &str) -> bool {
     weight >= 3 && text.chars().any(char::is_alphabetic)
 }
 
-/// The needles found in any of `texts`.
-fn matching<'n>(needles: &'n [Needle], texts: &[&str]) -> Vec<&'n Needle> {
-    needles
-        .iter()
-        .filter(|needle| texts.iter().any(|text| contains(text, needle)))
-        .collect()
+/// The values searched for, found in one pass over a text whatever their number: an Aho-Corasick
+/// automaton gives every place where each value occurs, overlapping places too, in time linear in the
+/// text and the places, and each place is then tested for the word boundaries its value needs
+/// ([`stands_alone`]).
+struct Finder<'n> {
+    needles: &'n [Needle],
+    automaton: AhoCorasick,
 }
 
-/// The table of [`Needle::borders`] for `pattern` (Knuth, Morris and Pratt's failure function).
-fn borders(pattern: &[u8]) -> Vec<usize> {
-    let mut table = vec![0; pattern.len()];
-    let mut length = 0;
-    for index in 1..pattern.len() {
-        while length > 0 && pattern[index] != pattern[length] {
-            length = table[length - 1];
-        }
-        if pattern[index] == pattern[length] {
-            length += 1;
-        }
-        table[index] = length;
+impl<'n> Finder<'n> {
+    /// The automaton is a contiguous NFA, whose memory grows with the values' total length: the DFA the
+    /// library would pick for so few values has a row of transitions for each state, up to hundreds of
+    /// megabytes for 64 values of [`MAX_NEEDLE_CHARS`] characters.
+    fn new(needles: &'n [Needle]) -> Result<Self, AppError> {
+        let automaton = AhoCorasick::builder()
+            .match_kind(MatchKind::Standard)
+            .kind(Some(AhoCorasickKind::ContiguousNFA))
+            .build(needles.iter().map(|needle| needle.text.as_bytes()))
+            .map_err(|_| AppError::VerificationFailed)?;
+        Ok(Self { needles, automaton })
     }
-    table
-}
 
-/// Whether `text` (compared form) holds `needle` where it stands on its own. Every place the needle
-/// occurs is tried, overlapping places too, in time linear in the length of `text`.
-fn contains(text: &str, needle: &Needle) -> bool {
-    let Some(first) = text.find(&needle.text) else {
-        return false;
-    };
-    if stands_alone(text, first, needle) {
-        return true;
-    }
-    // The later places, by Knuth, Morris and Pratt's method, which reads each byte of `text` once (a new
-    // search after each place could read the same bytes again for every place).
-    let pattern = needle.text.as_bytes();
-    let mut matched = 0;
-    for (index, &byte) in text.as_bytes().iter().enumerate().skip(first + 1) {
-        while matched > 0 && byte != pattern[matched] {
-            matched = needle.borders[matched - 1];
-        }
-        if byte == pattern[matched] {
-            matched += 1;
-        }
-        if matched == pattern.len() {
-            if stands_alone(text, index + 1 - matched, needle) {
-                return true;
+    /// The needles that `wanted` keeps and that stand on their own somewhere in `text` (compared form),
+    /// each once. Every place where a needle occurs counts against `budget` ([`MAX_SEARCH_PLACES`]),
+    /// wanted or not, until each wanted needle is found.
+    fn find(
+        &self,
+        text: &str,
+        budget: &mut Budget,
+        wanted: impl Fn(&Needle) -> bool,
+    ) -> Result<Vec<&'n Needle>, AppError> {
+        // The needles still looked for, one bit each.
+        let mut open = 0u64;
+        for (index, needle) in self.needles.iter().enumerate() {
+            if wanted(needle) {
+                open |= 1 << index;
             }
-            matched = needle.borders[matched - 1];
         }
+        let mut found = Vec::new();
+        if open == 0 {
+            return Ok(found);
+        }
+        for place in self.automaton.find_overlapping_iter(text) {
+            budget.place()?;
+            let index = place.pattern().as_usize();
+            let needle = &self.needles[index];
+            if open & (1 << index) != 0 && stands_alone(text, place.start(), needle) {
+                open &= !(1 << index);
+                found.push(needle);
+                if open == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(found)
     }
-    false
+}
+
+/// Whether `text` (compared form) holds `needle` where it stands on its own ([`Finder`]).
+fn contains(text: &str, needle: &Needle) -> bool {
+    Finder::new(std::slice::from_ref(needle))
+        .and_then(|finder| finder.find(text, &mut Budget::default(), |_| true))
+        .is_ok_and(|found| !found.is_empty())
 }
 
 /// Whether the place `start` where `needle` occurs in `text` has no letter or digit of a spaced script
@@ -1377,31 +1471,57 @@ struct DataStream<'a> {
     data: Option<&'a str>,
 }
 
-/// What the search of one copy's streams has used of its limits ([`MAX_FETCH_RUNS`],
-/// [`MAX_SEARCH_OUTPUT`], [`MAX_SEARCH_TEXT`]). Going over one refuses the copy
-/// ([`AppError::ArchiveLimitExceeded`]).
-#[derive(Debug, Default)]
-struct Budget {
+/// The limits of one copy's search; tests set lower ones.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
     runs: usize,
     output: u64,
     text: u64,
+    places: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            runs: MAX_FETCH_RUNS,
+            output: MAX_SEARCH_OUTPUT,
+            text: MAX_SEARCH_TEXT,
+            places: MAX_SEARCH_PLACES,
+        }
+    }
+}
+
+/// What the search of one copy has used of its limits ([`MAX_FETCH_RUNS`], [`MAX_SEARCH_OUTPUT`],
+/// [`MAX_SEARCH_TEXT`], [`MAX_SEARCH_PLACES`]). Going over one refuses the copy
+/// ([`AppError::ArchiveLimitExceeded`]).
+#[derive(Debug, Default)]
+struct Budget {
+    limits: Limits,
+    runs: usize,
+    output: u64,
+    text: u64,
+    places: u64,
 }
 
 impl Budget {
     fn run(&mut self) -> Result<(), AppError> {
         self.runs += 1;
-        if self.runs > MAX_FETCH_RUNS {
+        if self.runs > self.limits.runs {
             return Err(AppError::ArchiveLimitExceeded);
         }
         Ok(())
     }
 
     fn output(&mut self, bytes: usize) -> Result<(), AppError> {
-        Self::spend(&mut self.output, bytes, MAX_SEARCH_OUTPUT)
+        Self::spend(&mut self.output, bytes, self.limits.output)
     }
 
     fn text(&mut self, bytes: usize) -> Result<(), AppError> {
-        Self::spend(&mut self.text, bytes, MAX_SEARCH_TEXT)
+        Self::spend(&mut self.text, bytes, self.limits.text)
+    }
+
+    fn place(&mut self) -> Result<(), AppError> {
+        Self::spend(&mut self.places, 1, self.limits.places)
     }
 
     fn spend(used: &mut u64, bytes: usize, limit: u64) -> Result<(), AppError> {
@@ -1413,19 +1533,25 @@ impl Budget {
     }
 }
 
-/// Asks qpdf for the decoded data of `streams` in `file` and calls `visit` with each stream's reference
-/// and data, one stream at a time. A run whose JSON is over the cap is split in two; a single stream over
-/// it cannot be searched, so the copy is refused ([`AppError::ArchiveLimitExceeded`]), as it is when the
-/// runs go over `budget`. Data qpdf could not decode (its dictionary still names a filter) is skipped.
+/// Runs qpdf with the given arguments, as [`Qpdf::run`] does with [`MAX_JSON_BYTES`] as its cap; tests
+/// give a stand-in.
+type Runner<'r> = dyn FnMut(&[&str]) -> Result<Ran, AppError> + 'r;
+
+/// Asks qpdf (through `run`, working in `dir`, the private folder that holds `file`) for the decoded data
+/// of `streams` in `file` and calls `visit` with each stream's reference and data, one stream at a time.
+/// A run whose JSON is over the cap is split in two; a single stream over it cannot be searched, so the
+/// copy is refused ([`AppError::ArchiveLimitExceeded`]), as it is when the runs go over `budget`. Data
+/// qpdf could not decode (its dictionary still names a filter) is skipped.
 fn fetch_streams(
-    qpdf: &Qpdf,
+    run: &mut Runner<'_>,
+    dir: &Path,
     file: &PrivateTempFile,
     streams: Vec<&str>,
     budget: &mut Budget,
     visit: &mut impl FnMut(&str, &[u8], &mut Budget) -> Result<(), AppError>,
 ) -> Result<(), AppError> {
     budget.run()?;
-    let (arguments, mut writer) = PrivateTempFile::create(qpdf.private_dir(), "pdf-search")?;
+    let (arguments, mut writer) = PrivateTempFile::create(dir, "pdf-search")?;
     let mut text = String::from(
         "--json=2\n--json-key=qpdf\n--json-stream-data=inline\n--decode-level=generalized\n",
     );
@@ -1441,14 +1567,14 @@ fn fetch_streams(
     writer.write_all(text.as_bytes()).map_err(AppError::from)?;
     drop(writer);
     let argument_file = format!("@{}", arguments.name());
-    let ran = match qpdf.run(&[argument_file.as_str()], MAX_JSON_BYTES) {
+    let ran = match run(&[argument_file.as_str()]) {
         Err(AppError::ArchiveLimitExceeded) if streams.len() > 1 => {
             drop(arguments);
             budget.output(MAX_JSON_BYTES)?;
             let mut first = streams;
             let second = first.split_off(first.len() / 2);
-            fetch_streams(qpdf, file, first, budget, visit)?;
-            return fetch_streams(qpdf, file, second, budget, visit);
+            fetch_streams(run, dir, file, first, budget, visit)?;
+            return fetch_streams(run, dir, file, second, budget, visit);
         }
         ran => ran?,
     };
@@ -1579,10 +1705,39 @@ fn parent(
     Ok(parent)
 }
 
-/// One piece of a `TJ` array: text, or an adjustment (whether it is wide enough to be a word space).
-enum Piece {
-    Text(Vec<u8>),
-    Space(bool),
+/// The text of a `TJ` array, built as the array is read: its strings joined, with a space between two of
+/// them where an adjustment between them is wide enough to be a word space. It holds no more than the
+/// array's strings, however many pieces the array has.
+#[derive(Debug, Default)]
+struct ArrayText {
+    text: Vec<u8>,
+    /// A word space came before the first string.
+    space_before: bool,
+    /// A word space came after the last string so far.
+    space_after: bool,
+}
+
+impl ArrayText {
+    fn push_text(&mut self, text: &[u8]) {
+        // An empty string shows nothing; leaving it out changes only runs of spaces, which the search
+        // compares as one.
+        if text.is_empty() {
+            return;
+        }
+        if self.space_after {
+            self.text.push(b' ');
+            self.space_after = false;
+        }
+        self.text.extend_from_slice(text);
+    }
+
+    fn push_space(&mut self) {
+        if self.text.is_empty() {
+            self.space_before = true;
+        } else {
+            self.space_after = true;
+        }
+    }
 }
 
 /// What a content stream shows ([`shown_text`]).
@@ -1602,9 +1757,11 @@ struct Shown {
 fn shown_text(data: &[u8]) -> Shown {
     let mut shown = Shown::default();
     let mut moved = false;
-    let mut strings: Vec<Vec<u8>> = Vec::new();
-    let mut array: Option<Vec<Piece>> = None;
-    let mut arrays: Vec<Vec<Piece>> = Vec::new();
+    // An operator uses only the last string or array before it, so each replaces the one before: the
+    // reader holds no more than the stream's own size, whatever it is made of.
+    let mut string: Option<Vec<u8>> = None;
+    let mut array: Option<ArrayText> = None;
+    let mut last_array: Option<ArrayText> = None;
     // How many dictionaries deep the reader is: their strings are properties, not text shown. An operator
     // ends them all (there is none inside a dictionary), so an unclosed one does not hide the rest.
     let mut depth = 0usize;
@@ -1646,17 +1803,17 @@ fn shown_text(data: &[u8]) -> Shown {
                     shown.properties.push_str(&text_from_bytes(&text));
                 } else {
                     match array.as_mut() {
-                        Some(pieces) => pieces.push(Piece::Text(text)),
-                        None => strings.push(text),
+                        Some(open) => open.push_text(&text),
+                        None => string = Some(text),
                     }
                 }
                 at = next;
                 continue;
             }
-            b'[' if depth == 0 => array = Some(Vec::new()),
+            b'[' if depth == 0 => array = Some(ArrayText::default()),
             b']' if depth == 0 => {
-                if let Some(pieces) = array.take() {
-                    arrays.push(pieces);
+                if let Some(closed) = array.take() {
+                    last_array = Some(closed);
                 }
             }
             b'/' => {
@@ -1675,9 +1832,10 @@ fn shown_text(data: &[u8]) -> Shown {
                 let token = &data[start..at];
                 if let Some(number) = number(token) {
                     if depth == 0
-                        && let Some(pieces) = array.as_mut()
+                        && number <= WORD_SPACE
+                        && let Some(open) = array.as_mut()
                     {
-                        pieces.push(Piece::Space(number <= WORD_SPACE));
+                        open.push_space();
                     }
                     continue;
                 }
@@ -1687,33 +1845,31 @@ fn shown_text(data: &[u8]) -> Shown {
                 depth = 0;
                 match token {
                     b"Tj" => {
-                        if let Some(text) = strings.last() {
+                        if let Some(text) = &string {
                             show(&mut shown.text, &mut moved, text);
                         }
                     }
                     b"'" | b"\"" => {
                         moved = true;
-                        if let Some(text) = strings.last() {
+                        if let Some(text) = &string {
                             show(&mut shown.text, &mut moved, text);
                         }
                     }
                     b"TJ" => {
-                        if let Some(pieces) = arrays.last() {
-                            for piece in pieces {
-                                match piece {
-                                    Piece::Text(text) => show(&mut shown.text, &mut moved, text),
-                                    Piece::Space(true) => moved = true,
-                                    Piece::Space(false) => {}
-                                }
+                        if let Some(closed) = &last_array {
+                            moved |= closed.space_before;
+                            if !closed.text.is_empty() {
+                                show(&mut shown.text, &mut moved, &closed.text);
                             }
+                            moved |= closed.space_after;
                         }
                     }
                     b"Td" | b"TD" | b"Tm" | b"T*" | b"BT" | b"ET" => moved = true,
                     b"BI" => at = skip_inline_image(data, at),
                     _ => {}
                 }
-                strings.clear();
-                arrays.clear();
+                string = None;
+                last_array = None;
                 array = None;
                 continue;
             }
@@ -2038,6 +2194,38 @@ mod tests {
         let found = needle(&georgian);
         assert!(!contains(&format!("{georgian}{}", text(&[0x10E1])), &found));
         assert!(contains(&format!("({georgian})"), &found));
+        // Fullwidth Latin separates words as Latin does, also when written among Japanese.
+        let wide = text(&[0xFF2A, 0xFF2F, 0xFF25]);
+        let found = needle(&wide);
+        assert!(!contains(
+            &normalize(&format!("{wide}{} Example", text(&[0xFF2C]))),
+            &found
+        ));
+        assert!(contains(
+            &normalize(&format!("{} Example", text(&[0xFF4A, 0xFF4F, 0xFF45]))),
+            &found
+        ));
+        let company = text(&[0x682A, 0x5F0F, 0x4F1A, 0x793E]);
+        assert!(contains(
+            &normalize(&format!("{company}{wide}{}", text(&[0x3055, 0x3093]))),
+            &found
+        ));
+        // Halfwidth kana are still written without spaces.
+        let kana = text(&[0xFF76, 0xFF85]);
+        let found = needle(&kana);
+        assert!(contains(
+            &normalize(&format!("{kana}{}", text(&[0xFF80]))),
+            &found
+        ));
+        // So are Javanese, Balinese and Buginese: a name is found after a letter of its own script.
+        for letters in [
+            [0xA98F, 0xA9A0, 0xA9A4, 0xA9AB],
+            [0x1B13, 0x1B26, 0x1B2B, 0x1B13],
+            [0x1A00, 0x1A09, 0x1A0A, 0x1A06],
+        ] {
+            let found = needle(&text(&letters[1..]));
+            assert!(contains(&text(&letters), &found), "{letters:x?}");
+        }
     }
 
     #[test]
@@ -2079,6 +2267,9 @@ mod tests {
         assert!(removed.needles.is_empty(), "{:?}", removed.texts());
         // Two letters of a script that separates words with spaces are too few, whatever its code points.
         removed.add(Source::OtherInfo, &text(&[0x10DC, 0x10D8]));
+        assert!(removed.needles.is_empty(), "{:?}", removed.texts());
+        // So are two fullwidth Latin letters, though written among scripts where two would do.
+        removed.add(Source::OtherInfo, &text(&[0xFF2A, 0xFF24]));
         assert!(removed.needles.is_empty(), "{:?}", removed.texts());
         removed.add(Source::OtherInfo, &text(&[0x738B, 0x4F1F]));
         removed.add(Source::OtherInfo, "Ann");
@@ -2229,6 +2420,18 @@ mod tests {
         let shown = shown_text(content);
         assert_eq!(pdfdoc(&shown.text), "Jane Ex(a)mple Prepared byJane ABC");
         assert!(shown.properties.is_empty());
+        // A word space before an array's first string or after its last one moves the text as well; an
+        // empty string shows nothing.
+        let shown =
+            shown_text(b"BT (x) Tj [-300 (a) () -10 (b) -300] TJ (c) Tj [() -300 ()] TJ (d) Tj ET");
+        assert_eq!(pdfdoc(&shown.text), "x ab c d");
+        // An operator uses only the last string or array before it, however many come before it.
+        let mut many = b"BT ".to_vec();
+        many.extend(b"(ab) ".repeat(1000));
+        many.push(b'[');
+        many.extend(b"(cd) -10 ".repeat(1000));
+        many.extend(b"] (ef) TJ ET");
+        assert_eq!(pdfdoc(&shown_text(&many).text), "cd".repeat(1000));
         // Unterminated strings, arrays and dictionaries end with the data, without a panic.
         assert_eq!(shown_text(b"BT (abc"), Shown::default());
         assert_eq!(shown_text(b"[<4a"), Shown::default());
@@ -2262,9 +2465,15 @@ mod tests {
         );
         assert_eq!(decode("&&amp;&#x4A&#74;"), "&&&#x4AJ");
         assert_eq!(decode("&#x0000004A;&#x00000004A;"), "J&#x00000004A;");
-        // Each `&` looks a few characters ahead at most.
-        let ampersands = "&".repeat(1 << 20);
-        assert_eq!(decode(&ampersands), ampersands);
+        // Each `&` looks 11 characters ahead at most.
+        let ampersands = "&".repeat(1 << 14);
+        let mut entities = Entities::new(ampersands.chars());
+        assert_eq!(entities.by_ref().collect::<String>(), ampersands);
+        assert!(
+            entities.looked <= 11 * ampersands.len(),
+            "{}",
+            entities.looked
+        );
         let utf16: Vec<u8> = "<x>Jane</x>"
             .encode_utf16()
             .flat_map(u16::to_be_bytes)
@@ -2304,6 +2513,24 @@ mod tests {
         assert!(!looks_like_xmp(b"<?xml version=\"1.0\"?><form/>"));
         assert!(!looks_like_xmp(b"BT (<x:xmpmeta>) Tj ET"));
         assert!(!looks_like_xmp(b""));
+        // A packet whose top element is RDF's own, under any prefix, after a declaration or not.
+        let namespace = "\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"";
+        for start in [
+            format!("<rdf:RDF xmlns:rdf={namespace}>"),
+            format!("\n<r:RDF xmlns:r={namespace}/>"),
+            format!("<?xml version=\"1.0\"?>\n<RDF xmlns={namespace}>"),
+        ] {
+            assert!(looks_like_xmp(start.as_bytes()), "{start}");
+        }
+        // Not an element of that name outside RDF's namespace, nor another element in it.
+        for start in [
+            "<rdf:RDF xmlns:rdf=\"urn:example\">".to_owned(),
+            format!("<rdf:RDFa xmlns:rdf={namespace}>"),
+            format!("<rdf:Description xmlns:rdf={namespace}>"),
+            format!("BT (<rdf:RDF xmlns:rdf={namespace}>) Tj ET"),
+        ] {
+            assert!(!looks_like_xmp(start.as_bytes()), "{start}");
+        }
     }
 
     #[test]
@@ -2325,6 +2552,234 @@ mod tests {
             budget.text(usize::try_from(MAX_SEARCH_TEXT).unwrap()),
             Err(AppError::ArchiveLimitExceeded)
         );
+        let mut budget = Budget {
+            limits: Limits {
+                places: 2,
+                ..Limits::default()
+            },
+            ..Budget::default()
+        };
+        budget.place().unwrap();
+        budget.place().unwrap();
+        assert_eq!(budget.place(), Err(AppError::ArchiveLimitExceeded));
+    }
+
+    /// A budget with the default limits except those `change` sets.
+    fn budget(change: impl FnOnce(&mut Limits)) -> Budget {
+        let mut limits = Limits::default();
+        change(&mut limits);
+        Budget {
+            limits,
+            ..Budget::default()
+        }
+    }
+
+    #[test]
+    fn finds_every_value_in_one_pass_counting_each_place() {
+        // 64 values of 937 to 1,000 letters against a run of the same letter: each value occurs at nearly
+        // every place in the run, and stands on its own at none.
+        let mut removed = Removed::default();
+        for length in 937..=1000 {
+            removed.add(Source::OtherInfo, &"a".repeat(length));
+        }
+        assert_eq!(removed.needles.len(), MAX_NEEDLES);
+        let finder = Finder::new(&removed.needles).unwrap();
+        let run = "a".repeat(1 << 14);
+        let places: u64 = (937..=1000u64).map(|length| (1 << 14) - length + 1).sum();
+        let mut spent = budget(|_| {});
+        assert!(finder.find(&run, &mut spent, |_| true).unwrap().is_empty());
+        assert_eq!(spent.places, places);
+        // Each place counts, so a long enough run goes over the limit that bounds a search's time.
+        let mut spent = budget(|limits| limits.places = places - 1);
+        assert_eq!(
+            finder.find(&run, &mut spent, |_| true).unwrap_err(),
+            AppError::ArchiveLimitExceeded
+        );
+        // The value that stands on its own is found, if it is asked for.
+        let text = format!("{run} {}", "a".repeat(1000));
+        let found = finder.find(&text, &mut budget(|_| {}), |_| true).unwrap();
+        let lengths: Vec<usize> = found.iter().map(|needle| needle.text.len()).collect();
+        assert_eq!(lengths, [1000]);
+        let shorter = |needle: &Needle| needle.text.len() < 1000;
+        assert!(
+            finder
+                .find(&text, &mut budget(|_| {}), shorter)
+                .unwrap()
+                .is_empty()
+        );
+        // Nothing asked for, nothing read.
+        let mut spent = budget(|_| {});
+        assert!(
+            finder
+                .find(&text, &mut spent, |_| false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(spent.places, 0);
+    }
+
+    #[test]
+    fn the_automaton_grows_with_the_values_length() {
+        // The most the search takes: 64 values of 1,024 Chinese characters, which a DFA would hold in about
+        // a hundred megabytes.
+        let mut removed = Removed::default();
+        for value in 0..64 {
+            let codes: Vec<u32> = std::iter::once(0x4E00 + value)
+                .chain((0..1023).map(|index| 0x5000 + index))
+                .collect();
+            removed.add(Source::OtherInfo, &text(&codes));
+        }
+        assert_eq!(removed.needles.len(), MAX_NEEDLES);
+        let finder = Finder::new(&removed.needles).unwrap();
+        assert_eq!(finder.automaton.kind(), AhoCorasickKind::ContiguousNFA);
+        let memory = finder.automaton.memory_usage();
+        assert!(memory < 16 << 20, "{memory}");
+    }
+
+    #[test]
+    fn each_reading_of_a_stream_counts_against_the_text_limit() {
+        let mut removed = Removed::default();
+        removed.add(Source::Field(Field::Author), "Jane Example");
+        let finder = Finder::new(&removed.needles).unwrap();
+        let content = b"BT (Prepared by Jane Example) Tj ET";
+        let mut spent = budget(|_| {});
+        let found = stream_sources(content, false, true, &finder, &mut spent).unwrap();
+        assert_eq!(found, BTreeSet::from([Source::Field(Field::Author)]));
+        // The data as text and the text shown; once found, the value is not searched for again.
+        assert!(spent.text > 50, "{}", spent.text);
+        assert_eq!(spent.places, 1);
+        let used = spent.text;
+        let mut spent = budget(|limits| limits.text = used - 1);
+        assert_eq!(
+            stream_sources(content, false, true, &finder, &mut spent),
+            Err(AppError::ArchiveLimitExceeded)
+        );
+    }
+
+    #[test]
+    fn the_search_of_strings_stops_at_the_limit() {
+        let doc = PdfJson::parse(
+            br#"{"version": 2, "encrypt": {"encrypted": false}, "pages": [],
+            "qpdf": [{"jsonversion": 2, "pdfversion": "1.7", "maxobjectid": 4}, {
+            "obj:1 0 R": {"value": {"/Type": "/Catalog", "/Pages": "2 0 R"}},
+            "obj:2 0 R": {"value": {"/Type": "/Pages", "/Kids": [], "/Count": 0}},
+            "obj:3 0 R": {"value": {"/Author": "u:Jane Example", "/Producer": "u:Jane Example"}},
+            "obj:4 0 R": {"value": {"/Title": "u:Jane Example"}},
+            "trailer": {"value": {"/Root": "1 0 R", "/Info": "3 0 R", "/Size": 5}}}]}"#,
+        )
+        .unwrap();
+        let mut removed = Removed::default();
+        removed.add(Source::Field(Field::Author), "Jane Example");
+        let finder = Finder::new(&removed.needles).unwrap();
+        let strip = Policy::Strip { anonymise: false };
+        let search = |spent: &mut Budget| {
+            let mut hits = Hits::default();
+            search_objects(&doc, &finder, &strip, &BTreeSet::new(), spent, &mut hits)
+                .map(|()| hits.refuse)
+        };
+        let mut spent = budget(|_| {});
+        assert_eq!(search(&mut spent), Ok(true));
+        assert_eq!(spent.places, 3);
+        assert_eq!(
+            search(&mut budget(|limits| limits.places = 2)),
+            Err(AppError::ArchiveLimitExceeded)
+        );
+    }
+
+    /// A stand-in for qpdf in the search's runs: it answers a run asked for at most `most` streams, giving
+    /// each the data `Jane` (object 3 with a filter, as qpdf gives data it could not decode), and fails as a
+    /// run whose output is over the cap does when asked for more. `asked` gets the number of each run.
+    fn stand_in(
+        most: usize,
+        asked: &mut Vec<usize>,
+    ) -> impl FnMut(&[&str]) -> Result<Ran, AppError> + '_ {
+        move |args: &[&str]| {
+            let name = args[0].strip_prefix('@').unwrap();
+            let listed = std::fs::read_to_string(std::env::temp_dir().join(name)).unwrap();
+            let objects: Vec<&str> = listed
+                .lines()
+                .filter_map(|line| line.strip_prefix("--json-object="))
+                .collect();
+            asked.push(objects.len());
+            if objects.len() > most {
+                return Err(AppError::ArchiveLimitExceeded);
+            }
+            let entries: Vec<String> = objects
+                .iter()
+                .map(|object| {
+                    let (number, generation) = object.split_once(',').unwrap();
+                    let dict = if number == "3" {
+                        r#"{"/Filter": "/LZWDecode"}"#
+                    } else {
+                        "{}"
+                    };
+                    format!(
+                        r#""obj:{number} {generation} R": {{"stream": {{"dict": {dict}, "data": "SmFuZQ=="}}}}"#
+                    )
+                })
+                .collect();
+            Ok(Ran {
+                code: 0,
+                stdout: format!(r#"{{"qpdf": [{{}}, {{{}}}]}}"#, entries.join(", ")).into_bytes(),
+                stderr: String::new(),
+                stderr_truncated: false,
+            })
+        }
+    }
+
+    #[test]
+    fn fetching_streams_counts_its_runs_and_their_output() {
+        let dir = std::env::temp_dir();
+        let (copy, _) = PrivateTempFile::create(&dir, "pdf-test").unwrap();
+        let references: Vec<String> = (1..=8).map(|number| format!("{number} 0 R")).collect();
+        let fetch = |most: usize, mut spent: Budget| {
+            let mut asked = Vec::new();
+            let mut seen = Vec::new();
+            let result = fetch_streams(
+                &mut stand_in(most, &mut asked),
+                &dir,
+                &copy,
+                references.iter().map(String::as_str).collect(),
+                &mut spent,
+                &mut |reference: &str, data: &[u8], _: &mut Budget| {
+                    seen.push(format!("{reference} {}", String::from_utf8_lossy(data)));
+                    Ok(())
+                },
+            );
+            (result, asked, spent, seen)
+        };
+        let (result, asked, spent, seen) = fetch(8, budget(|_| {}));
+        result.unwrap();
+        assert_eq!(asked, [8]);
+        assert_eq!(spent.runs, 1);
+        assert_eq!(seen.len(), 7);
+        assert_eq!(seen[0], "1 0 R Jane");
+        let one_run = spent.output;
+        assert!(one_run > 0);
+        // A run over the cap is split in two, down to single streams, and counts as a run's whole output.
+        let cap = u64::try_from(MAX_JSON_BYTES).unwrap();
+        let (result, asked, spent, seen) = fetch(1, budget(|_| {}));
+        result.unwrap();
+        assert_eq!(asked, [8, 4, 2, 1, 1, 2, 1, 1, 4, 2, 1, 1, 2, 1, 1]);
+        assert_eq!(spent.runs, 15);
+        assert_eq!(seen.len(), 7);
+        assert!(spent.output > 7 * cap, "{}", spent.output);
+        // Each limit refuses the copy.
+        let refused = Err(AppError::ArchiveLimitExceeded);
+        assert_eq!(fetch(1, budget(|limits| limits.runs = 14)).0, refused);
+        assert_eq!(
+            fetch(1, budget(|limits| limits.output = 3 * cap - 1)).0,
+            refused
+        );
+        assert_eq!(
+            fetch(8, budget(|limits| limits.output = one_run - 1)).0,
+            refused
+        );
+        // A single stream over the cap cannot be searched.
+        let (result, asked, _, seen) = fetch(0, budget(|_| {}));
+        assert_eq!(result, refused);
+        assert_eq!(asked, [8, 4, 2, 1]);
+        assert!(seen.is_empty());
     }
 
     #[test]
