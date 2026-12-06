@@ -3,14 +3,23 @@
 //! reported as metadata structure or page content.
 //!
 //! qpdf's JSON of the copy gives every string decoded, those of objects packed in object streams too: `u:`
-//! text, or `b:` bytes, read here as UTF-16 or UTF-8 after a byte-order mark and otherwise as
-//! PDFDocEncoding. One more qpdf run gives the decoded data of every stream but pictures, fonts, attached
-//! files, object streams and cross-reference streams. A stream is searched as text (XML entities decoded,
-//! UTF-16 read in an XMP packet), and also for the text its text operators show (`Tj`, `TJ`, `'`, `"`),
-//! so a name drawn in pieces, with spacing between them, is found too. Values are compared ignoring case
-//! and runs of white space, as whole words in scripts that separate words with spaces. A value shorter
-//! than three characters (two in scripts written without spaces, such as Chinese) or without a letter is
-//! not searched for: it would match almost anywhere.
+//! text, or `b:` bytes, read here as UTF-16 or UTF-8 after a byte-order mark, as UTF-16 without one when
+//! every other byte is zero, and otherwise as PDFDocEncoding. More qpdf runs give the decoded data of every
+//! stream but pictures, fonts, attached files, object streams and cross-reference streams. A stream is
+//! searched as text, with XML's character references decoded; an XMP packet (known by its dictionary, by
+//! a `/Metadata` entry that points to it, or by how its data starts) is read as UTF-8 or UTF-16. Any other
+//! stream is also searched for the text its text operators show (`Tj`, `TJ`, `'`, `"`), so a name drawn
+//! in pieces, with spacing between them, is found too, and for the strings of its marked-content
+//! properties (`/ActualText`, `/Alt`). Bytes that stand for one character each (what simple fonts draw,
+//! and stream data that is neither UTF-8 nor UTF-16) are read as PDFDocEncoding and, when a removed value
+//! could be drawn differently, also as WinAnsiEncoding and MacRomanEncoding.
+//!
+//! Values are compared ignoring case, runs of white space, invisible characters (soft hyphens,
+//! zero-width spaces, byte-order marks) and the form of apostrophes, as whole words. Scripts written
+//! without spaces between words are compared without word boundaries: Thai, Lao, Tibetan, Myanmar, Khmer
+//! and the Tai scripts, Chinese, Japanese, Yi, and Korean, whose particles are written joined to the word
+//! before them. A value shorter than three characters (two in those scripts) or without a letter is not
+//! searched for: it would match almost anywhere.
 //!
 //! Where a value is found decides what happens (the project owner's decision):
 //!
@@ -21,17 +30,23 @@
 //!   anywhere else in metadata, which Edit leaves as it was, gets a note.
 //! - Content: the text of pages (their content and what it draws, and their comments' appearances),
 //!   bookmarks, the text of comments, form fields, and other parts of the document. The copy is saved
-//!   with one note per field naming the places; the value itself is never repeated.
+//!   with one note per field naming the places (the other document information entries share one, and
+//!   so do comment authors); the value itself is never repeated.
+//!
+//! The search has limits, so that a crafted file cannot keep a save busy for long. A copy is refused
+//! ([`AppError::ArchiveLimitExceeded`]) when its streams need more than [`MAX_FETCH_RUNS`] qpdf runs,
+//! give more than [`MAX_SEARCH_OUTPUT`] bytes of qpdf output or [`MAX_SEARCH_TEXT`] bytes of text to
+//! compare, or hold a single stream whose data is too large for one run.
 //!
 //! Not found: text drawn with fonts whose character codes are not the letters themselves (often the case
-//! with embedded subset fonts), text drawn one letter at a time at separate positions, text inside
-//! pictures, fonts or attached files, and stream data qpdf cannot decode.
+//! with embedded subset fonts) or that use encodings of their own, text drawn one letter at a time at
+//! separate positions, text inside pictures, fonts or attached files, and stream data qpdf cannot decode.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 
 use serde::Deserialize;
-use serde_json::value::RawValue;
+use serde::de::IgnoredAny;
 
 use super::comments::{self, ANONYMISED_AUTHOR};
 use super::json::{self, JsonError, Node, PdfJson, PdfObject, is_reference};
@@ -54,6 +69,12 @@ const MAX_LISTED_PAGES: usize = 5;
 const BATCH_BYTES: u64 = 16 * 1024 * 1024;
 /// Most streams asked for in one qpdf run.
 const BATCH_STREAMS: usize = 2_000;
+/// Most qpdf runs to fetch one copy's streams (a run whose JSON is over the cap and is split counts too).
+const MAX_FETCH_RUNS: usize = 256;
+/// Most bytes of qpdf output read to search one copy's streams; a run cut off at the cap counts in full.
+const MAX_SEARCH_OUTPUT: u64 = 4 * 1024 * 1024 * 1024;
+/// Most bytes of text compared for one copy, all readings of all its streams together.
+const MAX_SEARCH_TEXT: u64 = 2 * 1024 * 1024 * 1024;
 /// A `TJ` adjustment at least this far to the right (in thousandths of the font size) is a word space.
 const WORD_SPACE: f64 = -180.0;
 
@@ -69,6 +90,28 @@ const PDFDOC_HIGH: [u32; 33] = [
     0x2022, 0x2020, 0x2021, 0x2026, 0x2014, 0x2013, 0x0192, 0x2044, 0x2039, 0x203A, 0x2212, 0x2030,
     0x201E, 0x201C, 0x201D, 0x2018, 0x2019, 0x201A, 0x2122, 0xFB01, 0xFB02, 0x0141, 0x0152, 0x0160,
     0x0178, 0x017D, 0x0131, 0x0142, 0x0153, 0x0161, 0x017E, 0xFFFD, 0x20AC,
+];
+/// WinAnsiEncoding's characters for bytes 0x80 to 0x9F (ISO 32000-2, Annex D; the codes it does not
+/// define read as U+FFFD). From 0xA0 up it is Latin-1.
+const WINANSI_HIGH: [u32; 32] = [
+    0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039,
+    0x0152, 0xFFFD, 0x017D, 0xFFFD, 0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0xFFFD, 0x017E, 0x0178,
+];
+/// MacRomanEncoding's characters for bytes 0x80 to 0xFF (ISO 32000-2, Annex D, with the Mac OS Roman
+/// characters for the symbols it leaves out; 0xF0 reads as U+FFFD).
+const MAC_ROMAN_HIGH: [u32; 128] = [
+    0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1, 0x00E0, 0x00E2, 0x00E4, 0x00E3,
+    0x00E5, 0x00E7, 0x00E9, 0x00E8, 0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF, 0x00F1, 0x00F3,
+    0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC, 0x2020, 0x00B0, 0x00A2, 0x00A3,
+    0x00A7, 0x2022, 0x00B6, 0x00DF, 0x00AE, 0x00A9, 0x2122, 0x00B4, 0x00A8, 0x2260, 0x00C6, 0x00D8,
+    0x221E, 0x00B1, 0x2264, 0x2265, 0x00A5, 0x00B5, 0x2202, 0x2211, 0x220F, 0x03C0, 0x222B, 0x00AA,
+    0x00BA, 0x03A9, 0x00E6, 0x00F8, 0x00BF, 0x00A1, 0x00AC, 0x221A, 0x0192, 0x2248, 0x2206, 0x00AB,
+    0x00BB, 0x2026, 0x00A0, 0x00C0, 0x00C3, 0x00D5, 0x0152, 0x0153, 0x2013, 0x2014, 0x201C, 0x201D,
+    0x2018, 0x2019, 0x00F7, 0x25CA, 0x00FF, 0x0178, 0x2044, 0x00A4, 0x2039, 0x203A, 0xFB01, 0xFB02,
+    0x2021, 0x00B7, 0x201A, 0x201E, 0x2030, 0x00C2, 0x00CA, 0x00C1, 0x00CB, 0x00C8, 0x00CD, 0x00CE,
+    0x00CF, 0x00CC, 0x00D3, 0x00D4, 0xFFFD, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC,
+    0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7,
 ];
 
 /// What a removed value was, for the notes.
@@ -87,9 +130,36 @@ struct Needle {
     source: Source,
     /// In the form the search compares ([`normalize`]).
     text: String,
-    /// A match must not have a letter or digit just before it / just after it.
+    /// A match must not have a letter or digit of a spaced script ([`spaced_word_char`]) just before it /
+    /// just after it.
     bound_start: bool,
     bound_end: bool,
+    /// For each prefix of `text` (by its length in bytes, less one), the length of the longest shorter
+    /// prefix that also ends it: the table with which [`contains`] tries every place in linear time.
+    borders: Vec<usize>,
+}
+
+impl Needle {
+    /// The needle for `value`, unless it is too short to search for ([`searchable`]). A value longer
+    /// than [`MAX_NEEDLE_CHARS`] is searched for by its beginning.
+    fn new(source: Source, value: &str) -> Option<Self> {
+        let normal = normalize(value);
+        let cut = normal.chars().count() > MAX_NEEDLE_CHARS;
+        let mut text: String = normal.chars().take(MAX_NEEDLE_CHARS).collect();
+        if cut {
+            text.truncate(text.trim_end().len());
+        }
+        if !searchable(&text) {
+            return None;
+        }
+        Some(Self {
+            source,
+            bound_start: text.chars().next().is_some_and(spaced_word_char),
+            bound_end: !cut && text.chars().next_back().is_some_and(spaced_word_char),
+            borders: borders(text.as_bytes()),
+            text,
+        })
+    }
 }
 
 /// The values a save removed: what the written copy is searched for.
@@ -104,23 +174,29 @@ impl Removed {
         if self.needles.len() >= MAX_NEEDLES {
             return;
         }
-        let normal = normalize(value);
-        let cut = normal.chars().count() > MAX_NEEDLE_CHARS;
-        let text: String = normal.chars().take(MAX_NEEDLE_CHARS).collect();
-        if !searchable(&text)
-            || self
-                .needles
-                .iter()
-                .any(|needle| needle.source == source && needle.text == text)
-        {
+        let Some(needle) = Needle::new(source, value) else {
             return;
+        };
+        if !self
+            .needles
+            .iter()
+            .any(|known| known.source == source && known.text == needle.text)
+        {
+            self.needles.push(needle);
         }
-        self.needles.push(Needle {
-            source,
-            bound_start: text.chars().next().is_some_and(spaced_word_char),
-            bound_end: !cut && text.chars().next_back().is_some_and(spaced_word_char),
-            text,
-        });
+    }
+
+    /// Whether a value could be drawn with bytes that PDFDocEncoding reads as other characters than
+    /// WinAnsiEncoding or MacRomanEncoding: it has a character outside ASCII, an apostrophe (which
+    /// typography draws as a quotation mark), or a space between words (both have a non-breaking space,
+    /// at 0xA0 and 0xCA, where PDFDocEncoding has other characters).
+    fn needs_other_encodings(&self) -> bool {
+        self.needles.iter().any(|needle| {
+            needle
+                .text
+                .chars()
+                .any(|c| !c.is_ascii() || c == '\'' || c == ' ')
+        })
     }
 
     /// Adds a PDF date as stored, and in the form XMP gives it.
@@ -229,8 +305,9 @@ pub(super) enum Edited<'a> {
 }
 
 /// The values Edit removed: the previous value, in `/Info` (`old_info`) and in the document's XMP packet
-/// (`old_packet`), of each field the request set or cleared (a new value that still holds the old one
-/// keeps it, so it is not searched for), and the text of the other entries it removed (`removed_keys`).
+/// (`old_packet`), of each field the request set or cleared (a new value that still holds the old one as
+/// a whole word keeps it, so it is not searched for), and the text of the other entries it removed
+/// (`removed_keys`).
 pub(super) fn edit_removed(
     old_info: &BTreeMap<String, Node>,
     old_packet: Option<&OldPacket>,
@@ -252,7 +329,8 @@ pub(super) fn edit_removed(
         }
         for old in previous {
             if let Edited::Set(new) = how
-                && normalize(new).contains(&normalize(&old))
+                && Needle::new(Source::Field(*field), &old)
+                    .is_some_and(|needle| contains(&normalize(new), &needle))
             {
                 continue;
             }
@@ -355,31 +433,46 @@ pub(super) fn search(
     };
     let streams = searchable_streams(written, document_packet.as_deref())
         .map_err(|_| AppError::VerificationFailed)?;
+    let by_reference: BTreeMap<&str, &Searchable> = streams
+        .iter()
+        .map(|stream| (stream.reference.as_str(), stream))
+        .collect();
+    let other_encodings = removed.needs_other_encodings();
+    let mut budget = Budget::default();
     for batch in batches(&streams) {
-        fetch_streams(qpdf, output, batch, &mut |reference, data| {
-            let Some(stream) = streams.iter().find(|s| s.reference == reference) else {
-                return;
-            };
-            let texts: Vec<String> = if stream.xmp {
-                vec![normalize(&entities(&xml_text(data)))]
-            } else {
-                vec![
-                    normalize(&entities(&stream_text(data))),
-                    normalize(&shown_text(data)),
-                ]
-            };
-            let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-            for needle in matching(&removed.needles, &texts) {
-                let place = if stream.xmp {
+        fetch_streams(
+            qpdf,
+            output,
+            batch,
+            &mut budget,
+            &mut |reference, data, budget| {
+                let Some(stream) = by_reference.get(reference) else {
+                    return Ok(());
+                };
+                let xmp = stream.xmp || looks_like_xmp(data);
+                let mut found = BTreeSet::new();
+                each_reading(data, xmp, other_encodings, &mut |text| {
+                    budget.text(text.len())?;
+                    for needle in &removed.needles {
+                        if !found.contains(&needle.source) && contains(text, needle) {
+                            found.insert(needle.source);
+                        }
+                    }
+                    Ok(())
+                })?;
+                let place = if xmp {
                     Place::Xmp(&stream.reference)
                 } else if app_data.contains(&stream.reference) {
                     Place::AppData
                 } else {
                     Place::Stream(&stream.reference)
                 };
-                hits.record(policy, needle.source, place, false);
-            }
-        })?;
+                for source in found {
+                    hits.record(policy, source, place, false);
+                }
+                Ok(())
+            },
+        )?;
     }
     if hits.refuse {
         return Err(match policy {
@@ -736,143 +829,360 @@ fn string_text(node: &Node) -> Option<String> {
     bytes.map(|bytes| text_from_bytes(&bytes))
 }
 
-/// Text from a PDF string's bytes: UTF-16 (either byte order) or UTF-8 after a byte-order mark, otherwise
-/// PDFDocEncoding.
+/// Text from a PDF string's bytes: UTF-16 (either byte order) or UTF-8 after a byte-order mark, UTF-16
+/// without one when every other byte is zero ([`unmarked_utf16`]), otherwise PDFDocEncoding.
 fn text_from_bytes(bytes: &[u8]) -> String {
     match bytes {
-        [0xFE, 0xFF, rest @ ..] => utf16(rest, true),
-        [0xFF, 0xFE, rest @ ..] => utf16(rest, false),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, true).collect(),
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, false).collect(),
         [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
-        _ => pdfdoc(bytes),
+        _ => match unmarked_utf16(bytes) {
+            Some(big_endian) => utf16(bytes, big_endian).collect(),
+            None => pdfdoc(bytes),
+        },
     }
 }
 
-fn utf16(bytes: &[u8], big_endian: bool) -> String {
+/// The byte order of a string stored as UTF-16 without a byte-order mark, as some writers store Latin
+/// text: at least two characters, every other byte zero and none of the others.
+fn unmarked_utf16(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
     let (pairs, _) = bytes.as_chunks::<2>();
-    let units = pairs.iter().map(|&pair| {
+    if pairs.iter().all(|&[high, low]| high == 0 && low != 0) {
+        Some(true)
+    } else if pairs.iter().all(|&[low, high]| high == 0 && low != 0) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The characters of UTF-16 data (an odd last byte is left out, a lone surrogate reads as U+FFFD).
+fn utf16(bytes: &[u8], big_endian: bool) -> impl Iterator<Item = char> + '_ {
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let units = pairs.iter().map(move |&pair| {
         if big_endian {
             u16::from_be_bytes(pair)
         } else {
             u16::from_le_bytes(pair)
         }
     });
-    char::decode_utf16(units)
-        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect()
+    char::decode_utf16(units).map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
 }
 
-/// Bytes read as PDFDocEncoding, which shares ASCII and most of Latin-1.
+/// How a byte that stands for one character is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Encoding {
+    /// PDFDocEncoding, the encoding of PDF text strings, which shares ASCII and most of Latin-1.
+    PdfDoc,
+    /// WinAnsiEncoding, the usual encoding of simple fonts (Windows code page 1252).
+    WinAnsi,
+    /// MacRomanEncoding, the encoding of simple fonts from older Mac applications.
+    MacRoman,
+}
+
+impl Encoding {
+    fn char(self, byte: u8) -> char {
+        let code = match (self, byte) {
+            (Self::PdfDoc, 0x18..=0x1F) => PDFDOC_ACCENTS[usize::from(byte - 0x18)],
+            (Self::PdfDoc, 0x80..=0xA0) => PDFDOC_HIGH[usize::from(byte - 0x80)],
+            (Self::WinAnsi, 0x80..=0x9F) => WINANSI_HIGH[usize::from(byte - 0x80)],
+            (Self::MacRoman, 0x80..=0xFF) => MAC_ROMAN_HIGH[usize::from(byte - 0x80)],
+            _ => u32::from(byte),
+        };
+        char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER)
+    }
+
+    /// Whether `bytes` read in this encoding give letters PDFDocEncoding reads differently.
+    fn differs_from_pdfdoc(self, bytes: &[u8]) -> bool {
+        match self {
+            Self::PdfDoc => false,
+            Self::WinAnsi => bytes.iter().any(|byte| (0x80..=0xA0).contains(byte)),
+            Self::MacRoman => bytes.iter().any(|&byte| byte >= 0x80),
+        }
+    }
+}
+
+/// Bytes read as PDFDocEncoding.
 fn pdfdoc(bytes: &[u8]) -> String {
     bytes
         .iter()
-        .map(|&byte| {
-            let code = match byte {
-                0x18..=0x1F => PDFDOC_ACCENTS[usize::from(byte - 0x18)],
-                0x80..=0xA0 => PDFDOC_HIGH[usize::from(byte - 0x80)],
-                _ => u32::from(byte),
-            };
-            char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER)
-        })
+        .map(|&byte| Encoding::PdfDoc.char(byte))
         .collect()
 }
 
-/// Stream data as text: UTF-16 or UTF-8 after a byte-order mark, UTF-8 when it is valid, otherwise
-/// PDFDocEncoding.
-fn stream_text(data: &[u8]) -> String {
-    match data {
-        [0xFE, 0xFF, ..] | [0xFF, 0xFE, ..] | [0xEF, 0xBB, 0xBF, ..] => text_from_bytes(data),
+/// Stream data in the compared form ([`Compared`]), with XML's references decoded ([`Entities`]): read as
+/// UTF-16 (either byte order) or UTF-8 after a byte-order mark, as UTF-16 without one when `xml` and the
+/// zero byte of the first character shows it, as UTF-8 when it is valid, and otherwise one byte per
+/// character in `encoding`. The flag says the data was read one byte per character.
+fn read_as_text(data: &[u8], xml: bool, encoding: Encoding) -> (String, bool) {
+    let capacity = data.len();
+    let text = match data {
+        [0xFE, 0xFF, rest @ ..] => compare(Entities::new(utf16(rest, true)), capacity),
+        [0xFF, 0xFE, rest @ ..] => compare(Entities::new(utf16(rest, false)), capacity),
+        [0, second, ..] if xml && *second != 0 => {
+            compare(Entities::new(utf16(data, true)), capacity)
+        }
+        [first, 0, ..] if xml && *first != 0 => {
+            compare(Entities::new(utf16(data, false)), capacity)
+        }
+        [0xEF, 0xBB, 0xBF, rest @ ..] => compare(
+            Entities::new(String::from_utf8_lossy(rest).chars()),
+            capacity,
+        ),
         _ => match std::str::from_utf8(data) {
-            Ok(text) => text.to_owned(),
-            Err(_) => pdfdoc(data),
+            Ok(text) => compare(Entities::new(text.chars()), capacity),
+            Err(_) => {
+                let chars = data.iter().map(|&byte| encoding.char(byte));
+                return (compare(Entities::new(chars), capacity), true);
+            }
         },
+    };
+    (text, false)
+}
+
+/// Whether data read one byte per character looks like text rather than binary data: at most one byte
+/// in a hundred is a control character other than white space.
+fn looks_like_text(data: &[u8]) -> bool {
+    let controls = data
+        .iter()
+        .filter(|&&byte| matches!(byte, 0..=8 | 0x0B | 0x0E..=0x1F | 0x7F))
+        .count();
+    controls <= data.len() / 100
+}
+
+/// Whether stream data is an XMP packet by how it starts (after a byte-order mark and white space): with
+/// a packet header, an `x:xmpmeta` element (`x:xapmeta` in older packets), or an XML declaration that
+/// such an element follows closely.
+fn looks_like_xmp(data: &[u8]) -> bool {
+    let (head, _) = read_as_text(&data[..data.len().min(1024)], true, Encoding::PdfDoc);
+    let element = |text: &str| text.contains("<x:xmpmeta") || text.contains("<x:xapmeta");
+    head.starts_with("<?xpacket")
+        || head.starts_with("<x:xmpmeta")
+        || head.starts_with("<x:xapmeta")
+        || (head.starts_with("<?xml") && element(&head))
+}
+
+/// Calls `visit` with each reading of a stream's data in the compared form, one at a time so that only
+/// one is held: the data as text ([`read_as_text`]) and, for a stream other than an XMP packet, the text
+/// its operators show and the strings of its marked-content properties ([`shown_text`]). Bytes that stand
+/// for one character each are read as PDFDocEncoding and, when `other_encodings` is set and the bytes give
+/// other letters in them, as WinAnsiEncoding and MacRomanEncoding too; for the data as text, only when it
+/// looks like text ([`looks_like_text`]).
+fn each_reading(
+    data: &[u8],
+    xmp: bool,
+    other_encodings: bool,
+    visit: &mut impl FnMut(&str) -> Result<(), AppError>,
+) -> Result<(), AppError> {
+    const OTHERS: [Encoding; 2] = [Encoding::WinAnsi, Encoding::MacRoman];
+    let (text, bytewise) = read_as_text(data, xmp, Encoding::PdfDoc);
+    visit(&text)?;
+    drop(text);
+    if bytewise && other_encodings && looks_like_text(data) {
+        for encoding in OTHERS {
+            if encoding.differs_from_pdfdoc(data) {
+                visit(&read_as_text(data, xmp, encoding).0)?;
+            }
+        }
+    }
+    if xmp {
+        return Ok(());
+    }
+    let shown = shown_text(data);
+    let read = |encoding: Encoding| {
+        let chars = shown.text.iter().map(move |&byte| encoding.char(byte));
+        compare(chars, shown.text.len())
+    };
+    visit(&read(Encoding::PdfDoc))?;
+    if other_encodings {
+        for encoding in OTHERS {
+            if encoding.differs_from_pdfdoc(&shown.text) {
+                visit(&read(encoding))?;
+            }
+        }
+    }
+    if !shown.properties.is_empty() {
+        visit(&normalize(&shown.properties))?;
+    }
+    Ok(())
+}
+
+/// Characters with XML's character references and its five named entities replaced by the characters
+/// they stand for. A reference has at most 10 characters between its `&` and its `;`, so the reader never
+/// looks further ahead than that: each character is looked at a bounded number of times.
+struct Entities<I> {
+    chars: I,
+    /// Characters read ahead and not given yet.
+    ahead: VecDeque<char>,
+}
+
+impl<I: Iterator<Item = char>> Entities<I> {
+    fn new(chars: I) -> Self {
+        Self {
+            chars,
+            ahead: VecDeque::new(),
+        }
     }
 }
 
-/// An XMP packet as text: like [`stream_text`], and UTF-16 without a byte-order mark is recognised by
-/// the zero bytes of its first character.
-fn xml_text(data: &[u8]) -> String {
-    match data {
-        [0, b, ..] if *b != 0 => utf16(data, true),
-        [b, 0, ..] if *b != 0 => utf16(data, false),
-        _ => stream_text(data),
-    }
-}
+impl<I: Iterator<Item = char>> Iterator for Entities<I> {
+    type Item = char;
 
-/// `text` with XML's character references and its five named entities replaced by the characters.
-fn entities(text: &str) -> String {
-    if !text.contains('&') {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let decoded = rest.get(1..).and_then(|after| {
-            let end = after.find(';').filter(|end| *end <= 10)?;
-            let name = &after[..end];
-            let c = match name {
-                "amp" => '&',
-                "lt" => '<',
-                "gt" => '>',
-                "quot" => '"',
-                "apos" => '\'',
-                _ => {
-                    let code = match name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
-                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                        None => name.strip_prefix('#')?.parse().ok()?,
-                    };
-                    char::from_u32(code)?
-                }
+    fn next(&mut self) -> Option<char> {
+        let c = match self.ahead.pop_front() {
+            Some(c) => c,
+            None => self.chars.next()?,
+        };
+        if c != '&' {
+            return Some(c);
+        }
+        // The name read so far is the first `index` characters after the `&`.
+        let mut name = [0u8; 10];
+        for index in 0..=name.len() {
+            let next = match self.ahead.get(index) {
+                Some(&next) => next,
+                None => match self.chars.next() {
+                    Some(next) => {
+                        self.ahead.push_back(next);
+                        next
+                    }
+                    None => break,
+                },
             };
-            Some((c, end + 2))
-        });
-        match decoded {
-            Some((c, length)) => {
-                out.push(c);
-                rest = &rest[length..];
+            if next == ';' {
+                let decoded = std::str::from_utf8(&name[..index]).ok().and_then(reference);
+                if let Some(decoded) = decoded {
+                    self.ahead.drain(..=index);
+                    return Some(decoded);
+                }
+                break;
             }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
+            // A name is ASCII and at most 10 characters long.
+            if !next.is_ascii() || index == name.len() {
+                break;
             }
+            name[index] = next as u8;
         }
+        Some('&')
     }
-    out.push_str(rest);
-    out
 }
 
-/// Text in the form the search compares: lower case, each run of white space (and NUL) as one space, none
-/// at the ends.
-fn normalize(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut space = false;
-    for c in text.chars() {
+/// The character an XML reference stands for (`amp`, `#74`, `#x4A`, without the `&` and `;`).
+fn reference(name: &str) -> Option<char> {
+    let c = match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        _ => {
+            let code = match name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => name.strip_prefix('#')?.parse().ok()?,
+            };
+            char::from_u32(code)?
+        }
+    };
+    Some(c)
+}
+
+/// Text in the form the search compares, built one character at a time: lower case; each run of white
+/// space (and NUL) as one space, none at the ends; soft hyphens, zero-width spaces, word joiners and
+/// byte-order marks left out; and the single quotation marks and apostrophes typography uses as `'`.
+struct Compared {
+    text: String,
+    space: bool,
+}
+
+impl Compared {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            text: String::with_capacity(capacity),
+            space: false,
+        }
+    }
+
+    fn push(&mut self, c: char) {
         if c.is_whitespace() || c == '\0' {
-            space = true;
-            continue;
+            self.space = true;
+            return;
         }
-        if space && !out.is_empty() {
-            out.push(' ');
+        let code = u32::from(c);
+        if matches!(code, 0x00AD | 0x200B | 0x2060 | 0xFEFF) {
+            return;
         }
-        space = false;
-        out.extend(c.to_lowercase());
+        if self.space && !self.text.is_empty() {
+            self.text.push(' ');
+        }
+        self.space = false;
+        if matches!(code, 0x2018 | 0x2019 | 0x201B | 0x02BC | 0xFF07) {
+            self.text.push('\'');
+        } else if c.is_ascii() {
+            self.text.push(c.to_ascii_lowercase());
+        } else {
+            self.text.extend(c.to_lowercase());
+        }
     }
-    out
 }
 
-/// A letter or digit of a script that separates words with spaces (those before Thai in Unicode).
+/// `chars` in the compared form ([`Compared`]); `capacity` is a guess at its length in bytes.
+fn compare(chars: impl Iterator<Item = char>, capacity: usize) -> String {
+    let mut compared = Compared::with_capacity(capacity);
+    chars.for_each(|c| compared.push(c));
+    compared.text
+}
+
+/// Text in the compared form ([`Compared`]).
+fn normalize(text: &str) -> String {
+    compare(text.chars(), text.len())
+}
+
+/// A character of a script written without spaces between words: Thai, Lao, Tibetan, Myanmar, Khmer and
+/// the Tai scripts, Chinese (with its radicals, strokes and compatibility forms), Japanese kana, Korean
+/// (whose particles are written joined to the word before them), Yi, Tangut, Khitan and Nushu, and the
+/// fullwidth and halfwidth forms used with them.
+fn unspaced(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x0E00..=0x0FFF // Thai, Lao, Tibetan
+            | 0x1000..=0x109F // Myanmar
+            | 0x1100..=0x11FF // Hangul Jamo
+            | 0x1780..=0x17FF // Khmer
+            | 0x1950..=0x19FF // Tai Le, New Tai Lue, Khmer symbols
+            | 0x1A20..=0x1AAF // Tai Tham
+            | 0x2E80..=0x2FDF // CJK and Kangxi radicals
+            | 0x2FF0..=0x31FF // CJK symbols and punctuation, kana, Bopomofo, Hangul compatibility jamo
+            | 0x3200..=0x9FFF // enclosed CJK, CJK compatibility, CJK ideographs
+            | 0xA000..=0xA4CF // Yi
+            | 0xA960..=0xA97F // Hangul Jamo Extended-A
+            | 0xA9E0..=0xA9FF // Myanmar Extended-B
+            | 0xAA60..=0xAADF // Myanmar Extended-A, Tai Viet
+            | 0xAC00..=0xD7FF // Hangul syllables, Hangul Jamo Extended-B
+            | 0xF900..=0xFAFF // CJK compatibility ideographs
+            | 0xFE30..=0xFE4F // CJK compatibility forms
+            | 0xFF00..=0xFFEF // halfwidth and fullwidth forms
+            | 0x16FE0..=0x18D8F // ideographic symbols, Tangut, Khitan
+            | 0x1AFF0..=0x1B2FF // kana supplements and extensions, Nushu
+            | 0x20000..=0x323AF // CJK ideographs, extensions B onwards
+    )
+}
+
+/// A letter or digit of a script that separates words with spaces: one that a whole word cannot have next
+/// to it.
 fn spaced_word_char(c: char) -> bool {
-    c.is_alphanumeric() && u32::from(c) < 0x0E00
+    c.is_alphanumeric() && !unspaced(c)
 }
 
 /// Whether a value is worth searching for: it has a letter, and three characters or more, counting a
-/// character of a script written without spaces (Thai onwards in Unicode, Chinese among them) as two.
+/// character of a script written without spaces ([`unspaced`]) as two.
 fn searchable(text: &str) -> bool {
     let weight: usize = text
         .chars()
         .filter(|c| !c.is_whitespace())
-        .map(|c| if u32::from(c) >= 0x0E00 { 2 } else { 1 })
+        .map(|c| if unspaced(c) { 2 } else { 1 })
         .sum();
     weight >= 3 && text.chars().any(char::is_alphabetic)
 }
@@ -885,22 +1195,62 @@ fn matching<'n>(needles: &'n [Needle], texts: &[&str]) -> Vec<&'n Needle> {
         .collect()
 }
 
-/// Whether `text` (compared form) holds `needle` where it stands on its own.
-fn contains(text: &str, needle: &Needle) -> bool {
-    let mut from = 0;
-    while let Some(found) = text.get(from..).and_then(|rest| rest.find(&needle.text)) {
-        let start = from + found;
-        let end = start + needle.text.len();
-        let before = text[..start].chars().next_back();
-        let after = text[end..].chars().next();
-        if (!needle.bound_start || !before.is_some_and(char::is_alphanumeric))
-            && (!needle.bound_end || !after.is_some_and(char::is_alphanumeric))
-        {
-            return true;
+/// The table of [`Needle::borders`] for `pattern` (Knuth, Morris and Pratt's failure function).
+fn borders(pattern: &[u8]) -> Vec<usize> {
+    let mut table = vec![0; pattern.len()];
+    let mut length = 0;
+    for index in 1..pattern.len() {
+        while length > 0 && pattern[index] != pattern[length] {
+            length = table[length - 1];
         }
-        from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+        if pattern[index] == pattern[length] {
+            length += 1;
+        }
+        table[index] = length;
+    }
+    table
+}
+
+/// Whether `text` (compared form) holds `needle` where it stands on its own. Every place the needle
+/// occurs is tried, overlapping places too, in time linear in the length of `text`.
+fn contains(text: &str, needle: &Needle) -> bool {
+    let Some(first) = text.find(&needle.text) else {
+        return false;
+    };
+    if stands_alone(text, first, needle) {
+        return true;
+    }
+    // The later places, by Knuth, Morris and Pratt's method, which reads each byte of `text` once (a new
+    // search after each place could read the same bytes again for every place).
+    let pattern = needle.text.as_bytes();
+    let mut matched = 0;
+    for (index, &byte) in text.as_bytes().iter().enumerate().skip(first + 1) {
+        while matched > 0 && byte != pattern[matched] {
+            matched = needle.borders[matched - 1];
+        }
+        if byte == pattern[matched] {
+            matched += 1;
+        }
+        if matched == pattern.len() {
+            if stands_alone(text, index + 1 - matched, needle) {
+                return true;
+            }
+            matched = needle.borders[matched - 1];
+        }
     }
     false
+}
+
+/// Whether the place `start` where `needle` occurs in `text` has no letter or digit of a spaced script
+/// just before or just after it, where the needle asks for that.
+fn stands_alone(text: &str, start: usize, needle: &Needle) -> bool {
+    let end = start + needle.text.len();
+    (!needle.bound_start
+        || !text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(spaced_word_char))
+        && (!needle.bound_end || !text[end..].chars().next().is_some_and(spaced_word_char))
 }
 
 /// A stream the search reads.
@@ -914,12 +1264,17 @@ struct Searchable {
 }
 
 /// The streams of the copy worth searching: all but pictures, fonts, attached files, object streams,
-/// cross-reference streams and `skip` (the document packet Edit wrote).
+/// cross-reference streams and `skip` (the document packet Edit wrote). A stream is an XMP packet when its
+/// dictionary says so or a `/Metadata` entry points to it.
 fn searchable_streams(doc: &PdfJson, skip: Option<&str>) -> Result<Vec<Searchable>, JsonError> {
     let mut excluded: BTreeSet<String> = skip.map(str::to_owned).into_iter().collect();
+    let mut packets: BTreeSet<String> = BTreeSet::new();
     for raw in doc.objects.values() {
         let text = raw.get();
-        if !text.contains("\"/FontFile") && !text.contains("\"/EF\"") {
+        if !text.contains("\"/FontFile")
+            && !text.contains("\"/EF\"")
+            && !text.contains("\"/Metadata\"")
+        {
             continue;
         }
         PdfObject::parse(raw)?.node().for_each_dict(&mut |dict| {
@@ -930,6 +1285,13 @@ fn searchable_streams(doc: &PdfJson, skip: Option<&str>) -> Result<Vec<Searchabl
             }
             if let Some(Node::Dict(files)) = dict.get("/EF") {
                 excluded.extend(files.values().filter_map(Node::as_text));
+            }
+            if let Some(target) = dict
+                .get("/Metadata")
+                .and_then(Node::as_text)
+                .filter(|text| is_reference(text))
+            {
+                packets.insert(target);
             }
         });
     }
@@ -968,7 +1330,7 @@ fn searchable_streams(doc: &PdfJson, skip: Option<&str>) -> Result<Vec<Searchabl
         found.push(Searchable {
             reference: reference.to_owned(),
             length,
-            xmp: is_xmp_stream(&object),
+            xmp: is_xmp_stream(&object) || packets.contains(reference),
         });
     }
     Ok(found)
@@ -994,32 +1356,75 @@ fn batches(streams: &[Searchable]) -> Vec<Vec<&str>> {
     groups
 }
 
+/// qpdf's JSON of the streams asked for. Their data (base64, which JSON never escapes) is borrowed from
+/// qpdf's output rather than copied.
 #[derive(Deserialize)]
-struct DataDocument {
-    qpdf: (serde::de::IgnoredAny, BTreeMap<String, DataObject>),
+struct DataDocument<'a> {
+    #[serde(borrow)]
+    qpdf: (IgnoredAny, BTreeMap<String, DataObject<'a>>),
 }
 
 #[derive(Deserialize)]
-struct DataObject {
-    stream: Option<DataStream>,
+struct DataObject<'a> {
+    #[serde(borrow)]
+    stream: Option<DataStream<'a>>,
 }
 
 #[derive(Deserialize)]
-struct DataStream {
-    dict: BTreeMap<String, Box<RawValue>>,
-    data: Option<String>,
+struct DataStream<'a> {
+    dict: BTreeMap<String, IgnoredAny>,
+    #[serde(borrow)]
+    data: Option<&'a str>,
+}
+
+/// What the search of one copy's streams has used of its limits ([`MAX_FETCH_RUNS`],
+/// [`MAX_SEARCH_OUTPUT`], [`MAX_SEARCH_TEXT`]). Going over one refuses the copy
+/// ([`AppError::ArchiveLimitExceeded`]).
+#[derive(Debug, Default)]
+struct Budget {
+    runs: usize,
+    output: u64,
+    text: u64,
+}
+
+impl Budget {
+    fn run(&mut self) -> Result<(), AppError> {
+        self.runs += 1;
+        if self.runs > MAX_FETCH_RUNS {
+            return Err(AppError::ArchiveLimitExceeded);
+        }
+        Ok(())
+    }
+
+    fn output(&mut self, bytes: usize) -> Result<(), AppError> {
+        Self::spend(&mut self.output, bytes, MAX_SEARCH_OUTPUT)
+    }
+
+    fn text(&mut self, bytes: usize) -> Result<(), AppError> {
+        Self::spend(&mut self.text, bytes, MAX_SEARCH_TEXT)
+    }
+
+    fn spend(used: &mut u64, bytes: usize, limit: u64) -> Result<(), AppError> {
+        *used = used.saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        if *used > limit {
+            return Err(AppError::ArchiveLimitExceeded);
+        }
+        Ok(())
+    }
 }
 
 /// Asks qpdf for the decoded data of `streams` in `file` and calls `visit` with each stream's reference
-/// and data. A run whose JSON is over the cap is split in two; a single stream over it cannot be searched,
-/// so the copy is refused ([`AppError::ArchiveLimitExceeded`]). Data qpdf could not decode (its dictionary
-/// still names a filter) is skipped.
+/// and data, one stream at a time. A run whose JSON is over the cap is split in two; a single stream over
+/// it cannot be searched, so the copy is refused ([`AppError::ArchiveLimitExceeded`]), as it is when the
+/// runs go over `budget`. Data qpdf could not decode (its dictionary still names a filter) is skipped.
 fn fetch_streams(
     qpdf: &Qpdf,
     file: &PrivateTempFile,
     streams: Vec<&str>,
-    visit: &mut impl FnMut(&str, &[u8]),
+    budget: &mut Budget,
+    visit: &mut impl FnMut(&str, &[u8], &mut Budget) -> Result<(), AppError>,
 ) -> Result<(), AppError> {
+    budget.run()?;
     let (arguments, mut writer) = PrivateTempFile::create(qpdf.private_dir(), "pdf-search")?;
     let mut text = String::from(
         "--json=2\n--json-key=qpdf\n--json-stream-data=inline\n--decode-level=generalized\n",
@@ -1039,13 +1444,15 @@ fn fetch_streams(
     let ran = match qpdf.run(&[argument_file.as_str()], MAX_JSON_BYTES) {
         Err(AppError::ArchiveLimitExceeded) if streams.len() > 1 => {
             drop(arguments);
+            budget.output(MAX_JSON_BYTES)?;
             let mut first = streams;
             let second = first.split_off(first.len() / 2);
-            fetch_streams(qpdf, file, first, visit)?;
-            return fetch_streams(qpdf, file, second, visit);
+            fetch_streams(qpdf, file, first, budget, visit)?;
+            return fetch_streams(qpdf, file, second, budget, visit);
         }
         ran => ran?,
     };
+    budget.output(ran.stdout.len())?;
     // Warnings are expected: the copy keeps the original's stream data, and a stream qpdf cannot decode
     // (damage the original already had) is given undecoded and skipped below.
     match judge(&ran, &[file.name(), arguments.name()]) {
@@ -1069,8 +1476,8 @@ fn fetch_streams(
         let Some(data) = stream.data else {
             continue;
         };
-        let data = json::base64_decode(&data).ok_or(AppError::PdfToolFailed)?;
-        visit(reference, &data);
+        let data = json::base64_decode(data).ok_or(AppError::PdfToolFailed)?;
+        visit(reference, &data, budget)?;
     }
     Ok(())
 }
@@ -1178,15 +1585,29 @@ enum Piece {
     Space(bool),
 }
 
-/// The text a content stream shows: the strings given to `Tj`, `'`, `"` and `TJ`, in order, read as
-/// PDFDocEncoding, with a space where the text moves to another place and for a `TJ` adjustment wide
-/// enough to be a word space. Inline pictures are skipped. Any other stream gives little or nothing.
-fn shown_text(data: &[u8]) -> String {
-    let mut shown: Vec<u8> = Vec::new();
+/// What a content stream shows ([`shown_text`]).
+#[derive(Debug, Default, PartialEq)]
+struct Shown {
+    /// The bytes of the strings text operators show, with a space where the text moves.
+    text: Vec<u8>,
+    /// The strings in its marked-content properties (`/ActualText`, `/Alt`, `/E`), read as PDF text
+    /// strings ([`text_from_bytes`]) and separated by spaces.
+    properties: String,
+}
+
+/// The text a content stream shows: the strings given to `Tj`, `'`, `"` and `TJ`, in order, with a space
+/// where the text moves to another place and for a `TJ` adjustment wide enough to be a word space; and
+/// the strings of the property lists (`<< >>`) of its marked content. Inline pictures are skipped. Any
+/// other stream gives little or nothing.
+fn shown_text(data: &[u8]) -> Shown {
+    let mut shown = Shown::default();
     let mut moved = false;
     let mut strings: Vec<Vec<u8>> = Vec::new();
     let mut array: Option<Vec<Piece>> = None;
     let mut arrays: Vec<Vec<Piece>> = Vec::new();
+    // How many dictionaries deep the reader is: their strings are properties, not text shown. An operator
+    // ends them all (there is none inside a dictionary), so an unclosed one does not hide the rest.
+    let mut depth = 0usize;
     fn show(shown: &mut Vec<u8>, moved: &mut bool, text: &[u8]) {
         if *moved && !shown.is_empty() {
             shown.push(b' ');
@@ -1202,30 +1623,38 @@ fn shown_text(data: &[u8]) -> String {
                     at += 1;
                 }
             }
-            b'(' => {
-                let (text, next) = literal_string(data, at + 1);
-                match array.as_mut() {
-                    Some(pieces) => pieces.push(Piece::Text(text)),
-                    None => strings.push(text),
-                }
-                at = next;
-                continue;
-            }
             b'<' if data.get(at + 1) == Some(&b'<') => {
+                depth += 1;
                 at += 2;
                 continue;
             }
-            b'<' => {
-                let (text, next) = hex_string(data, at + 1);
-                match array.as_mut() {
-                    Some(pieces) => pieces.push(Piece::Text(text)),
-                    None => strings.push(text),
+            b'>' if depth > 0 && data.get(at + 1) == Some(&b'>') => {
+                depth -= 1;
+                at += 2;
+                continue;
+            }
+            b'(' | b'<' => {
+                let (text, next) = if data[at] == b'(' {
+                    literal_string(data, at + 1)
+                } else {
+                    hex_string(data, at + 1)
+                };
+                if depth > 0 {
+                    if !shown.properties.is_empty() {
+                        shown.properties.push(' ');
+                    }
+                    shown.properties.push_str(&text_from_bytes(&text));
+                } else {
+                    match array.as_mut() {
+                        Some(pieces) => pieces.push(Piece::Text(text)),
+                        None => strings.push(text),
+                    }
                 }
                 at = next;
                 continue;
             }
-            b'[' => array = Some(Vec::new()),
-            b']' => {
+            b'[' if depth == 0 => array = Some(Vec::new()),
+            b']' if depth == 0 => {
                 if let Some(pieces) = array.take() {
                     arrays.push(pieces);
                 }
@@ -1245,28 +1674,34 @@ fn shown_text(data: &[u8]) -> String {
                 }
                 let token = &data[start..at];
                 if let Some(number) = number(token) {
-                    if let Some(pieces) = array.as_mut() {
+                    if depth == 0
+                        && let Some(pieces) = array.as_mut()
+                    {
                         pieces.push(Piece::Space(number <= WORD_SPACE));
                     }
                     continue;
                 }
+                if matches!(token, b"true" | b"false" | b"null") {
+                    continue;
+                }
+                depth = 0;
                 match token {
                     b"Tj" => {
                         if let Some(text) = strings.last() {
-                            show(&mut shown, &mut moved, text);
+                            show(&mut shown.text, &mut moved, text);
                         }
                     }
                     b"'" | b"\"" => {
                         moved = true;
                         if let Some(text) = strings.last() {
-                            show(&mut shown, &mut moved, text);
+                            show(&mut shown.text, &mut moved, text);
                         }
                     }
                     b"TJ" => {
                         if let Some(pieces) = arrays.last() {
                             for piece in pieces {
                                 match piece {
-                                    Piece::Text(text) => show(&mut shown, &mut moved, text),
+                                    Piece::Text(text) => show(&mut shown.text, &mut moved, text),
                                     Piece::Space(true) => moved = true,
                                     Piece::Space(false) => {}
                                 }
@@ -1285,7 +1720,7 @@ fn shown_text(data: &[u8]) -> String {
         }
         at += 1;
     }
-    pdfdoc(&shown)
+    shown
 }
 
 fn is_space(byte: u8) -> bool {
@@ -1545,6 +1980,8 @@ fn subject(source: Source, edit: bool) -> (String, &'static str) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::value::RawValue;
+
     use super::*;
 
     fn text(codes: &[u32]) -> String {
@@ -1582,6 +2019,55 @@ mod tests {
             &normalize(&format!("{}{chinese}{}", text(&[0x8FD9]), text(&[0x6587]))),
             &found
         ));
+        // A Latin name written into Chinese text stands on its own.
+        let jane = needle("Jane");
+        assert!(contains(
+            &normalize(&format!("{}Jane{}", text(&[0x8FD9]), text(&[0x7684]))),
+            &jane
+        ));
+        // Korean particles are written joined to the name.
+        let korean = text(&[0xAE40, 0xBBFC, 0xC218]);
+        let found = needle(&korean);
+        assert!(contains(&format!("{korean}{}", text(&[0xC758])), &found));
+        // Vietnamese and Georgian separate words with spaces, whatever their letters' code points.
+        let vietnamese = text(&[0x48, 0x75, 0x1EC7]);
+        let found = needle(&vietnamese);
+        assert!(contains(&normalize(&format!("{vietnamese}, 1")), &found));
+        assert!(!contains(&normalize(&format!("{vietnamese}s")), &found));
+        let georgian = text(&[0x10DC, 0x10D8, 0x10DC, 0x10DD]);
+        let found = needle(&georgian);
+        assert!(!contains(&format!("{georgian}{}", text(&[0x10E1])), &found));
+        assert!(contains(&format!("({georgian})"), &found));
+    }
+
+    #[test]
+    fn compares_apostrophes_and_invisible_characters_alike() {
+        let name = needle(&format!("Se{}n O'Brien", text(&[0xE1])));
+        let drawn = format!("SE{}N O{}BRIEN", text(&[0xC1]), text(&[0x2019]));
+        assert!(contains(&normalize(&drawn), &name));
+        let hidden = format!(
+            "{}Se{}n O{}Bri{}en",
+            text(&[0xFEFF]),
+            text(&[0xE1]),
+            text(&[0x02BC]),
+            text(&[0x00AD])
+        );
+        assert!(contains(&normalize(&hidden), &name));
+    }
+
+    #[test]
+    fn tries_every_place_in_linear_time() {
+        // A later place, overlapping an earlier one, may be the one that stands on its own.
+        let found = needle("ab ab");
+        assert!(contains("xab ab ab", &found));
+        assert!(!contains("xab abx", &found));
+        // A value of 1,000 letters against a long run of the same letter: every place fails the word
+        // test, which a new search from each place would take about a thousand million steps to show.
+        let long = needle(&"a".repeat(1000));
+        let run = "a".repeat(1 << 20);
+        assert!(!contains(&run, &long));
+        assert!(contains(&format!("{run} {}", "a".repeat(1000)), &long));
+        assert!(!contains(&format!("{run} {}b", "a".repeat(1000)), &long));
     }
 
     #[test]
@@ -1591,10 +2077,23 @@ mod tests {
             removed.add(Source::OtherInfo, value);
         }
         assert!(removed.needles.is_empty(), "{:?}", removed.texts());
+        // Two letters of a script that separates words with spaces are too few, whatever its code points.
+        removed.add(Source::OtherInfo, &text(&[0x10DC, 0x10D8]));
+        assert!(removed.needles.is_empty(), "{:?}", removed.texts());
         removed.add(Source::OtherInfo, &text(&[0x738B, 0x4F1F]));
         removed.add(Source::OtherInfo, "Ann");
         removed.add(Source::OtherInfo, "ann");
         assert_eq!(removed.needles.len(), 2);
+        assert!(removed.needs_other_encodings());
+        let mut ascii = Removed::default();
+        ascii.add(Source::OtherInfo, "Example");
+        assert!(!ascii.needs_other_encodings());
+        ascii.add(Source::OtherInfo, "O'Brien");
+        assert!(ascii.needs_other_encodings());
+        // Words may be drawn with a non-breaking space between them.
+        let mut words = Removed::default();
+        words.add(Source::OtherInfo, "Jane Example");
+        assert!(words.needs_other_encodings());
     }
 
     #[test]
@@ -1635,33 +2134,222 @@ mod tests {
         assert_eq!(string_text(&leaf(r#""/Name""#)), None);
         assert_eq!(string_text(&leaf(r#""3 0 R""#)), None);
         assert_eq!(string_text(&leaf("12")), None);
+        // UTF-16 without a byte-order mark, as some writers store Latin text.
+        assert_eq!(
+            string_text(&leaf(r#""b:004a0061006e0065""#)).as_deref(),
+            Some("Jane")
+        );
+        assert_eq!(
+            string_text(&leaf(r#""b:4a0061006e006500""#)).as_deref(),
+            Some("Jane")
+        );
+        assert_eq!(text_from_bytes(&[0, 0x4A]), text(&[0, 0x4A]));
+        assert_eq!(text_from_bytes(&[0, 0, 0, 0x4A]), text(&[0, 0, 0, 0x4A]));
+    }
+
+    #[test]
+    fn reads_bytes_in_the_encodings_simple_fonts_use() {
+        let read = |bytes: &[u8], encoding: Encoding| -> String {
+            bytes.iter().map(|&byte| encoding.char(byte)).collect()
+        };
+        // An s with a caron, an apostrophe and an e with an acute, in each encoding.
+        assert_eq!(
+            read(b"\x9a\x92", Encoding::WinAnsi),
+            text(&[0x0161, 0x2019])
+        );
+        assert_eq!(read(b"\x9a\x92", Encoding::PdfDoc), text(&[0x0131, 0x2122]));
+        assert_eq!(
+            read(b"\x8e\xd5\x9f", Encoding::MacRoman),
+            text(&[0xE9, 0x2019, 0xFC])
+        );
+        assert_eq!(
+            read(b"caf\xe9", Encoding::WinAnsi),
+            text(&[0x63, 0x61, 0x66, 0xE9])
+        );
+        assert!(Encoding::WinAnsi.differs_from_pdfdoc(b"Nov\xe1\x9a"));
+        assert!(!Encoding::WinAnsi.differs_from_pdfdoc(b"Nov\xe1k"));
+        assert!(Encoding::MacRoman.differs_from_pdfdoc(b"Nov\xe1k"));
+        assert!(!Encoding::MacRoman.differs_from_pdfdoc(b"Novak"));
+    }
+
+    /// Every reading [`each_reading`] gives of `data`.
+    fn readings(data: &[u8], xmp: bool, other_encodings: bool) -> Vec<String> {
+        let mut texts = Vec::new();
+        each_reading(data, xmp, other_encodings, &mut |text| {
+            texts.push(text.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        texts
+    }
+
+    #[test]
+    fn reads_page_text_in_each_encoding_a_value_needs() {
+        // "Prepared by Tomas Novak" with an s caron (WinAnsi 0x9A) and two a acutes.
+        let content = b"BT /F1 12 Tf 72 700 Td (Prepared by Tom\\341\\232 Nov\\341k) Tj ET";
+        let name = needle(&format!(
+            "Tom{}{} Nov{}k",
+            text(&[0xE1]),
+            text(&[0x0161]),
+            text(&[0xE1])
+        ));
+        let found = |texts: &[String]| texts.iter().any(|text| contains(text, &name));
+        assert!(found(&readings(content, false, true)));
+        assert!(!found(&readings(content, false, false)));
+        // An e acute drawn with MacRomanEncoding (0x8E).
+        let mac = needle(&format!("Ren{}", text(&[0xE9])));
+        let texts = readings(b"BT (By Ren\\216) Tj ET", false, true);
+        assert!(texts.iter().any(|text| contains(text, &mac)));
+        // Words with a non-breaking space between them (0xA0 in WinAnsiEncoding, 0xCA in
+        // MacRomanEncoding), which PDFDocEncoding reads as other characters.
+        let words = needle("Jane Example");
+        for content in [
+            b"BT (By Jane\\240Example) Tj ET".as_slice(),
+            b"BT (By Jane\\312Example) Tj ET",
+        ] {
+            let found = |texts: &[String]| texts.iter().any(|text| contains(text, &words));
+            assert!(found(&readings(content, false, true)));
+            assert!(!found(&readings(content, false, false)));
+        }
+        // A stream that is text in a single-byte encoding is read in each one too; binary data is not.
+        let latin = b"author: Tom\xe1\x9a Nov\xe1k\n";
+        assert!(found(&readings(latin, false, true)));
+        let mut binary = latin.to_vec();
+        binary.extend([1u8, 2, 3, 4, 5].iter().cycle().take(100));
+        assert_eq!(
+            readings(&binary, false, true).len(),
+            readings(&binary, false, false).len()
+        );
     }
 
     #[test]
     fn reads_the_text_content_streams_show() {
         let content = b"BT /F1 12 Tf 72 700 Td [(Ja)20(ne)-333(Ex\\(a\\)mple)] TJ 0 -14 Td (Prepared by) Tj\n\
             <4a616e65> Tj ET\nBI /W 2 /H 1 /CS /G /BPC 8 ID \x00(\xff EI\nBT (\\101\\102C) Tj ET % (comment) Tj\n";
-        assert_eq!(shown_text(content), "Jane Ex(a)mple Prepared byJane ABC");
-        // Unterminated strings and arrays end with the data, without a panic.
-        assert_eq!(shown_text(b"BT (abc"), "");
-        assert_eq!(shown_text(b"[<4a"), "");
-        assert_eq!(shown_text(b"BI /W 1 ID xxxx"), "");
+        let shown = shown_text(content);
+        assert_eq!(pdfdoc(&shown.text), "Jane Ex(a)mple Prepared byJane ABC");
+        assert!(shown.properties.is_empty());
+        // Unterminated strings, arrays and dictionaries end with the data, without a panic.
+        assert_eq!(shown_text(b"BT (abc"), Shown::default());
+        assert_eq!(shown_text(b"[<4a"), Shown::default());
+        assert_eq!(shown_text(b"BI /W 1 ID xxxx"), Shown::default());
+        assert_eq!(
+            shown_text(b"<< /A (x"),
+            Shown {
+                properties: "x".to_owned(),
+                ..Shown::default()
+            }
+        );
+    }
+
+    #[test]
+    fn reads_the_strings_of_marked_content_properties() {
+        // The second dictionary is not closed: the operator after it ends it.
+        let content = b"/Span << /ActualText <FEFF004A0061006E0065> /Alt (Jane \\(J\\)) /MCID 0 \
+            /K [(in an array)] >> BDC BT (x) Tj ET EMC\n\
+            /P << /E (Example) BDC (shown) Tj";
+        let shown = shown_text(content);
+        assert_eq!(pdfdoc(&shown.text), "x shown");
+        assert_eq!(shown.properties, "Jane Jane (J) in an array Example");
     }
 
     #[test]
     fn decodes_xml_text_and_entities() {
+        let decode = |text: &str| Entities::new(text.chars()).collect::<String>();
         assert_eq!(
-            entities("a &amp; b &lt;x&gt; &#74;&#x61;ne &bogus; &"),
+            decode("a &amp; b &lt;x&gt; &#74;&#x61;ne &bogus; &"),
             "a & b <x> Jane &bogus; &"
         );
+        assert_eq!(decode("&&amp;&#x4A&#74;"), "&&&#x4AJ");
+        assert_eq!(decode("&#x0000004A;&#x00000004A;"), "J&#x00000004A;");
+        // Each `&` looks a few characters ahead at most.
+        let ampersands = "&".repeat(1 << 20);
+        assert_eq!(decode(&ampersands), ampersands);
         let utf16: Vec<u8> = "<x>Jane</x>"
             .encode_utf16()
             .flat_map(u16::to_be_bytes)
             .collect();
-        assert_eq!(xml_text(&utf16), "<x>Jane</x>");
+        assert_eq!(
+            read_as_text(&utf16, true, Encoding::PdfDoc),
+            ("<x>jane</x>".to_owned(), false)
+        );
         let little: Vec<u8> = "<x/>".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        assert_eq!(xml_text(&little), "<x/>");
-        assert_eq!(stream_text(b"caf\xe9"), text(&[0x63, 0x61, 0x66, 0xE9]));
+        assert_eq!(read_as_text(&little, true, Encoding::PdfDoc).0, "<x/>");
+        assert_eq!(
+            read_as_text(b"caf\xe9 &amp;", false, Encoding::PdfDoc),
+            (text(&[0x63, 0x61, 0x66, 0xE9, 0x20, 0x26]), true)
+        );
+        assert_eq!(
+            read_as_text(b"\xef\xbb\xbfJane", false, Encoding::PdfDoc).0,
+            "jane"
+        );
+    }
+
+    #[test]
+    fn knows_an_xmp_packet_by_how_it_starts() {
+        assert!(looks_like_xmp(
+            b"<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>"
+        ));
+        assert!(looks_like_xmp(
+            b"\xef\xbb\xbf\n  <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">"
+        ));
+        assert!(looks_like_xmp(
+            b"<?xml version=\"1.0\"?>\n<!-- a note -->\n<x:xapmeta xmlns:x=\"adobe:ns:meta/\">"
+        ));
+        let utf16: Vec<u8> = "<x:xmpmeta/>"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(looks_like_xmp(&utf16));
+        assert!(!looks_like_xmp(b"<?xml version=\"1.0\"?><form/>"));
+        assert!(!looks_like_xmp(b"BT (<x:xmpmeta>) Tj ET"));
+        assert!(!looks_like_xmp(b""));
+    }
+
+    #[test]
+    fn counts_what_the_search_spends() {
+        let mut budget = Budget::default();
+        for _ in 0..MAX_FETCH_RUNS {
+            budget.run().unwrap();
+        }
+        assert_eq!(budget.run(), Err(AppError::ArchiveLimitExceeded));
+        let mut budget = Budget::default();
+        budget.output(MAX_JSON_BYTES).unwrap();
+        assert_eq!(
+            budget.output(usize::MAX),
+            Err(AppError::ArchiveLimitExceeded)
+        );
+        let mut budget = Budget::default();
+        budget.text(1).unwrap();
+        assert_eq!(
+            budget.text(usize::try_from(MAX_SEARCH_TEXT).unwrap()),
+            Err(AppError::ArchiveLimitExceeded)
+        );
+    }
+
+    #[test]
+    fn finds_xmp_packets_by_the_entries_that_point_to_them() {
+        let doc = PdfJson::parse(
+            br#"{"version": 2, "encrypt": {"encrypted": false}, "pages": [{"object": "3 0 R"}],
+            "qpdf": [{"jsonversion": 2, "pdfversion": "1.7", "maxobjectid": 6}, {
+            "obj:1 0 R": {"value": {"/Type": "/Catalog", "/Pages": "2 0 R", "/Metadata": "4 0 R"}},
+            "obj:2 0 R": {"value": {"/Type": "/Pages", "/Kids": ["3 0 R"], "/Count": 1}},
+            "obj:3 0 R": {"value": {"/Type": "/Page", "/Parent": "2 0 R", "/Contents": "5 0 R",
+                "/Metadata": "6 0 R"}},
+            "obj:4 0 R": {"stream": {"dict": {"/Length": 10}}},
+            "obj:5 0 R": {"stream": {"dict": {"/Length": 20}}},
+            "obj:6 0 R": {"stream": {"dict": {"/Type": "/Metadata", "/Subtype": "/XML", "/Length": 30}}},
+            "trailer": {"value": {"/Root": "1 0 R", "/Size": 7}}}]}"#,
+        )
+        .unwrap();
+        let streams = searchable_streams(&doc, None).unwrap();
+        let xmp: Vec<(&str, bool)> = streams
+            .iter()
+            .map(|stream| (stream.reference.as_str(), stream.xmp))
+            .collect();
+        assert_eq!(xmp, [("4 0 R", true), ("5 0 R", false), ("6 0 R", true)]);
+        let streams = searchable_streams(&doc, Some("4 0 R")).unwrap();
+        assert_eq!(streams.len(), 2);
     }
 
     #[test]
@@ -1763,6 +2451,7 @@ mod tests {
         let old_info = BTreeMap::from([
             ("/Title".to_owned(), leaf(r#""u:Report""#)),
             ("/Author".to_owned(), leaf(r#""u:Jane Example""#)),
+            ("/Subject".to_owned(), leaf(r#""u:Ann Lee""#)),
             ("/Company".to_owned(), leaf(r#""u:Fictional Unit""#)),
             ("/Keywords".to_owned(), leaf(r#""u:kept keywords""#)),
         ]);
@@ -1770,9 +2459,12 @@ mod tests {
             fields: BTreeMap::from([(Field::Author, vec!["J. Example".to_owned()])]),
             ..OldPacket::default()
         };
+        // The new title holds the old one as a word; the new subject holds the old one only inside
+        // longer words, so the old subject is gone and is searched for.
         let edited = BTreeMap::from([
             (Field::Title, Edited::Set("Report 2024")),
             (Field::Author, Edited::Cleared),
+            (Field::Subject, Edited::Set("Joann Leeds")),
         ]);
         let removed = edit_removed(
             &old_info,
@@ -1785,6 +2477,7 @@ mod tests {
             [
                 (Source::Field(Field::Author), "jane example"),
                 (Source::Field(Field::Author), "j. example"),
+                (Source::Field(Field::Subject), "ann lee"),
                 (Source::OtherInfo, "fictional unit"),
             ]
         );

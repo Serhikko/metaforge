@@ -9,7 +9,8 @@
 //!   passed as empty values to stop that fallback. Perl also reads `lib`/`sitelib`/`vendorlib` folders from
 //!   those keys, which no environment setting can block; M5 adds a probe warning when such keys exist.
 //! - The working directory is an empty, app-private folder.
-//! - On Windows: no console window, and a kill-on-close job object so the process dies with MetaForge.
+//! - On Windows: no console window, and a kill-on-close job object so the process dies with MetaForge. A
+//!   one-shot run ([`run_once`]) is also held to [`RUN_MEMORY_LIMIT`] per process.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
@@ -22,6 +23,10 @@ use crate::platform::KillOnCloseJob;
 
 /// Most of ExifTool's messages (standard error) that a one-shot run reads.
 const MESSAGE_CAP: u64 = 64 * 1024;
+/// Memory each process of a one-shot run may commit: an allocation beyond it fails and ExifTool stops,
+/// so data that inflates without end (a compression bomb in a stream it decodes) cannot use up the
+/// computer's memory. The same limit as qpdf's.
+pub const RUN_MEMORY_LIMIT: usize = 1024 * 1024 * 1024;
 
 /// How to launch ExifTool on this platform: `program leading_args... -config "" args...`.
 /// On Windows `leading_args` is empty (exiftool.exe); on macOS/Linux (v1.1) it will hold the script path
@@ -70,7 +75,11 @@ pub fn minimal_env(spec: &SidecarSpec) -> Vec<(OsString, OsString)> {
 }
 
 pub fn spawn_sidecar(spec: &SidecarSpec, args: &[&OsStr]) -> io::Result<Sidecar> {
-    let job = KillOnCloseJob::new()?;
+    spawn_in(KillOnCloseJob::new()?, spec, args)
+}
+
+/// [`spawn_sidecar`] with the process put in `job`.
+fn spawn_in(job: KillOnCloseJob, spec: &SidecarSpec, args: &[&OsStr]) -> io::Result<Sidecar> {
     let mut command = Command::new(&spec.program);
     command
         .args(arguments(spec, args))
@@ -107,17 +116,18 @@ pub struct RunOutput {
     pub stderr: Vec<u8>,
 }
 
-/// Runs ExifTool once with `args` through [`spawn_sidecar`], with no standard input, and stops it (with
-/// anything it started) at `timeout`. Both output pipes are drained at once so neither can fill up and
-/// stall it; a reader that reaches its cap stops, which closes the pipe, so ExifTool's next write fails
-/// and it exits. Errors only when ExifTool cannot be started.
+/// Runs ExifTool once with `args` as [`spawn_sidecar`] does, with no standard input, each process held to
+/// [`RUN_MEMORY_LIMIT`], and stops it (with anything it started) at `timeout`. Both output pipes are
+/// drained at once so neither can fill up and stall it; a reader that reaches its cap stops, which closes
+/// the pipe, so ExifTool's next write fails and it exits. Errors only when ExifTool cannot be started.
 pub fn run_once(
     spec: &SidecarSpec,
     args: &[&OsStr],
     timeout: Duration,
     stdout_cap: usize,
 ) -> io::Result<RunOutput> {
-    let mut sidecar = spawn_sidecar(spec, args)?;
+    let job = KillOnCloseJob::with_process_memory_limit(RUN_MEMORY_LIMIT)?;
+    let mut sidecar = spawn_in(job, spec, args)?;
     drop(sidecar.child.stdin.take());
     let stdout = sidecar.child.stdout.take();
     let stderr = sidecar.child.stderr.take();

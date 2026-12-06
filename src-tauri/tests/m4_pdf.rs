@@ -2131,13 +2131,22 @@ fn hex(value: &str) -> String {
 const HELVETICA: &str = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
 
 /// A two-page document whose content repeats the metadata Strip removes: page 1 draws the author's name
-/// in kerned pieces, a bookmark holds the title, a comment by the author holds the subject, and a form
-/// field holds the author's name. The author is a hex string; the title (Cyrillic) and the subject
-/// (Chinese) are UTF-16.
+/// in kerned pieces; page 2 draws it again with the keywords (a name with an s caron, drawn in
+/// WinAnsiEncoding, whose code for it PDFDocEncoding reads as another letter) and gives the title as the
+/// actual text of its marked content; a bookmark holds the title, a comment by the author holds the
+/// subject, and a form field holds the author's name. The author is a hex string; the keywords are in
+/// PDFDocEncoding; the title (Cyrillic) and the subject (Chinese) are UTF-16, and so is the form field's
+/// value, without a byte-order mark.
 fn residue_objects() -> Vec<String> {
     let author = hex("Jane Example");
+    let author_utf16: String = "Jane Example"
+        .encode_utf16()
+        .map(|unit| format!("{unit:04X}"))
+        .collect();
     let title = "FEFF0422043504410442";
     let subject = "FEFF6D4B8BD5";
+    // "Tomas Novak" with an a acute in each and an s caron (0x9D in PDFDocEncoding, 0x9A in WinAnsi).
+    let keywords = "546F6DE19D204E6F76E16B";
     vec![
         // 1: the catalog, with an XMP packet (object 12).
         "<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R /AcroForm << /Fields [10 0 R] >> \
@@ -2158,7 +2167,13 @@ fn residue_objects() -> Vec<String> {
             "",
             "BT /F1 12 Tf 72 700 Td [(Prepared by J) 30 (ane) -250 (EXAMPLE)] TJ ET",
         ),
-        stream("", "BT /F1 12 Tf 72 700 Td (Nothing personal here) Tj ET"),
+        stream(
+            "",
+            &format!(
+                "/Span << /ActualText <{title}> >> BDC BT /F1 12 Tf 72 700 Td \
+                 (By Jane Example, keywords Tom\\341\\232 Nov\\341k) Tj ET EMC"
+            ),
+        ),
         // 7 and 8: the outline and its one bookmark.
         "<< /Type /Outlines /First 8 0 R /Last 8 0 R /Count 1 >>".to_owned(),
         format!("<< /Title <{title}> /Parent 7 0 R /Dest [3 0 R /Fit] >>"),
@@ -2168,11 +2183,12 @@ fn residue_objects() -> Vec<String> {
         ),
         // 10: a filled-in form field.
         format!(
-            "<< /FT /Tx /T (Name) /V <{author}> /Subtype /Widget /Rect [0 0 10 10] /P 3 0 R >>"
+            "<< /FT /Tx /T (Name) /V <{author_utf16}> /Subtype /Widget /Rect [0 0 10 10] /P 3 0 R >>"
         ),
         // 11: the document information.
         format!(
-            "<< /Author <{author}> /Title <{title}> /Subject <{subject}> /Producer (Fictional Writer) >>"
+            "<< /Author <{author}> /Title <{title}> /Subject <{subject}> /Keywords <{keywords}> \
+               /Producer (Fictional Writer) >>"
         ),
         stream(
             "/Type /Metadata /Subtype /XML",
@@ -2225,11 +2241,20 @@ fn strip_reports_removed_values_still_in_the_content() {
         assert_notes(
             &outcome,
             &[
-                "The author removed from the metadata still appears in the text of page 1, in the author or dates of 1 comment, and in 1 form field.",
-                "The title removed from the metadata still appears in 1 bookmark.",
+                "The author removed from the metadata still appears in the text of pages 1 and 2, in the author or dates of 1 comment, and in 1 form field.",
+                "The title removed from the metadata still appears in the text of page 2, and in 1 bookmark.",
                 "The subject removed from the metadata still appears in the text of 1 comment.",
+                "The keywords removed from the metadata still appear in the text of page 2.",
             ],
-            &["Jane", "Example", &title, &subject, "PDF producer"],
+            &[
+                "Jane",
+                "Example",
+                &title,
+                &subject,
+                "Tom",
+                "Nov",
+                "PDF producer",
+            ],
         );
         let report = scratch.inspect(&outcome.output_path).unwrap();
         assert!(report.info.is_empty() && !report.has_xmp);
@@ -2242,28 +2267,34 @@ fn strip_refuses_removed_values_left_in_metadata_it_cannot_remove() {
     let Some(scratch) = Scratch::new("leftover") else {
         return;
     };
-    let mut objects = residue_objects();
     // A second XMP packet that the catalog keeps under a name of its own (Strip removes the packets that
-    // `/Metadata` entries point to), naming the author with a character reference.
-    objects[0] = objects[0].replace(
-        "/Metadata 12 0 R",
-        "/Metadata 12 0 R /FictionalPacket 13 0 R",
-    );
-    objects.push(stream(
-        "/Type /Metadata /Subtype /XML",
-        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><x:note>by JANE&#32;example</x:note></x:xmpmeta>",
-    ));
-    assert!(objects[0].contains("13 0 R"));
-    let original = build_pdf("1.7", &objects, "/Root 1 0 R /Info 11 0 R");
-    let path = scratch.write("leftover.pdf", &original);
-    let id = scratch.add(&path);
-    let error = scratch.strip(id, false).unwrap_err().error;
-    assert!(
-        matches!(&error, AppError::UnsupportedFormat(message) if message.contains("also stored elsewhere in this PDF")),
-        "{error:?}"
-    );
-    assert_eq!(fs::read(&path).unwrap(), original);
-    assert_eq!(scratch.docs_entries(), ["leftover.pdf"]);
+    // `/Metadata` entries point to), naming the author with a character reference: once with the
+    // dictionary of a packet, once without, known by how its data starts.
+    for (name, dict) in [
+        ("typed.pdf", "/Type /Metadata /Subtype /XML"),
+        ("untyped.pdf", ""),
+    ] {
+        let mut objects = residue_objects();
+        objects[0] = objects[0].replace(
+            "/Metadata 12 0 R",
+            "/Metadata 12 0 R /FictionalPacket 13 0 R",
+        );
+        objects.push(stream(
+            dict,
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><x:note>by JANE&#32;example</x:note></x:xmpmeta>",
+        ));
+        assert!(objects[0].contains("13 0 R"));
+        let original = build_pdf("1.7", &objects, "/Root 1 0 R /Info 11 0 R");
+        let path = scratch.write(name, &original);
+        let id = scratch.add(&path);
+        let error = scratch.strip(id, false).unwrap_err().error;
+        assert!(
+            matches!(&error, AppError::UnsupportedFormat(message) if message.contains("also stored elsewhere in this PDF")),
+            "{name}: {error:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    assert_eq!(scratch.docs_entries(), ["typed.pdf", "untyped.pdf"]);
     scratch.assert_private_folder_empty();
 }
 
@@ -2474,6 +2505,88 @@ fn information_named_like_catalog_entries_is_told_apart() {
     scratch.assert_private_folder_empty();
 }
 
+/// A one-page document whose page draws in a colour space with an ICC profile, `profile` (object 5).
+/// ExifTool reads the profiles of colour spaces with some names (`CS0`, `Cs1`, `DefaultRGB`,
+/// `DefaultCMYK`) on the pages directly under the root of the page tree.
+fn profile_pdf(name: &str, profile: &str) -> Vec<u8> {
+    let objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+               /Resources << /ColorSpace << /{name} [/ICCBased 5 0 R] >> >> >>"
+        ),
+        stream("", &format!("/{name} cs 0.5 0.5 0.5 sc 0 0 100 100 re f")),
+        profile.to_owned(),
+        "<< /Author (Jane Example) /Title (Colour sample) >>".to_owned(),
+    ];
+    build_pdf("1.7", &objects, "/Root 1 0 R /Info 6 0 R")
+}
+
+#[test]
+fn colour_profiles_exiftool_cannot_read_do_not_stop_a_save() {
+    let Some(scratch) = Scratch::new("profiles") else {
+        return;
+    };
+    // ExifTool warns about each of these profiles, in the original as in the copy, which keeps the
+    // stream's bytes: data that is not a profile at all, a profile compressed in a way ExifTool cannot
+    // undo, and compressed data that is damaged (which qpdf's check reports for the original too).
+    let cases = [
+        (
+            "not-a-profile.pdf",
+            profile_pdf("Cs1", &stream("/N 3", &"x".repeat(200))),
+            true,
+        ),
+        (
+            "run-length.pdf",
+            profile_pdf("CS0", &stream("/N 3 /Filter /RunLengthDecode", "\x02abc")),
+            true,
+        ),
+        (
+            "damaged.pdf",
+            profile_pdf(
+                "Cs1",
+                &stream("/N 3 /Filter /FlateDecode", "not compressed"),
+            ),
+            false,
+        ),
+    ];
+    for (name, original, sound) in cases {
+        let path = scratch.write(name, &original);
+        assert_eq!(scratch.qpdf_check_passes(&path), sound, "{name}");
+        let id = scratch.add(&path);
+        let stripped = scratch.strip(id, false).unwrap();
+        let edited = scratch
+            .edit(
+                id,
+                &PdfEditRequest {
+                    title: set("New title"),
+                    ..PdfEditRequest::default()
+                },
+            )
+            .unwrap();
+        for outcome in [&stripped, &edited] {
+            assert_eq!(
+                has_warning(outcome, "already damaged in the original"),
+                !sound,
+                "{name}: {:?}",
+                outcome.warnings
+            );
+        }
+        assert!(
+            scratch
+                .inspect(&stripped.output_path)
+                .unwrap()
+                .info
+                .is_empty()
+        );
+        let report = scratch.inspect(&edited.output_path).unwrap();
+        assert_eq!(info_text(&report, "Title").as_deref(), Some("New title"));
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    scratch.assert_private_folder_empty();
+}
+
 #[test]
 fn copies_are_not_saved_without_a_working_exiftool() {
     let Some(scratch) = Scratch::new("no-exiftool") else {
@@ -2484,6 +2597,37 @@ fn copies_are_not_saved_without_a_working_exiftool() {
     let private = scratch.root.join("private");
     let sidecar = scratch.root.join("sidecar");
     let qpdf = || Qpdf::new(scratch.program.clone(), private.clone());
+    // The errors that a Strip and an Edit of `id` saved with `qpdf` end in.
+    let errors = |qpdf: &Qpdf, id: FileId| {
+        let strip = save_pdf_strip(
+            qpdf,
+            &scratch.journal,
+            &scratch.registry,
+            id,
+            &PdfStripRequest::default(),
+            SaveMode::Copy {
+                suffix: "_clean".to_owned(),
+            },
+            TargetOsTimestamps::default(),
+            false,
+        );
+        let edit = save_pdf_edit(
+            qpdf,
+            &scratch.journal,
+            &scratch.registry,
+            id,
+            &PdfEditRequest {
+                title: set("New title"),
+                ..PdfEditRequest::default()
+            },
+            SaveMode::Copy {
+                suffix: "_edited".to_owned(),
+            },
+            TargetOsTimestamps::default(),
+            false,
+        );
+        [strip.unwrap_err().error, edit.unwrap_err().error]
+    };
     let cases = [
         // None given: nothing is done.
         (qpdf(), AppError::PdfToolUnavailable),
@@ -2501,35 +2645,20 @@ fn copies_are_not_saved_without_a_working_exiftool() {
         ),
     ];
     for (qpdf, expected) in cases {
-        let strip = save_pdf_strip(
-            &qpdf,
-            &scratch.journal,
-            &scratch.registry,
-            id,
-            &PdfStripRequest::default(),
-            SaveMode::Copy {
-                suffix: "_clean".to_owned(),
-            },
-            TargetOsTimestamps::default(),
-            false,
-        );
-        assert_eq!(strip.unwrap_err().error, expected);
-        let edit = save_pdf_edit(
-            &qpdf,
-            &scratch.journal,
-            &scratch.registry,
-            id,
-            &PdfEditRequest {
-                title: set("New title"),
-                ..PdfEditRequest::default()
-            },
-            SaveMode::Copy {
-                suffix: "_edited".to_owned(),
-            },
-            TargetOsTimestamps::default(),
-            false,
-        );
-        assert_eq!(edit.unwrap_err().error, expected);
+        for error in errors(&qpdf, id) {
+            assert_eq!(error, expected);
+        }
+    }
+    // Without ExifTool nothing is done at all: the file is not even opened. A file that is gone once it
+    // was added shows this, as a save that has ExifTool finds it missing.
+    let gone = scratch.write("gone.pdf", &rich_pdf());
+    let gone_id = scratch.add(&gone);
+    fs::remove_file(&gone).unwrap();
+    for error in errors(&qpdf(), gone_id) {
+        assert_eq!(error, AppError::PdfToolUnavailable);
+    }
+    for error in errors(&scratch.qpdf, gone_id) {
+        assert_eq!(error, AppError::FileMissing);
     }
     assert_eq!(scratch.docs_entries(), ["report.pdf"]);
     scratch.assert_private_folder_empty();

@@ -132,8 +132,14 @@ fn text_change(label: &str, edit: &FieldEdit<String>) -> Result<Change, AppError
     Ok(match edit {
         FieldEdit::Leave => Change::Leave,
         FieldEdit::Clear => Change::Clear,
-        FieldEdit::Set { value } if value.is_empty() => Change::Clear,
         FieldEdit::Set { value } => {
+            // Byte-order marks at the start (text pasted from a file can begin with one) are left out: PDF
+            // readers take one there for the mark of the string's encoding and drop it, so they would read
+            // the value differently.
+            let value = value.trim_start_matches(|c| u32::from(c) == 0xFEFF);
+            if value.is_empty() {
+                return Ok(Change::Clear);
+            }
             if value.chars().count() > MAX_VALUE_CHARS {
                 return Err(AppError::InvalidProperty(format!(
                     "The {label} is too long: it may have at most 4,096 characters."
@@ -144,7 +150,7 @@ fn text_change(label: &str, edit: &FieldEdit<String>) -> Result<Change, AppError
                     "The {label} contains control characters that PDF metadata cannot hold."
                 )));
             }
-            Change::Set(value.clone())
+            Change::Set(value.to_owned())
         }
     })
 }
@@ -278,7 +284,7 @@ fn edit_private(
         }),
         other_xmp: crosscheck::other_xmp(&written).map_err(|_| AppError::VerificationFailed)?,
     };
-    crosscheck::confirm_edit(&crosscheck::read(qpdf, &output)?, &check)?;
+    crosscheck::confirm_edit(&crosscheck::read(qpdf, &output, input)?, &check)?;
 
     let removed = packet.is_none();
     let xmp_note = match (&target, &old_packet) {
@@ -930,6 +936,15 @@ mod tests {
         assert!(
             matches!(changes_err(&request), AppError::InvalidProperty(m) if m.contains("control"))
         );
+        // Byte-order marks at the start are left out, and a value of nothing else clears the field.
+        request.title = set("\u{FEFF}\u{FEFF}Report\u{FEFF}");
+        request.author = set("\u{FEFF}");
+        let found = changes(&request).unwrap();
+        assert_eq!(
+            found[&Field::Title],
+            Change::Set("Report\u{FEFF}".to_owned())
+        );
+        assert_eq!(found[&Field::Author], Change::Clear);
         request.title = FieldEdit::Leave;
         request.created = FieldEdit::Set {
             value: TypedTime::parse_iso("2020-06-30T08:15:30+02:00").unwrap(),

@@ -401,7 +401,7 @@ fn strip_private(
     )?;
     // Check 6: ExifTool reads none of the document information and no XMP.
     let info_keys = crosscheck::info_keys(&doc).map_err(json_error)?;
-    crosscheck::confirm_strip(&crosscheck::read(qpdf, &output)?, &info_keys)?;
+    crosscheck::confirm_strip(&crosscheck::read(qpdf, &output, input)?, &info_keys)?;
 
     Ok(Checked {
         output,

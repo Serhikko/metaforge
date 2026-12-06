@@ -1587,6 +1587,13 @@ fn summarise(
             "  {capped:4}  copies with more than {MAX_XMP_STREAMS} other XMP streams (only {MAX_XMP_STREAMS} read)"
         ));
     }
+    s.line(format!(
+        "  {:4}  copies saved with a note that a previous value is still found elsewhere in them",
+        saved
+            .iter()
+            .filter(|r| r.notes().iter().any(|note| corpus::is_found_note(note)))
+            .count()
+    ));
 
     // The notes given with the saved copies.
     let mut notes = BTreeMap::new();

@@ -1,9 +1,17 @@
 //! Check 6 of the structural verifier (PLAN §5.2): an independent, read-only reading of each written copy
 //! with ExifTool's PDF reader, which shares no code with qpdf. It confirms that the fields a save removed are
 //! gone and that the fields Edit set read back as set. A copy is refused when ExifTool reads it otherwise,
-//! when it reports an error or a warning ExifTool does not itself call minor, and when it cannot run at
-//! all: missing ([`AppError::PdfToolUnavailable`]), stopped at the deadline or giving no answer
+//! when it reports an error or a warning ExifTool does not itself call minor
+//! ([`AppError::VerificationFailed`]), when its output is over [`OUTPUT_CAP`]
+//! ([`AppError::ArchiveLimitExceeded`]), and when it cannot run at all: missing
+//! ([`AppError::PdfToolUnavailable`]), stopped at the deadline or by its memory limit, or giving no answer
 //! ([`AppError::PdfToolFailed`]).
+//!
+//! One kind of warning is accepted: ExifTool also decodes the colour profiles (ICC) of the colour spaces
+//! of the pages it reads, and warns when it cannot decode a stream or read a profile. Those streams are
+//! not metadata, and the save copies them unchanged, so such a warning about the copy is accepted when
+//! ExifTool gives it about the original just as often ([`read`]), as qpdf's warnings about damage the
+//! original already had are.
 //!
 //! ExifTool reads the document information (`/Info`), the catalog's XMP packet, and the XMP packets and
 //! application data of the pages and page-tree nodes directly under the root of the page tree. It names each
@@ -66,8 +74,9 @@ const KNOWN_INFO: [(&str, &str); 11] = [
     ("AAPL:Keywords", "AppleKeywords"),
 ];
 
-/// Tags (ID as the family 7 group gives it, and name) that ExifTool also gives to entries of the catalog, the
-/// page tree or application data: an `/Info` entry with one of these keys reads as the same tag.
+/// Tags (ID as the family 7 group gives it, and name) that ExifTool also gives from the catalog, the page
+/// tree, application data or the file's own structure (`Linearized`, which it gives for every PDF): an
+/// `/Info` entry with one of these keys reads as the same tag.
 const STRUCTURAL: [(&str, &str); 7] = [
     ("PageLayout", "PageLayout"),
     ("PageMode", "PageMode"),
@@ -148,9 +157,73 @@ impl Reading {
     }
 }
 
-/// Reads the private file `file` with ExifTool. ExifTool works in the private folder (as an ASCII path: its
-/// Windows launcher uses ANSI file calls) and is given the file's bare name.
-pub(super) fn read(qpdf: &Qpdf, file: &PrivateTempFile) -> Result<Reading, AppError> {
+/// The start of each warning ExifTool gives about stream data the save copies unchanged and that check 6
+/// does not rely on: a stream it cannot decode (`Image::ExifTool::PDF::DecodeStream`), and a colour
+/// profile it cannot read (`Image::ExifTool::ICC_Profile`, and the PDF reader's message when that fails).
+const COPIED_DATA_WARNINGS: [&str; 14] = [
+    "Unsupported Filter ",
+    "FlateDecode Predictor ",
+    "Error inflating stream",
+    "No Columns for decoding stream",
+    "Unsupported PNG filter ",
+    "LZWDecode Predictor ",
+    "LZWDecode EarlyChange ",
+    "LZW decompress error",
+    "ASCII85Decode error",
+    "Error processing ICC_Profile information",
+    "Bad length ICC_Profile ",
+    "Bad ICC_Profile table ",
+    "Invalid ICC ",
+    "Truncated ICC meta dictionary",
+];
+
+/// Reads the written copy `copy` with ExifTool and judges the reading ([`judge`]). A warning that is not
+/// minor refuses the copy, unless it is about stream data the save copies unchanged
+/// ([`COPIED_DATA_WARNINGS`]) and ExifTool gives it about the original (`original`, the private copy the
+/// save started from) at least as often.
+pub(super) fn read(
+    qpdf: &Qpdf,
+    copy: &PrivateTempFile,
+    original: &PrivateTempFile,
+) -> Result<Reading, AppError> {
+    let (reading, succeeded) = run(qpdf, copy)?;
+    judge(&reading, succeeded)?;
+    let warnings = warnings(&reading);
+    if warnings.is_empty() {
+        return Ok(reading);
+    }
+    if !about_copied_data(&warnings) {
+        return Err(AppError::VerificationFailed);
+    }
+    let before = run(qpdf, original)
+        .map(|(reading, _)| self::warnings(&reading))
+        .map_err(|_| AppError::VerificationFailed)?;
+    if !inherited(&warnings, &before) {
+        return Err(AppError::VerificationFailed);
+    }
+    Ok(reading)
+}
+
+/// Whether every warning is about stream data the save copies unchanged ([`COPIED_DATA_WARNINGS`]).
+fn about_copied_data(warnings: &BTreeMap<String, usize>) -> bool {
+    warnings.keys().all(|text| {
+        COPIED_DATA_WARNINGS
+            .iter()
+            .any(|start| text.starts_with(start))
+    })
+}
+
+/// Whether the original gives every warning about the copy at least as often.
+fn inherited(warnings: &BTreeMap<String, usize>, original: &BTreeMap<String, usize>) -> bool {
+    warnings
+        .iter()
+        .all(|(text, count)| original.get(text).is_some_and(|known| known >= count))
+}
+
+/// Runs ExifTool on the private file `file` and returns its reading and whether it exited cleanly.
+/// ExifTool works in the private folder (as an ASCII path: its Windows launcher uses ANSI file calls) and is
+/// given the file's bare name.
+fn run(qpdf: &Qpdf, file: &PrivateTempFile) -> Result<(Reading, bool), AppError> {
     let mut spec = qpdf.exiftool().ok_or(AppError::PdfToolUnavailable)?.clone();
     spec.work_dir = platform::ascii_path(qpdf.private_dir()).ok_or(AppError::PdfToolUnavailable)?;
     let mut args: Vec<&OsStr> = ARGS.iter().map(OsStr::new).collect();
@@ -166,25 +239,41 @@ pub(super) fn read(qpdf: &Qpdf, file: &PrivateTempFile) -> Result<Reading, AppEr
     let Some(reading) = parse(&ran.stdout) else {
         return Err(AppError::PdfToolFailed);
     };
-    judge(&reading, status.success())?;
-    Ok(reading)
+    Ok((reading, status.success()))
 }
 
-/// Whether ExifTool read the copy as a PDF without trouble: no error, no warning other than a minor one, the
-/// file type it gives a PDF (`AI` when application data names Adobe Illustrator and the file name does not
-/// end in `.pdf`, as a private copy's does not), and a clean exit.
-fn judge(reading: &Reading, succeeded: bool) -> Result<(), AppError> {
-    let messages = |name: &'static str| reading.find("ExifTool", name, name);
-    let minor = |value: &Value| match value {
-        Value::Text(text) => {
+/// The warnings of a reading that ExifTool does not call minor, each with how often it was given (ExifTool
+/// gives a repeated warning once, ending in ` [xN]`).
+fn warnings(reading: &Reading) -> BTreeMap<String, usize> {
+    let mut found = BTreeMap::new();
+    for tag in reading.find("ExifTool", "Warning", "Warning") {
+        for value in &tag.values {
+            let text = match value {
+                Value::Text(text) => text.as_str(),
+                Value::Number(raw) => raw.as_str(),
+                Value::Bool(true) => "true",
+                Value::Bool(false) => "false",
+            };
             let start: String = text.chars().take(7).collect();
-            start.eq_ignore_ascii_case("[minor]")
+            if start.eq_ignore_ascii_case("[minor]") {
+                continue;
+            }
+            let (text, count) = text
+                .strip_suffix(']')
+                .and_then(|rest| rest.rsplit_once(" [x"))
+                .and_then(|(text, count)| Some((text, count.parse::<usize>().ok()?)))
+                .unwrap_or((text, 1));
+            *found.entry(text.to_owned()).or_insert(0) += count;
         }
-        _ => false,
-    };
-    if messages("Error").next().is_some()
-        || messages("Warning").any(|tag| !tag.values.iter().all(minor))
-    {
+    }
+    found
+}
+
+/// Whether ExifTool read the copy as a PDF without trouble: no error, the file type it gives a PDF (`AI` when
+/// application data names Adobe Illustrator and the file name does not end in `.pdf`, as a private copy's
+/// does not), and a clean exit. Its warnings are judged by [`read`].
+fn judge(reading: &Reading, succeeded: bool) -> Result<(), AppError> {
+    if reading.find("ExifTool", "Error", "Error").next().is_some() {
         return Err(AppError::VerificationFailed);
     }
     let file_type: Vec<&Tag> = reading.find("File", "FileType", "FileType").collect();
@@ -730,11 +819,11 @@ mod tests {
             r#"[{"File:ID-FileType:FileType":"PDF","ExifTool:ID-Warning:Warning":"[minor] Something"}]"#,
         );
         assert!(judge(&fine, true).is_ok());
+        assert!(warnings(&fine).is_empty());
         assert!(matches!(judge(&fine, false), Err(AppError::PdfToolFailed)));
         let illustrator = reading(r#"[{"File:ID-FileType:FileType":"AI"}]"#);
         assert!(judge(&illustrator, true).is_ok());
         for json in [
-            r#"[{"File:ID-FileType:FileType":"PDF","ExifTool:ID-Warning:Warning":"Error reading Info object"}]"#,
             r#"[{"File:ID-FileType:FileType":"PDF","ExifTool:ID-Error:Error":"File format error"}]"#,
             r#"[{"File:ID-FileType:FileType":"JPEG"}]"#,
             r#"[{"SourceFile":"x"}]"#,
@@ -747,6 +836,52 @@ mod tests {
                 "{json}"
             );
         }
+        // A warning about anything but copied stream data refuses the copy whatever the original gives.
+        let warned = reading(
+            r#"[{"File:ID-FileType:FileType":"PDF","ExifTool:ID-Warning:Warning":"Error reading Info object"}]"#,
+        );
+        assert!(!about_copied_data(&warnings(&warned)));
+    }
+
+    #[test]
+    fn accepts_warnings_about_copied_data_the_original_gives_as_often() {
+        let copy = reading(
+            r#"[{"File:ID-FileType:FileType":"PDF",
+            "ExifTool:ID-Warning:Warning":"Error inflating stream [x2]",
+            "ExifTool:Copy1:ID-Warning:Warning":"Bad length ICC_Profile (length 2021161080)",
+            "ExifTool:Copy2:ID-Warning:Warning":"[Minor] Ignored duplicate Info dictionary",
+            "ExifTool:Copy3:ID-Warning:Warning":"Unsupported Filter /RunLengthDecode"}]"#,
+        );
+        let found = warnings(&copy);
+        let counted = |entries: &[(&str, usize)]| -> BTreeMap<String, usize> {
+            entries
+                .iter()
+                .map(|(text, count)| ((*text).to_owned(), *count))
+                .collect()
+        };
+        assert_eq!(
+            found,
+            counted(&[
+                ("Bad length ICC_Profile (length 2021161080)", 1),
+                ("Error inflating stream", 2),
+                ("Unsupported Filter /RunLengthDecode", 1),
+            ])
+        );
+        assert!(about_copied_data(&found));
+        let original = counted(&[
+            ("Bad length ICC_Profile (length 2021161080)", 1),
+            ("Error inflating stream", 3),
+            ("Error reading Info object", 1),
+            ("Unsupported Filter /RunLengthDecode", 1),
+        ]);
+        assert!(inherited(&found, &original));
+        let fewer = counted(&[
+            ("Bad length ICC_Profile (length 2021161080)", 1),
+            ("Error inflating stream", 1),
+            ("Unsupported Filter /RunLengthDecode", 1),
+        ]);
+        assert!(!inherited(&found, &fewer));
+        assert!(!inherited(&found, &BTreeMap::new()));
     }
 
     #[test]

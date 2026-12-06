@@ -464,10 +464,17 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
             _ => return None,
         }))
     };
-    let bytes: Vec<u8> = text
-        .bytes()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .collect();
+    // Copied only when there is white space to leave out (qpdf writes none).
+    let filtered: Vec<u8>;
+    let bytes: &[u8] = if text.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        filtered = text
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect();
+        &filtered
+    } else {
+        text.as_bytes()
+    };
     if !bytes.len().is_multiple_of(4) {
         return None;
     }
