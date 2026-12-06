@@ -959,7 +959,7 @@ fn info_entries(doc: &PdfJson, info: &Node) -> Result<(Vec<InfoEntry>, usize), J
     let Some(Node::Dict(entries)) = doc.resolve(info)? else {
         return Ok((Vec::new(), 0));
     };
-    if typed_as_other_part(&entries) {
+    if typed_as_other_part(doc, &entries)? {
         return Ok((Vec::new(), 0));
     }
     // Several entries may point to one (possibly large) object; it is read once.
@@ -1205,22 +1205,30 @@ fn holds_text(node: &Node) -> bool {
 }
 
 /// Whether a dictionary the trailer's `/Info` points to is some other part of the document (the page
-/// tree, for example): its `/Type` is a name other than `/Info`, or is held in another object (document
-/// information holds its values directly, so what that object holds is not looked at). A `/Type` held as
-/// text, such as `(Article)`, is an entry of the document information like any other.
-fn typed_as_other_part(dict: &BTreeMap<String, Node>) -> bool {
-    dict.get("/Type")
-        .and_then(Node::as_text)
-        .is_some_and(|text| (text.starts_with('/') && text != "/Info") || is_reference(&text))
+/// tree, for example): its `/Type`, followed when it is held in another object, names another part
+/// ([`names_other_part`]). A `/Type` held as text, such as `(Article)`, or pointing to an object the file
+/// does not have (which reads as no entry), is an entry of the document information like any other.
+fn typed_as_other_part(doc: &PdfJson, dict: &BTreeMap<String, Node>) -> Result<bool, JsonError> {
+    let Some(kind) = dict.get("/Type") else {
+        return Ok(false);
+    };
+    Ok(doc.resolve(kind)?.as_ref().is_some_and(names_other_part))
+}
+
+/// A `/Type` value that makes a dictionary some other part of the document than its information: a name
+/// other than `/Info`.
+fn names_other_part(kind: &Node) -> bool {
+    kind.as_text()
+        .is_some_and(|text| text.starts_with('/') && text != "/Info")
 }
 
 /// A document information dictionary: a plain dictionary (not a stream), not typed as some other part of
-/// the document ([`typed_as_other_part`]), whose values are all held directly (strings, names, numbers),
-/// as `/Info` values are.
+/// the document ([`names_other_part`]), whose values are all held directly (strings, names, numbers), as
+/// `/Info` values usually are.
 fn is_info_dict(object: &PdfObject) -> bool {
     match object {
         PdfObject::Value(Node::Dict(dict)) => {
-            !typed_as_other_part(dict)
+            !dict.get("/Type").is_some_and(names_other_part)
                 && dict.values().all(|value| {
                     matches!(value, Node::Leaf(_))
                         && !value.as_text().is_some_and(|text| is_reference(&text))
@@ -1625,21 +1633,45 @@ mod tests {
         assert!(is_info_dict(&info) && is_info_dict(&text_type) && is_info_dict(&info_type));
         assert!(!is_info_dict(&pointing) && !is_info_dict(&typed) && !is_info_dict(&nested));
 
-        // Only a name other than `/Info`, or a `/Type` held in another object, makes a dictionary some
-        // other part of the document.
-        let typed_by =
-            |value: &str| match parse(&format!(r#"{{"value":{{"/Type":{value}}}}}"#)).unwrap() {
-                PdfObject::Value(Node::Dict(dict)) => typed_as_other_part(&dict),
-                _ => panic!("not a dictionary"),
+        // Only a name other than `/Info` makes a dictionary some other part of the document, also when
+        // the dictionary holds it in another object; text, `/Info`, a number or an object the file does
+        // not have do not.
+        let file = doc(
+            r#""obj:1 0 R":{"value":{"/Type":"/Catalog"}},
+               "obj:2 0 R":{"value":"/Pages"},
+               "obj:3 0 R":{"value":"/Info"},
+               "obj:4 0 R":{"value":"u:Article"},
+               "trailer":{"value":{"/Root":"1 0 R","/Size":5}}"#,
+            "1.7",
+        );
+        let typed_by = |value: &str| {
+            let dict = if value.is_empty() {
+                r#"{"value":{"/Author":"u:A"}}"#.to_owned()
+            } else {
+                format!(r#"{{"value":{{"/Type":{value}}}}}"#)
             };
-        assert!(typed_by(r#""/Pages""#) && typed_by(r#""7 0 R""#));
-        for value in [r#""/Info""#, r#""u:Article""#, r#""b:ff""#, "3", "null"] {
+            match parse(&dict).unwrap() {
+                PdfObject::Value(Node::Dict(dict)) => typed_as_other_part(&file, &dict).unwrap(),
+                _ => panic!("not a dictionary"),
+            }
+        };
+        assert!(typed_by(r#""/Pages""#) && typed_by(r#""2 0 R""#));
+        for value in [
+            r#""/Info""#,
+            r#""3 0 R""#,
+            r#""u:Article""#,
+            r#""4 0 R""#,
+            r#""9 0 R""#,
+            r#""b:ff""#,
+            "3",
+            "null",
+            "",
+        ] {
             assert!(!typed_by(value), "{value}");
         }
-        let untyped = parse(r#"{"value":{"/Author":"u:A"}}"#).unwrap();
-        assert!(
-            matches!(&untyped, PdfObject::Value(Node::Dict(dict)) if !typed_as_other_part(dict))
-        );
+        // A dictionary holding its `/Type` in another object is not one whose values are all direct.
+        let indirect_type = parse(r#"{"value":{"/Type":"3 0 R","/Author":"u:A"}}"#).unwrap();
+        assert!(!is_info_dict(&indirect_type));
     }
 
     #[test]

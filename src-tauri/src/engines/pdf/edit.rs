@@ -286,7 +286,7 @@ fn refuse_shared_info(doc: &PdfJson, pointers: &BTreeMap<&str, usize>) -> Result
     let PdfObject::Value(Node::Dict(dict)) = &object else {
         return Ok(());
     };
-    if typed_as_other_part(dict) {
+    if typed_as_other_part(doc, dict).map_err(json_error)? {
         return Ok(());
     }
     let pointed = |target: &str| pointers.get(target).copied().unwrap_or(0);
@@ -394,7 +394,7 @@ fn old_info(doc: &PdfJson) -> Result<OldInfo, JsonError> {
         return Ok(old);
     };
     // A dictionary typed as something else is some other part of the document, not information.
-    if typed_as_other_part(&dict) {
+    if typed_as_other_part(doc, &dict)? {
         return Ok(old);
     }
     for (key, value) in dict {

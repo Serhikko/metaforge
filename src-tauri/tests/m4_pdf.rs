@@ -1906,7 +1906,7 @@ fn edit_writes_new_information_when_info_points_to_something_else() {
         return;
     };
     // The trailer's /Info points to the page tree, which holds no document information, or to a
-    // dictionary whose /Type is held in another object (13 and 14), which document information never is.
+    // dictionary whose /Type, held in another object, names the page tree too (13 and 14).
     let mut indirect_type = rich_objects();
     indirect_type.push("<< /Type 14 0 R /Department (Fictional Unit) >>".to_owned());
     indirect_type.push("/Pages".to_owned());
@@ -1943,6 +1943,64 @@ fn edit_writes_new_information_when_info_points_to_something_else() {
             "{name}"
         );
         assert_eq!(info_text(&report, "Title").as_deref(), Some("Fresh title"));
+    }
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn edit_reads_information_whose_type_is_held_in_another_object() {
+    let Some(scratch) = Scratch::new("edit-info-indirect-info-type") else {
+        return;
+    };
+    // A /Type held in another object (13) that holds the name /Info, or pointing to an object the file
+    // does not have (which reads as no entry), leaves the dictionary document information like any
+    // other: inspection lists its entries and Edit keeps those the request leaves alone.
+    for (name, type_object) in [
+        ("info-type-in-object.pdf", Some("/Info")),
+        ("info-type-missing.pdf", None),
+    ] {
+        let mut objects = edit_objects(false);
+        objects[8] = objects[8].replace("<< /Department", "<< /Type 13 0 R /Department");
+        assert!(objects[8].contains("/Type 13 0 R"));
+        objects.extend(type_object.map(str::to_owned));
+        let path = scratch.write(name, &build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R"));
+        let before = scratch.inspect(&path).unwrap();
+        assert_eq!(
+            info_text(&before, "Department").as_deref(),
+            Some("Fictional Unit"),
+            "{name}"
+        );
+        assert_eq!(
+            info_text(&before, "Author").as_deref(),
+            Some("Jane Example"),
+            "{name}"
+        );
+        let id = scratch.add(&path);
+        let request = PdfEditRequest {
+            title: set("Typed title"),
+            author: FieldEdit::Clear,
+            ..PdfEditRequest::default()
+        };
+        let outcome = scratch.edit(id, &request).unwrap();
+        assert!(scratch.qpdf_check_passes(&outcome.output_path), "{name}");
+        assert!(
+            !contains(&fs::read(&outcome.output_path).unwrap(), "Jane Example"),
+            "{name}"
+        );
+        let report = scratch.inspect(&outcome.output_path).unwrap();
+        assert_eq!(
+            info_text(&report, "Title").as_deref(),
+            Some("Typed title"),
+            "{name}"
+        );
+        assert_eq!(info_text(&report, "Author"), None, "{name}");
+        for (key, value) in [
+            ("Department", "Fictional Unit"),
+            ("Producer", "Fictional Writer 1.0"),
+            ("CreationDate", "D:20200101120000Z"),
+        ] {
+            assert_eq!(info_text(&report, key).as_deref(), Some(value), "{name}");
+        }
     }
     scratch.assert_private_folder_empty();
 }
