@@ -1,4 +1,4 @@
-PDF engine Strip over 500 files (qpdf: qpdf version 12.4.2; pdftoppm: pdftoppm version 26.08.0; pages rendered at 50 dpi)
+PDF engine Strip over 500 files (qpdf: qpdf version 12.4.2; pdftoppm: pdftoppm version 26.08.0; ExifTool: 13.64; pages rendered at 50 dpi)
 Comment authors anonymised (--anonymise-comments)
 
 Worker processes:
@@ -45,11 +45,46 @@ Saved outputs (440):
      0  output still has a stripped key, a trailer /Info or (with --anonymise-comments) a comment author or date, or qpdf could not read it
   Rendered pages compared: 877 (pages 1, 2 and last; every page, up to 300, of the copies with check warnings)
    877  identical
+    66  copies saved with a note that a value Strip removed is still found elsewhere in them
      0  files left something in the engine's private folder
 
-Engine peak working set: 55.2 MB (for a 2.2 MB file)
-Slowest file: 11.5 s to inspect and strip (a 2.2 MB file)
-Total time over all files (incl. checks): 721 s
+Notes that a removed value is still found elsewhere (numbers as N):
+     1  Other document information removed from the metadata still appears in other parts of the document.
+     1  Other document information removed from the metadata still appears in the text of page N, and in other parts of the document.
+     1  The PDF producer removed from the metadata still appears in other parts of the document.
+     6  The author removed from the metadata still appears in other parts of the document.
+     2  The author removed from the metadata still appears in the text of N pages.
+     2  The author removed from the metadata still appears in the text of page N, and in other parts of the document.
+     9  The author removed from the metadata still appears in the text of page N.
+     1  The author removed from the metadata still appears in the text of pages N and N.
+     3  The author removed from the metadata still appears in the text of pages N, N and N.
+     1  The author removed from the metadata still appears in the text of pages N, N, N, N and N.
+     9  The creating application removed from the metadata still appears in other parts of the document.
+     2  The creating application removed from the metadata still appears in the text of page N, and in other parts of the document.
+     3  The creating application removed from the metadata still appears in the text of page N.
+     1  The creating application removed from the metadata still appears in the text of pages N and N.
+     1  The creating application removed from the metadata still appears in the text of pages N, N, N and N.
+    12  The creation date removed from the metadata still appears in other parts of the document.
+     3  The keywords removed from the metadata still appear in the text of page N.
+    17  The modification date removed from the metadata still appears in other parts of the document.
+     1  The names of the comment authors that were replaced still appear in the text of page N.
+     1  The subject removed from the metadata still appears in other parts of the document.
+     3  The subject removed from the metadata still appears in the text of N pages.
+     8  The subject removed from the metadata still appears in the text of page N.
+     1  The subject removed from the metadata still appears in the text of pages N, N and N.
+     1  The title removed from the metadata still appears in N bookmark.
+     1  The title removed from the metadata still appears in N bookmarks.
+     2  The title removed from the metadata still appears in other parts of the document.
+     3  The title removed from the metadata still appears in the text of N pages.
+    11  The title removed from the metadata still appears in the text of page N.
+     2  The title removed from the metadata still appears in the text of pages N and N.
+     2  The title removed from the metadata still appears in the text of pages N, N and N.
+     1  The title removed from the metadata still appears in the text of pages N, N, N and N, in N bookmark, and in other parts of the document.
+     1  The title removed from the metadata still appears in the text of pages N, N, N, N and N.
+
+Engine peak working set: 66.2 MB (for a 2.2 MB file)
+Slowest file: 15.3 s to inspect and strip (a 3.8 MB file)
+Total time over all files (incl. checks): 832 s
 
 Against the plain qpdf run: 440 saved by both; 18 saved by plain qpdf but refused by the engine; 0 saved only by the engine
     13  pdf_damaged: This PDF is damaged, or built in a way MetaForge cannot read exactly, so it was not changed. Saving it again from a PDF program may fix this.

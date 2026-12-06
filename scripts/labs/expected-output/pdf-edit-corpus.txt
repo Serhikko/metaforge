@@ -1,4 +1,4 @@
-PDF engine Edit over 500 files (qpdf: qpdf version 12.4.2; pdftoppm: pdftoppm version 26.08.0; pages rendered at 50 dpi)
+PDF engine Edit over 500 files (qpdf: qpdf version 12.4.2; pdftoppm: pdftoppm version 26.08.0; ExifTool: 13.64; pages rendered at 50 dpi)
 Request: a title in accented Latin letters, a subject of two Chinese characters, the author cleared, other fields kept, signed files confirmed
 
 Worker processes:
@@ -44,10 +44,43 @@ What the copies hold (443 read through qpdf):
      1  first /ID new without a note
     26  copies with XMP streams other than the catalog's (231 streams, 231 of them read here)
 
-Notes given with the saved copies:
+Notes given with the saved copies (numbers as N in those that say where a value is still found):
      8  Some content in this PDF (such as a picture or a page's drawing) was already damaged in the original; it was copied unchanged.
    334  The copy keeps the original's permanent file identifier, which can link the two files.
     18  The digital signature in this PDF is not valid in the edited copy.
+     3  The previous author still appears in other document information, which was not changed, and in other fields of the XMP metadata, which were not changed.
+     8  The previous author still appears in other document information, which was not changed.
+     4  The previous author still appears in other parts of the document.
+     1  The previous author still appears in the XMP metadata of N part of the document (such as a picture), which was not changed, and in other parts of the document.
+     1  The previous author still appears in the XMP metadata of N parts of the document (such as a picture), which was not changed, and in other parts of the document.
+     3  The previous author still appears in the author or dates of N comment.
+     1  The previous author still appears in the private data of applications that edited the file, which was not changed.
+     2  The previous author still appears in the text of N pages.
+     2  The previous author still appears in the text of page N, and in other parts of the document.
+     1  The previous author still appears in the text of page N, and in the private data of applications that edited the file, which was not changed.
+     9  The previous author still appears in the text of page N.
+     1  The previous author still appears in the text of pages N and N.
+     3  The previous author still appears in the text of pages N, N and N.
+     1  The previous author still appears in the text of pages N, N, N, N and N.
+     1  The previous subject still appears in the XMP metadata of N part of the document (such as a picture), which was not changed, and in other parts of the document.
+     3  The previous subject still appears in the text of N pages.
+     1  The previous subject still appears in the text of page N, and in other document information, which was not changed.
+     7  The previous subject still appears in the text of page N.
+     1  The previous subject still appears in the text of pages N, N and N.
+     1  The previous title still appears in N bookmark.
+     1  The previous title still appears in N bookmarks.
+     3  The previous title still appears in other document information, which was not changed.
+     1  The previous title still appears in other parts of the document.
+     1  The previous title still appears in the XMP metadata of N part of the document (such as a picture), which was not changed, and in other parts of the document.
+     4  The previous title still appears in the private data of applications that edited the file, which was not changed.
+     3  The previous title still appears in the text of N pages.
+     1  The previous title still appears in the text of page N, and in N bookmark.
+     1  The previous title still appears in the text of page N, and in other document information, which was not changed.
+    10  The previous title still appears in the text of page N.
+     2  The previous title still appears in the text of pages N and N.
+     2  The previous title still appears in the text of pages N, N and N.
+     1  The previous title still appears in the text of pages N, N, N and N, in N bookmark, and in other parts of the document.
+     1  The previous title still appears in the text of pages N, N, N, N and N.
     57  This PDF also has metadata that Edit does not change (XMP attached to pages or pictures, application data or thumbnails); Strip removes it.
     61  This PDF claims to be an archival PDF (PDF/A). The edited copy keeps the claim, but MetaForge does not check the PDF/A rules, so a PDF/A checker may no longer accept it.
      3  This PDF was marked as accessible (PDF/UA) in its XMP metadata; the edited copy no longer carries that mark.
@@ -56,12 +89,12 @@ Notes given with the saved copies:
 The original's author (text of 3 or more characters, 161 copies), where it still occurs:
     10  in an /Info entry the request kept (a creating application, for example)
     85  in the original's catalog packet; 2 in the copy's (in values of fields the request left alone)
-     2  in XMP streams Edit does not change; 2 of these copies have the note that Edit leaves such metadata
+     2  in XMP streams Edit does not change; 2 of these copies have the note that Edit leaves such metadata, 2 the note that the previous author still appears there (2 copies have that note in all)
      4  in uncompressed XMP packets in the copy's bytes; 86 in the original's
 
-Engine peak working set: 74.1 MB (for a 2.2 MB file)
-Slowest file: 10.3 s to edit (a 2.2 MB file)
-Total time over all files (incl. checks): 742 s
+Engine peak working set: 84.6 MB (for a 2.2 MB file)
+Slowest file: 10.0 s to edit (a 2.2 MB file)
+Total time over all files (incl. checks): 815 s
 
 Against the plain qpdf run: 443 saved by both; 15 saved by plain qpdf but refused by the engine; 0 saved only by the engine
     13  pdf_damaged: This PDF is damaged, or built in a way MetaForge cannot read exactly, so it was not changed. Saving it again from a PDF program may fix this.
