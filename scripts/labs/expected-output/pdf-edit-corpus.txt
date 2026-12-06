@@ -82,7 +82,7 @@ Notes given with the saved copies (numbers as N in those that say where a value 
      2  The previous title still appears in the text of pages N, N and N.
      1  The previous title still appears in the text of pages N, N, N and N, in N bookmark, and in other parts of the document.
      1  The previous title still appears in the text of pages N, N, N, N and N.
-    57  This PDF also has metadata that Edit does not change (XMP attached to pages or pictures, application data or thumbnails); Strip removes it.
+    63  This PDF also has metadata that Edit does not change (XMP attached to pages or pictures, application data, thumbnails, or details of included files, merged documents or layers); Strip removes it.
     61  This PDF claims to be an archival PDF (PDF/A). The edited copy keeps the claim, but MetaForge does not check the PDF/A rules, so a PDF/A checker may no longer accept it.
      3  This PDF was marked as accessible (PDF/UA) in its XMP metadata; the edited copy no longer carries that mark.
    214  This PDF's XMP metadata was replaced with a short version that holds only the document information; anything else it held, such as editing history and document IDs, was removed.
@@ -94,8 +94,8 @@ The original's author (text of 3 or more characters, 161 copies), where it still
      4  in uncompressed XMP packets in the copy's bytes; 86 in the original's
 
 Engine peak working set: 77.6 MB (for a 2.2 MB file)
-Slowest file: 9.0 s to edit (a 3.8 MB file)
-Total time over all files (incl. checks): 836 s
+Slowest file: 8.0 s to edit (a 2.2 MB file)
+Total time over all files (incl. checks): 834 s
 
 Against the plain qpdf run: 443 saved by both; 15 saved by plain qpdf but refused by the engine; 0 saved only by the engine
     13  pdf_damaged: This PDF is damaged, or built in a way MetaForge cannot read exactly, so it was not changed. Saving it again from a PDF program may fix this.

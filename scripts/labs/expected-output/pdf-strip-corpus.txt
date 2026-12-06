@@ -24,6 +24,7 @@ Inspected files (482), how many carry:
     29  XMP on other parts
     24  /PieceInfo
     21  thumbnails
+    18  producer details (pdfTeX, structure /Info, layer creators)
     16  comment authors
     17  form values
     19  a signature
@@ -42,16 +43,15 @@ Saved outputs (440):
      8  outcomes that say content was already damaged (0 of them with a clean check); 0 copies with check warnings and no such note
      0  page count differs from the input, or could not be read
      0  output still has a stripped key, a trailer /Info or (with --anonymise-comments) a comment author or date, or qpdf could not read it
-  Rendered pages compared: 877 (pages 1, 2 and last; every page, up to 300, of the copies with check warnings)
-   877  identical
-    68  copies saved with a note that a value Strip removed is still found elsewhere in them
+  Rendered pages compared: 879 (pages 1, 2 and last; every page, up to 300, of the copies with check warnings)
+   879  identical
+    65  copies saved with a note that a value Strip removed is still found elsewhere in them
      0  files left something in the engine's private folder
 
 Notes that a removed value is still found elsewhere (numbers as N):
      1  Other document information removed from the metadata still appears in other parts of the document.
      1  Other document information removed from the metadata still appears in the text of page N, and in other parts of the document.
-     1  The PDF producer removed from the metadata still appears in other parts of the document.
-     6  The author removed from the metadata still appears in other parts of the document.
+     5  The author removed from the metadata still appears in other parts of the document.
      3  The author removed from the metadata still appears in the author or dates of N comment.
      2  The author removed from the metadata still appears in the text of N pages.
      2  The author removed from the metadata still appears in the text of page N, and in other parts of the document.
@@ -59,7 +59,7 @@ Notes that a removed value is still found elsewhere (numbers as N):
      1  The author removed from the metadata still appears in the text of pages N and N.
      3  The author removed from the metadata still appears in the text of pages N, N and N.
      1  The author removed from the metadata still appears in the text of pages N, N, N, N and N.
-     9  The creating application removed from the metadata still appears in other parts of the document.
+     5  The creating application removed from the metadata still appears in other parts of the document.
      2  The creating application removed from the metadata still appears in the text of page N, and in other parts of the document.
      3  The creating application removed from the metadata still appears in the text of page N.
      1  The creating application removed from the metadata still appears in the text of pages N and N.
@@ -67,7 +67,6 @@ Notes that a removed value is still found elsewhere (numbers as N):
     12  The creation date removed from the metadata still appears in other parts of the document.
      3  The keywords removed from the metadata still appear in the text of page N.
     17  The modification date removed from the metadata still appears in other parts of the document.
-     1  The subject removed from the metadata still appears in other parts of the document.
      3  The subject removed from the metadata still appears in the text of N pages.
      8  The subject removed from the metadata still appears in the text of page N.
      1  The subject removed from the metadata still appears in the text of pages N, N and N.
@@ -81,12 +80,12 @@ Notes that a removed value is still found elsewhere (numbers as N):
      1  The title removed from the metadata still appears in the text of pages N, N, N and N, in N bookmark, and in other parts of the document.
      1  The title removed from the metadata still appears in the text of pages N, N, N, N and N.
 
-Engine peak working set: 57.6 MB (for a 2.2 MB file)
-Slowest file: 15.7 s to inspect and strip (a 3.8 MB file)
-Total time over all files (incl. checks): 1177 s
+Engine peak working set: 57.7 MB (for a 2.2 MB file)
+Slowest file: 15.2 s to inspect and strip (a 3.8 MB file)
+Total time over all files (incl. checks): 831 s
 
 Against the plain qpdf run: 440 saved by both; 18 saved by plain qpdf but refused by the engine; 0 saved only by the engine
     13  pdf_damaged: This PDF is damaged, or built in a way MetaForge cannot read exactly, so it was not changed. Saving it again from a PDF program may fix this.
         cc-main-2021-31/0000160.pdf, cc-main-2021-31/0000665.pdf, cc-main-2021-31/0000840.pdf, pdfassoc-pdf-differences/UnknownFilter/UnknownFilter-PageContentStream.pdf, pdfassoc-pdf-differences/UnknownFilter/UnknownFilter-objstm.pdf, pdfassoc-safedocs/CompactedSyntax/CompactedPDFSyntaxTest.pdf, pdfassoc-safedocs/Dialects/Dialect-DictIsStream.pdf, pdfassoc-safedocs/Dialects/Dialect-StreamIsDict.pdf, pdfjs/issue1293r.pdf, tika/testAnnotations.pdf, tika/testMicrosoftIRMServices.pdf, tika/testPDF_jsActionOnPage.pdf, and 1 more
      5  unsupported_format: This PDF stores some text in a way MetaForge cannot rewrite exactly, so it was not changed.
-        cc-main-2021-31/0000037.pdf, cc-main-2021-31/0000296.pdf, cc-main-2021-31/0000333.pdf, cc-main-2021-31/0000934.pdf, tika/testExtraSpaces.pdf
+        cc-main-2021-31/0000037.pdf, cc-main-2021-31/0000296.pdf, cc-main-2021-31/0000333.pdf, pdfjs/bug1146106.pdf, tika/testExtraSpaces.pdf
