@@ -11,12 +11,14 @@
 //! warnings, also on the original, and every warning of the copy must be reported for the original at
 //! least as often), the page count, the output's qpdf JSON searched for any `/Metadata`, `/PieceInfo`,
 //! `/LastModified` or `/Thumb` key and a trailer `/Info`, and pages 1, 2 and last of input and output
-//! (every page of a copy with check warnings) rendered with `pdftoppm` and compared pixel by pixel. With `--baseline <results.jsonl>` (from a `pdf_corpus_spike` run with qpdf as the
-//! writer), the summary also lists the files plain qpdf saved but the engine refused, by reason.
+//! (every page of a copy with check warnings) rendered with `pdftoppm` and compared pixel by pixel.
+//! With `--baseline <results.jsonl>` (from a `pdf_corpus_spike` run with qpdf as the writer), the
+//! summary also lists the files plain qpdf saved but the engine refused, by reason.
 //!
 //! Results go to `<work-dir>/results.jsonl` and `<work-dir>/summary.txt`. Neither holds document text:
-//! only counts, error codes and MetaForge's own messages, with local paths masked. The corpus holds
-//! third-party documents: keep it and the work folder outside the repository.
+//! only counts, error codes, MetaForge's own messages, qpdf's own messages about a file (its path
+//! replaced by a label) and each file's name relative to the corpus folder, with local paths masked. The
+//! corpus holds third-party documents: keep it and the work folder outside the repository.
 //!
 //! ```text
 //! cargo run --release --locked --example pdf_strip_corpus -- <corpus-dir> <work-dir> --qpdf <qpdf.exe> --pdftoppm <pdftoppm.exe> [--jobs N] [--baseline <results.jsonl>] [--anonymise-comments]

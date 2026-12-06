@@ -5,8 +5,9 @@
 //! folder under a fixed name and edits it as the app does (copy mode; a signed file is confirmed, so
 //! signed files are exercised too), always with the same request ([`request`]): a title in accented Latin
 //! letters ([`NEW_TITLE`]) and a subject of two Chinese characters ([`NEW_SUBJECT`]), text that needs
-//! more than ASCII, the author cleared, every other field kept. The worker reports the outcome's error code and message, or the saved copy with the notes
-//! MetaForge gave (its own sentences), and whether the copy of the original it edited is unchanged.
+//! more than ASCII, the author cleared, every other field kept. The worker reports the outcome's error
+//! code and message, or the saved copy with the notes MetaForge gave (its own sentences), and whether the
+//! copy of the original it edited is unchanged.
 //!
 //! The driver then checks each saved copy without the engine's help, through qpdf and pdftoppm:
 //! - as the Strip run does: `qpdf --check` (compared with the original's check when it reports
@@ -15,21 +16,25 @@
 //! - `/Info`: the new title and subject, no author, and every other entry of the original's `/Info`
 //!   unchanged (values compared with references followed, as qpdf renumbers objects), none added;
 //! - the catalog's XMP packet: there exactly when the original has one, with the new title and subject,
-//!   no author, the original's PDF/A identification (unless the outcome says the old packet could not be
-//!   read) and no PDF/UA identification, with the notes that say so;
-//! - `/ID`: two strings, the first the original's exactly when the outcome says it was kept, the second
-//!   new;
-//! - the original's author, searched for in the copy: in other kept `/Info` entries, in the new packet,
-//!   in XMP streams Edit does not change and in uncompressed XMP packets anywhere in the copy's bytes
-//!   (counted, never written).
+//!   no author, no PDF/UA identification, and the original's PDF/A identification (part, conformance,
+//!   amendment and revision, read in the PDF/A namespace under any prefix and with the forms the PDF/A
+//!   parts give them; none when the outcome says the old packet could not be read), with the notes that
+//!   say so;
+//! - `/ID`: two strings, the first the original's exactly when the outcome says it was kept (which it must
+//!   be when the trailer holds it as bytes Edit keeps, unless a note says why not), the second new;
+//! - the original's author (`/Info` text, read as qpdf shows it: decoded, or as UTF-16, UTF-8 or
+//!   PDFDocEncoding bytes): in the new packet only in values of fields the request leaves alone, and
+//!   searched for in other kept `/Info` entries, in XMP streams Edit does not change and in uncompressed
+//!   XMP packets anywhere in the copy's bytes (counted, never written).
 //!
 //! With `--baseline <results.jsonl>` (from a `pdf_corpus_spike` run with qpdf as the writer), the summary
 //! also lists the files plain qpdf saved but Edit refused, by reason.
 //!
 //! Results go to `<work-dir>/results.jsonl` and `<work-dir>/summary.txt`. Neither holds document text:
-//! only counts, error codes, the names of the standard `/Info` entries, PDF/A part and conformance, and
-//! MetaForge's own messages, with local paths masked. The corpus holds third-party documents: keep it and
-//! the work folder outside the repository.
+//! only counts, error codes, the names of the standard `/Info` entries, PDF/A identification in the forms
+//! above (an amendment only as `amd`), MetaForge's own messages, qpdf's own messages about a file (its
+//! path replaced by a label) and each file's name relative to the corpus folder, with local paths masked.
+//! The corpus holds third-party documents: keep it and the work folder outside the repository.
 //!
 //! ```text
 //! cargo run --release --locked --example pdf_edit_corpus -- <corpus-dir> <work-dir> --qpdf <qpdf.exe> --pdftoppm <pdftoppm.exe> [--jobs N] [--baseline <results.jsonl>]
@@ -84,6 +89,21 @@ const STANDARD_KEYS: [&str; 9] = [
 ];
 /// Names of the original's author shorter than this are not searched for (they match too much).
 const MIN_AUTHOR_CHARS: usize = 3;
+/// The XMP namespaces of PDF/A identification (ISO 19005) and of the PDF/UA mark (ISO 14289).
+const NS_PDFAID: &str = "http://www.aiim.org/pdfa/ns/id/";
+const NS_PDFUAID: &str = "http://www.aiim.org/pdfua/ns/id/";
+/// The elements Edit writes in its packet for the fields this request leaves alone, and for the PDF/A
+/// identification it keeps (any `pdfaid:` element): the only ones that may still hold the original's
+/// author.
+const LEFT_ALONE: [&str; 7] = [
+    "pdf:Keywords",
+    "xmp:CreatorTool",
+    "pdf:Producer",
+    "xmp:CreateDate",
+    "xmp:ModifyDate",
+    "pdf:Trapped",
+    "pdfaid:",
+];
 
 // Parts of the outcome's notes, matched to know what the copy should hold.
 const NOTE_DAMAGE: &str = "already damaged in the original";
@@ -255,10 +275,15 @@ fn objects(
         return Err("qpdf --json timed out".to_owned());
     }
     if !matches!(ran.code, Some(0 | 3)) {
+        // Only what qpdf says on stderr: the JSON on stdout holds document text.
+        let stderr_only = corpus::Ran {
+            stdout: String::new(),
+            ..ran
+        };
         return Err(format!(
             "qpdf --json exit {:?}: {}",
-            ran.code,
-            corpus::qpdf_note(&ran, pdf, "<file>").unwrap_or_default()
+            stderr_only.code,
+            corpus::qpdf_note(&stderr_only, pdf, "<file>").unwrap_or_default()
         ));
     }
     let mut json: Value =
@@ -506,59 +531,271 @@ fn raw_packets(bytes: &[u8]) -> Vec<(usize, usize)> {
     merged
 }
 
-/// The value of the XMP property `name` (such as `pdfaid:part`), written as an attribute
-/// (`pdfaid:part="1"`) or as an element (`<pdfaid:part>1</pdfaid:part>`).
-fn xmp_property(packet: &str, name: &str) -> Option<String> {
-    let mut rest = packet;
-    while let Some(at) = rest.find(name) {
-        let before = &rest[..at];
-        let after = &rest[at + name.len()..];
-        rest = after;
-        let part_of_longer_name = before
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '-' | '.'))
-            || after
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || matches!(c, ':' | '_' | '-' | '.'));
-        if part_of_longer_name || before.ends_with("</") {
+/// 16-bit code units of UTF-16 text (an odd last byte is left out).
+fn utf16_units(bytes: &[u8], little_endian: bool) -> impl Iterator<Item = u16> + '_ {
+    bytes.as_chunks::<2>().0.iter().map(move |&pair| {
+        if little_endian {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        }
+    })
+}
+
+/// A packet's text: UTF-16 after a byte order mark, or when its first character has a zero byte (as `<`
+/// has in UTF-16), and UTF-8 otherwise. Bytes that are not text read as U+FFFD.
+fn decode_packet(bytes: &[u8]) -> String {
+    let utf16 = |body: &[u8], little_endian: bool| -> String {
+        char::decode_utf16(utf16_units(body, little_endian))
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
+    };
+    match bytes {
+        [0xFF, 0xFE, body @ ..] => utf16(body, true),
+        [0xFE, 0xFF, body @ ..] => utf16(body, false),
+        [first, 0, ..] if *first != 0 => utf16(bytes, true),
+        [0, second, ..] if *second != 0 => utf16(bytes, false),
+        _ => String::from_utf8_lossy(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes))
+            .into_owned(),
+    }
+}
+
+/// `text` without its XML comments, which hold nothing an XMP reader takes as metadata.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        match rest[start + 4..].find("-->") {
+            Some(end) => rest = &rest[start + 4 + end + 3..],
+            // A comment that does not end runs to the end of the text.
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The prefixes `text` binds to `namespace` (`xmlns:P="namespace"`), wherever it binds them.
+fn prefixes(text: &str, namespace: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for (at, declaration) in text.match_indices("xmlns:") {
+        let rest = &text[at + declaration.len()..];
+        let length = rest
+            .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .unwrap_or(rest.len());
+        let prefix = &rest[..length];
+        let Some(value) = rest[length..].trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_start();
+        let Some(quote) = value.chars().next().filter(|q| matches!(q, '"' | '\'')) else {
+            continue;
+        };
+        let value = &value[1..];
+        let Some(end) = value.find(quote) else {
+            continue;
+        };
+        if !prefix.is_empty() && value[..end] == *namespace && !found.iter().any(|p| p == prefix) {
+            found.push(prefix.to_owned());
+        }
+    }
+    found
+}
+
+/// Every value of the property `name` (such as `pdfaid:part`) in `text`, trimmed, with where it is:
+/// written as an attribute (`pdfaid:part="1"`) or as an element (`<pdfaid:part>1</pdfaid:part>`, its text
+/// up to the next tag).
+fn property_values(text: &str, name: &str) -> Vec<(usize, String)> {
+    let name_char = |c: char| c.is_alphanumeric() || matches!(c, ':' | '_' | '-' | '.');
+    let mut values = Vec::new();
+    for (at, _) in text.match_indices(name) {
+        let before = &text[..at];
+        let after = &text[at + name.len()..];
+        if before.chars().next_back().is_some_and(name_char)
+            || after.chars().next().is_some_and(name_char)
+        {
             continue;
         }
-        if let Some(value) = after.trim_start().strip_prefix('=') {
+        if before.ends_with('<') {
+            let Some(end) = after.find('>') else {
+                continue;
+            };
+            let content = if after[..end].ends_with('/') {
+                ""
+            } else {
+                let content = &after[end + 1..];
+                &content[..content.find('<').unwrap_or(content.len())]
+            };
+            values.push((at, content.trim().to_owned()));
+        } else if before.ends_with(char::is_whitespace) {
+            let Some(value) = after.trim_start().strip_prefix('=') else {
+                continue;
+            };
             let value = value.trim_start();
-            let quote = value.chars().next()?;
-            if quote == '"' || quote == '\'' {
-                let inner = &value[1..];
-                return Some(inner[..inner.find(quote)?].trim().to_owned());
-            }
-        } else if let Some(value) = after.strip_prefix('>') {
-            return Some(value[..value.find('<')?].trim().to_owned());
+            let Some(quote) = value.chars().next().filter(|q| matches!(q, '"' | '\'')) else {
+                continue;
+            };
+            let value = &value[1..];
+            let Some(end) = value.find(quote) else {
+                continue;
+            };
+            values.push((at, value[..end].trim().to_owned()));
         }
     }
-    None
+    values
 }
 
-/// A packet's PDF/A identification: part and conformance, such as `1B`.
-fn pdfa_id(packet: &str) -> Option<String> {
-    let part = xmp_property(packet, "pdfaid:part")?;
-    let conformance = xmp_property(packet, "pdfaid:conformance").unwrap_or_default();
-    Some(format!("{part}{conformance}"))
+/// The first value of `local` under any of `prefixes` that is not empty, in the order of the text (as an
+/// XMP reader meets them).
+fn first_value(text: &str, prefixes: &[String], local: &str) -> Option<String> {
+    prefixes
+        .iter()
+        .flat_map(|prefix| property_values(text, &format!("{prefix}:{local}")))
+        .filter(|(_, value)| !value.is_empty())
+        .min_by_key(|(at, _)| *at)
+        .map(|(_, value)| value)
 }
 
-/// `id` as the summary may show it: a PDF/A identification is a number and a letter or two; anything
-/// else read from the packet could be document text.
-fn shown_pdfa(id: &str) -> String {
-    let digits = id.chars().take_while(char::is_ascii_digit).count();
-    let letters = &id[digits..];
-    if (1..=2).contains(&digits)
-        && letters.len() <= 2
-        && letters.chars().all(|c| c.is_ascii_alphabetic())
-    {
-        id.to_owned()
-    } else {
-        "unusual".to_owned()
+/// A packet's PDF/A identification: its part, and the other properties when they have the form the
+/// PDF/A parts give them (a conformance letter; an amendment of up to 32 letters, digits and `:._- `; a
+/// revision year), as Edit keeps them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PdfaClaim {
+    part: String,
+    conformance: Option<String>,
+    amendment: Option<String>,
+    revision: Option<String>,
+}
+
+impl PdfaClaim {
+    /// How the summary shows the claim: part and conformance (`1B`) and the revision (`4 rev 2020`); an
+    /// amendment only as `amd`, since its letters could spell document text.
+    fn label(&self) -> String {
+        let mut label = format!(
+            "{}{}",
+            self.part,
+            self.conformance.as_deref().unwrap_or_default()
+        );
+        if let Some(revision) = &self.revision {
+            label.push_str(&format!(" rev {revision}"));
+        }
+        if self.amendment.is_some() {
+            label.push_str(" amd");
+        }
+        label
     }
+}
+
+/// What a packet says about PDF/A and PDF/UA, read in their namespaces under whatever prefixes the packet
+/// binds them to.
+#[derive(Default)]
+struct Identification {
+    pdfa: Option<PdfaClaim>,
+    /// A PDF/UA part, whatever its value.
+    pdfua: bool,
+}
+
+fn identification(packet: &[u8]) -> Identification {
+    let text = without_comments(&decode_packet(packet));
+    let pdfa = prefixes(&text, NS_PDFAID);
+    let first = |local: &str| first_value(&text, &pdfa, local);
+    Identification {
+        pdfa: first("part")
+            .filter(|part| matches!(part.as_str(), "1" | "2" | "3" | "4"))
+            .map(|part| PdfaClaim {
+                part,
+                conformance: first("conformance")
+                    .filter(|c| c.len() == 1 && c.bytes().all(|b| b.is_ascii_alphabetic())),
+                amendment: first("amd").filter(|a| {
+                    (1..=32).contains(&a.len())
+                        && a.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b":._- ".contains(&b))
+                }),
+                revision: first("rev")
+                    .filter(|r| r.len() == 4 && r.bytes().all(|b| b.is_ascii_digit())),
+            }),
+        pdfua: prefixes(&text, NS_PDFUAID)
+            .iter()
+            .any(|prefix| !property_values(&text, &format!("{prefix}:part")).is_empty()),
+    }
+}
+
+/// The character data of a packet Edit wrote (what lies between its tags: Edit writes every value as the
+/// text of an element), without the elements of [`LEFT_ALONE`].
+fn text_outside_left_alone(packet: &str) -> String {
+    let mut text = String::new();
+    let mut rest = packet;
+    while let Some(open) = rest.find('<') {
+        text.push_str(&rest[..open]);
+        let tag = &rest[open + 1..];
+        let skipped = LEFT_ALONE
+            .iter()
+            .find(|name| tag.starts_with(**name))
+            .and_then(|name| {
+                let close = tag.find(&format!("</{name}"))?;
+                Some(close + tag[close..].find('>')? + 1)
+            });
+        match skipped.or_else(|| tag.find('>').map(|end| end + 1)) {
+            Some(end) => rest = &tag[end..],
+            None => return text,
+        }
+    }
+    text.push_str(rest);
+    text
+}
+
+/// The text of a string as qpdf's JSON shows it: `u:` text as it is, and `b:` bytes read as a PDF text
+/// string (UTF-16 or UTF-8 after a byte order mark, PDFDocEncoding otherwise). `None` for anything else,
+/// and for bytes that are not text: a control character other than tab, line feed and carriage return,
+/// or a code PDFDocEncoding leaves undefined.
+fn string_text(value: &str) -> Option<String> {
+    if let Some(text) = value.strip_prefix("u:") {
+        return Some(text.to_owned());
+    }
+    let hex = value.strip_prefix("b:")?;
+    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let text = match bytes.as_slice() {
+        [0xFE, 0xFF, body @ ..] | [0xFF, 0xFE, body @ ..] if body.len().is_multiple_of(2) => {
+            char::decode_utf16(utf16_units(body, bytes[0] == 0xFF))
+                .collect::<Result<String, _>>()
+                .ok()?
+        }
+        [0xEF, 0xBB, 0xBF, body @ ..] => String::from_utf8(body.to_vec()).ok()?,
+        _ => bytes
+            .iter()
+            .map(|&byte| pdf_doc_char(byte))
+            .collect::<Option<String>>()?,
+    };
+    text.chars()
+        .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+        .then_some(text)
+}
+
+/// A byte of PDFDocEncoding as a character; `None` for the codes it leaves undefined.
+fn pdf_doc_char(byte: u8) -> Option<char> {
+    const LOW: [u32; 8] = [
+        0x02D8, 0x02C7, 0x02C6, 0x02D9, 0x02DD, 0x02DB, 0x02DA, 0x02DC,
+    ];
+    const HIGH: [u32; 33] = [
+        0x2022, 0x2020, 0x2021, 0x2026, 0x2014, 0x2013, 0x0192, 0x2044, 0x2039, 0x203A, 0x2212,
+        0x2030, 0x201E, 0x201C, 0x201D, 0x2018, 0x2019, 0x201A, 0x2122, 0xFB01, 0xFB02, 0x0141,
+        0x0152, 0x0160, 0x0178, 0x017D, 0x0131, 0x0142, 0x0153, 0x0161, 0x017E, 0xFFFD, 0x20AC,
+    ];
+    let code = match byte {
+        0x7F | 0x9F | 0xAD => return None,
+        0x18..=0x1F => LOW[usize::from(byte - 0x18)],
+        0x80..=0xA0 => HIGH[usize::from(byte - 0x80)],
+        _ => u32::from(byte),
+    };
+    char::from_u32(code)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -580,8 +817,7 @@ struct EditChecks {
     /// The original has a catalog XMP stream, and whether its data could be read here.
     xmp_in: bool,
     xmp_in_readable: bool,
-    /// The original packet's PDF/A identification (part and conformance, such as `1B`; `unusual` when
-    /// it is not a number and a letter or two).
+    /// The original packet's PDF/A identification, as [`PdfaClaim::label`] shows it (such as `1B`).
     pdfa: Option<String>,
     /// The original packet has PDF/UA identification.
     pdfua: bool,
@@ -701,13 +937,19 @@ fn check_edit(
         .map(|author| author.trim().to_owned())
         .filter(|author| author.chars().count() >= MIN_AUTHOR_CHARS);
     if let Some(name) = name {
-        let needles = [name.clone().into_bytes(), xml_escaped(&name).into_bytes()];
-        let holds = |bytes: &[u8]| needles.iter().any(|needle| contains(bytes, needle));
+        let needles = [name.clone(), xml_escaped(&name)];
+        let holds = |bytes: &[u8]| {
+            needles
+                .iter()
+                .any(|needle| contains(bytes, needle.as_bytes()))
+        };
+        // A packet may be UTF-16.
+        let packet_holds = |packet: &[u8]| holds(decode_packet(packet).as_bytes());
         let in_raw = |pdf: &Path| {
             fs::read(pdf).map_or(0, |bytes| {
                 raw_packets(&bytes)
                     .iter()
-                    .filter(|(from, to)| holds(&bytes[*from..*to]))
+                    .filter(|(from, to)| packet_holds(&bytes[*from..*to]))
                     .count()
             })
         };
@@ -715,17 +957,30 @@ fn check_edit(
             Some(Value::Object(new)) => new
                 .iter()
                 .filter(|(key, _)| !matches!(key.as_str(), "/Title" | "/Subject"))
-                .filter_map(|(_, value)| comparable(&after, value).as_str().map(str::to_owned))
-                .any(|text| text.strip_prefix("u:").is_some_and(|t| t.contains(&name))),
+                .filter_map(|(_, value)| comparable(&after, value).as_str().and_then(string_text))
+                .any(|text| text.contains(&name)),
             _ => false,
         };
+        // The copy's packet may keep the author only in the values of fields the request leaves alone.
+        if let Some(new) = &new_packet {
+            let outside = text_outside_left_alone(&decode_packet(new));
+            if needles
+                .iter()
+                .any(|needle| outside.contains(needle.as_str()))
+            {
+                checks.problems.push(
+                    "the copy's packet holds the original's author outside the fields the request left alone"
+                        .to_owned(),
+                );
+            }
+        }
         checks.author = Some(AuthorTrace {
             in_kept_info,
-            in_old_packet: old_packet.as_deref().is_some_and(holds),
-            in_new_packet: new_packet.as_deref().is_some_and(holds),
+            in_old_packet: old_packet.as_deref().is_some_and(packet_holds),
+            in_new_packet: new_packet.as_deref().is_some_and(packet_holds),
             in_other_xmp: packets
                 .values()
-                .filter(|data| data.as_deref().is_some_and(holds))
+                .filter(|data| data.as_deref().is_some_and(packet_holds))
                 .count(),
             in_raw_packets: in_raw(output),
             in_raw_packets_before: in_raw(input),
@@ -744,13 +999,14 @@ fn check_info(
     let mut expected = BTreeMap::new();
     let mut old_author = None;
     match info(before) {
-        // Document information: a dictionary not typed as another part of the document by a name (a
-        // `/Type` held as text, such as `(Article)`, is one of its entries).
+        // Document information: a dictionary not typed as another part of the document by a name, or by
+        // a `/Type` held in another object (a `/Type` held as text, such as `(Article)`, is one of its
+        // entries).
         Some(Value::Object(old))
             if !old
                 .get("/Type")
                 .and_then(Value::as_str)
-                .is_some_and(|t| t.starts_with('/') && t != "/Info") =>
+                .is_some_and(|t| (t.starts_with('/') && t != "/Info") || is_reference(t)) =>
         {
             for (key, value) in &old {
                 let value = comparable(before, value);
@@ -760,16 +1016,16 @@ fn check_info(
                 }
                 match key.as_str() {
                     "/Author" => {
-                        let text = value.as_str().and_then(|t| t.strip_prefix("u:"));
+                        let text = value.as_str().and_then(string_text);
                         checks.old_author = Some(
-                            match text {
+                            match &text {
                                 Some(text) if text.is_ascii() => "ASCII text",
                                 Some(_) => "other text",
                                 None => "not text",
                             }
                             .to_owned(),
                         );
-                        old_author = text.map(str::to_owned);
+                        old_author = text;
                     }
                     "/Title" | "/Subject" => {}
                     _ => {
@@ -842,6 +1098,23 @@ fn ids(objects: &Map<String, Value>) -> Vec<Option<String>> {
         .unwrap_or_default()
 }
 
+/// Whether Edit keeps the original's first `/ID` string, as it does unless asked for a new one: only when
+/// the trailer holds the `/ID` array itself, and its first element is a string qpdf shows as bytes
+/// (`b:`) of 1 to 64 bytes. References are not followed, as Edit does not follow them either.
+fn keeps_first_id(objects: &Map<String, Value>) -> bool {
+    trailer(objects)
+        .and_then(|trailer| trailer.get("/ID"))
+        .and_then(Value::as_array)
+        .and_then(|id| id.first())
+        .and_then(Value::as_str)
+        .and_then(|first| first.strip_prefix("b:"))
+        .is_some_and(|hex| {
+            (2..=128).contains(&hex.len())
+                && hex.len().is_multiple_of(2)
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
 fn check_id(
     before: &Map<String, Value>,
     after: &Map<String, Value>,
@@ -849,6 +1122,7 @@ fn check_id(
     checks: &mut EditChecks,
 ) {
     let (kept_note, new_note) = (has_note(NOTE_ID_KEPT), has_note(NOTE_ID_NEW));
+    let keepable = keeps_first_id(before);
     let new = ids(after);
     let [Some(first), Some(second)] = new.as_slice() else {
         checks
@@ -890,6 +1164,20 @@ fn check_id(
             .problems
             .push("a note says the first /ID could not be kept, but it was".to_owned());
     }
+    // Edit keeps the first string when it can, and says so when it then cannot (the file also holds it
+    // elsewhere); a string it does not keep is replaced without a note.
+    if !kept && !new_note && keepable {
+        checks.problems.push(
+            "the first /ID was replaced without a note, though Edit keeps the original's"
+                .to_owned(),
+        );
+    }
+    if (kept || new_note) && !keepable {
+        checks.problems.push(
+            "the first /ID was kept, or a note says it could not be, though Edit does not keep the original's"
+                .to_owned(),
+        );
+    }
     if old_second.as_ref() == Some(second) {
         checks
             .problems
@@ -907,13 +1195,19 @@ fn check_xmp(
 ) {
     checks.xmp_in = xmp_in;
     checks.xmp_in_readable = old_packet.is_some();
-    let old_pdfa = old_packet.and_then(|old| pdfa_id(&String::from_utf8_lossy(old)));
-    checks.pdfa = old_pdfa.as_deref().map(shown_pdfa);
-    checks.pdfua = old_packet
-        .is_some_and(|old| xmp_property(&String::from_utf8_lossy(old), "pdfuaid:part").is_some());
+    let old = old_packet.map(identification).unwrap_or_default();
+    checks.pdfa = old.pdfa.as_ref().map(PdfaClaim::label);
+    checks.pdfua = old.pdfua;
+    let unreadable = has_note(NOTE_XMP_UNREADABLE);
     let problems = &mut checks.problems;
     match (xmp_in, xmp_out) {
-        (false, false) => {}
+        (false, false) => {
+            if unreadable || has_note(NOTE_PDFA) || has_note(NOTE_PDFUA) {
+                problems.push(
+                    "a note about the original's catalog XMP packet, but it has none".to_owned(),
+                );
+            }
+        }
         (false, true) => {
             problems.push("the copy has a catalog XMP packet, but the original has none".to_owned())
         }
@@ -934,25 +1228,48 @@ fn check_xmp(
             if contains(new, b"dc:creator") {
                 problems.push("the packet still names an author (dc:creator)".to_owned());
             }
-            let text = String::from_utf8_lossy(new);
-            if xmp_property(&text, "pdfuaid:part").is_some() {
+            let found = identification(new);
+            if found.pdfua {
                 problems.push("the packet still has PDF/UA identification".to_owned());
             }
-            if has_note(NOTE_XMP_UNREADABLE) {
-                return;
-            }
-            if let Some(pdfa) = &old_pdfa {
-                if pdfa_id(&text).as_ref() != Some(pdfa) {
+            if unreadable {
+                // Edit keeps nothing of a packet it could not read.
+                if found.pdfa.is_some() {
                     problems.push(
-                        "the packet does not keep the original's PDF/A identification".to_owned(),
+                        "the packet has PDF/A identification, though the original's packet could not be read"
+                            .to_owned(),
                     );
                 }
-                if !has_note(NOTE_PDFA) {
-                    problems.push("no note that the PDF/A claim was kept".to_owned());
+                if has_note(NOTE_PDFA) || has_note(NOTE_PDFUA) {
+                    problems.push(
+                        "a note about PDF/A or PDF/UA, though the original's packet could not be read"
+                            .to_owned(),
+                    );
                 }
+                return;
             }
-            if checks.pdfua && !has_note(NOTE_PDFUA) {
-                problems.push("no note that the PDF/UA mark was removed".to_owned());
+            // Nothing to compare with when the original's packet could not be read here.
+            if old_packet.is_none() {
+                return;
+            }
+            if found.pdfa != old.pdfa {
+                problems.push("the packet's PDF/A identification is not the original's".to_owned());
+            }
+            match (old.pdfa.is_some(), has_note(NOTE_PDFA)) {
+                (true, false) => problems.push("no note that the PDF/A claim was kept".to_owned()),
+                (false, true) => problems.push(
+                    "a note about a PDF/A claim the original's packet does not make".to_owned(),
+                ),
+                _ => {}
+            }
+            match (old.pdfua, has_note(NOTE_PDFUA)) {
+                (true, false) => {
+                    problems.push("no note that the PDF/UA mark was removed".to_owned())
+                }
+                (false, true) => problems.push(
+                    "a note about a PDF/UA mark the original's packet does not have".to_owned(),
+                ),
+                _ => {}
             }
         }
     }
@@ -1342,4 +1659,153 @@ fn main() -> AnyResult<()> {
     fs::write(work.join("summary.txt"), &summary)?;
     print!("{summary}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utf16(text: &str, little_endian: bool, mark: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for unit in std::iter::once(0xFEFF)
+            .filter(|_| mark)
+            .chain(text.encode_utf16())
+        {
+            bytes.extend(if little_endian {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            });
+        }
+        bytes
+    }
+
+    #[test]
+    fn reads_pdfa_identification_in_its_namespace_under_any_prefix() {
+        let label = |packet: &str| identification(packet.as_bytes()).pdfa.map(|c| c.label());
+        let usual = r#"<rdf:RDF><rdf:Description xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/"><pdfaid:part>2</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance></rdf:Description></rdf:RDF>"#;
+        assert_eq!(label(usual).as_deref(), Some("2B"));
+        for (little_endian, mark) in [(true, true), (false, true), (true, false), (false, false)] {
+            let packet = utf16(usual, little_endian, mark);
+            assert_eq!(
+                identification(&packet).pdfa.map(|c| c.label()).as_deref(),
+                Some("2B")
+            );
+        }
+        // Another prefix, as attributes, with a revision and an amendment; `pdfaid` is bound to another
+        // namespace here, so its part is not PDF/A identification.
+        let other = r#"<rdf:Description xmlns:a="http://www.aiim.org/pdfa/ns/id/" xmlns:pdfaid="http://example.com/other/" pdfaid:part="1" a:part=" 4 " a:rev="2020" a:amd="2005"/>"#;
+        let claim = identification(other.as_bytes()).pdfa.unwrap();
+        assert_eq!(claim.label(), "4 rev 2020 amd");
+        assert_eq!(claim.amendment.as_deref(), Some("2005"));
+        assert_eq!(claim.conformance, None);
+        // A comment is not read; an empty value is no value; an element may have attributes.
+        let ns = r#"xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/""#;
+        assert_eq!(
+            label(&format!(
+                r#"<d {ns}><!-- <pdfaid:part>3</pdfaid:part> --><pdfaid:part/><pdfaid:part> </pdfaid:part><pdfaid:part rdf:parseType="Literal">1</pdfaid:part><pdfaid:conformance>a</pdfaid:conformance></d>"#
+            ))
+            .as_deref(),
+            Some("1a")
+        );
+        // The first part decides, and must be 1 to 4; other properties are dropped when their form is
+        // not the one the PDF/A parts give them.
+        assert_eq!(
+            label(&format!(
+                r#"<d {ns}><pdfaid:part>5</pdfaid:part><pdfaid:part>1</pdfaid:part></d>"#
+            )),
+            None
+        );
+        assert_eq!(
+            label(&format!(
+                r#"<d {ns} pdfaid:part="3" pdfaid:conformance="AB" pdfaid:rev="20" pdfaid:amd="a;b"/>"#
+            ))
+            .as_deref(),
+            Some("3")
+        );
+        // A longer name is another property; no namespace, no identification.
+        assert_eq!(
+            label(&format!(
+                r#"<d {ns}><pdfaid:partial>1</pdfaid:partial></d>"#
+            )),
+            None
+        );
+        assert_eq!(label("<pdfaid:part>1</pdfaid:part>"), None);
+    }
+
+    #[test]
+    fn reads_the_pdfua_mark_in_its_namespace() {
+        let marked = |packet: &str| identification(packet.as_bytes()).pdfua;
+        assert!(marked(
+            r#"<d xmlns:ua="http://www.aiim.org/pdfua/ns/id/"><ua:part>1</ua:part></d>"#
+        ));
+        assert!(marked(
+            r#"<d xmlns:pdfuaid="http://www.aiim.org/pdfua/ns/id/" pdfuaid:part=""/>"#
+        ));
+        assert!(!marked(
+            r#"<d xmlns:pdfuaid="http://example.com/other/"><pdfuaid:part>1</pdfuaid:part></d>"#
+        ));
+        assert!(!marked(
+            r#"<d xmlns:ua="http://www.aiim.org/pdfua/ns/id/"><!-- <ua:part>1</ua:part> --></d>"#
+        ));
+    }
+
+    #[test]
+    fn reads_strings_as_pdf_text() {
+        let text = |value: &str| string_text(value);
+        assert_eq!(text("u:Jane").as_deref(), Some("Jane"));
+        assert_eq!(text("b:feff004a00e9").as_deref(), Some("J\u{e9}"));
+        assert_eq!(text("b:FFFE4A00E900").as_deref(), Some("J\u{e9}"));
+        assert_eq!(text("b:efbbbf4ac3a9").as_deref(), Some("J\u{e9}"));
+        assert_eq!(
+            text("b:4a8d18a0e909").as_deref(),
+            Some("J\u{201c}\u{2d8}\u{20ac}\u{e9}\t")
+        );
+        for value in [
+            "b:4a01",
+            "b:7f",
+            "b:9f",
+            "b:ad",
+            "b:feff00",
+            "b:feffd800",
+            "b:abc",
+            "b:zz",
+            "/Name",
+            "3 0 R",
+        ] {
+            assert_eq!(text(value), None, "{value}");
+        }
+        let undefined: Vec<u8> = (0..=255u8).filter(|&b| pdf_doc_char(b).is_none()).collect();
+        assert_eq!(undefined, [0x7F, 0x9F, 0xAD]);
+    }
+
+    #[test]
+    fn keeps_the_text_outside_the_fields_left_alone() {
+        let packet = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:Description xml:lang="x-default"><dc:title><rdf:Alt><rdf:li>Title</rdf:li></rdf:Alt></dc:title>
+   <pdf:Producer>Jane Writer</pdf:Producer><pdfaid:part>1</pdfaid:part><xmp:CreatorTool>Jane</xmp:CreatorTool><dc:source>Jane</dc:source></rdf:Description></x:xmpmeta>"#;
+        assert_eq!(text_outside_left_alone(packet), "Title\n   Jane");
+    }
+
+    #[test]
+    fn knows_which_first_id_edit_keeps() {
+        let keeps = |id: &str| {
+            let objects: Map<String, Value> =
+                serde_json::from_str(&format!(r#"{{"trailer":{{"value":{{"/ID":{id}}}}}}}"#))
+                    .unwrap();
+            keeps_first_id(&objects)
+        };
+        assert!(keeps(r#"["b:00AB","b:cd"]"#));
+        assert!(keeps(&format!(r#"["b:{}","b:cd"]"#, "ab".repeat(64))));
+        for id in [
+            r#"["u:text","b:cd"]"#,
+            r#"["7 0 R","b:cd"]"#,
+            r#""7 0 R""#,
+            r#"["b:","b:cd"]"#,
+            r#"["b:abc","b:cd"]"#,
+            r#"[]"#,
+        ] {
+            assert!(!keeps(id), "{id}");
+        }
+        assert!(!keeps(&format!(r#"["b:{}","b:cd"]"#, "ab".repeat(65))));
+    }
 }

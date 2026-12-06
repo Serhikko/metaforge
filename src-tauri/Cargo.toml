@@ -48,6 +48,12 @@ lopdf = { version = "=0.47.0", default-features = false }
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus"] }
 
+# The Edit corpus run's own reading of PDF/A identification, text strings and file identifiers is
+# unit-tested with the other tests.
+[[example]]
+name = "pdf_edit_corpus"
+test = true
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
