@@ -1905,31 +1905,45 @@ fn edit_writes_new_information_when_info_points_to_something_else() {
     let Some(scratch) = Scratch::new("edit-info-pages") else {
         return;
     };
-    // The trailer's /Info points to the page tree, which holds no document information.
-    let path = scratch.write(
-        "info-pages.pdf",
-        &build_pdf("1.7", &rich_objects(), "/Root 1 0 R /Info 2 0 R"),
-    );
-    // Inspection does not list the page tree's entries as document information either.
-    assert!(scratch.inspect(&path).unwrap().info.is_empty());
-    let id = scratch.add(&path);
-    let request = PdfEditRequest {
-        title: set("Fresh title"),
-        ..PdfEditRequest::default()
-    };
-    let outcome = scratch.edit(id, &request).unwrap();
-    assert!(scratch.qpdf_check_passes(&outcome.output_path));
-    let report = scratch.inspect(&outcome.output_path).unwrap();
-    assert_eq!(report.page_count, 1);
-    assert_eq!(
-        report
-            .info
-            .iter()
-            .map(|entry| entry.key.as_str())
-            .collect::<Vec<_>>(),
-        ["Title"]
-    );
-    assert_eq!(info_text(&report, "Title").as_deref(), Some("Fresh title"));
+    // The trailer's /Info points to the page tree, which holds no document information, or to a
+    // dictionary whose /Type is held in another object (13 and 14), which document information never is.
+    let mut indirect_type = rich_objects();
+    indirect_type.push("<< /Type 14 0 R /Department (Fictional Unit) >>".to_owned());
+    indirect_type.push("/Pages".to_owned());
+    let files = [
+        (
+            "info-pages.pdf",
+            build_pdf("1.7", &rich_objects(), "/Root 1 0 R /Info 2 0 R"),
+        ),
+        (
+            "info-indirect-type.pdf",
+            build_pdf("1.7", &indirect_type, "/Root 1 0 R /Info 13 0 R"),
+        ),
+    ];
+    for (name, bytes) in files {
+        let path = scratch.write(name, &bytes);
+        // Inspection does not list its entries as document information either.
+        assert!(scratch.inspect(&path).unwrap().info.is_empty(), "{name}");
+        let id = scratch.add(&path);
+        let request = PdfEditRequest {
+            title: set("Fresh title"),
+            ..PdfEditRequest::default()
+        };
+        let outcome = scratch.edit(id, &request).unwrap();
+        assert!(scratch.qpdf_check_passes(&outcome.output_path), "{name}");
+        let report = scratch.inspect(&outcome.output_path).unwrap();
+        assert_eq!(report.page_count, 1, "{name}");
+        assert_eq!(
+            report
+                .info
+                .iter()
+                .map(|entry| entry.key.as_str())
+                .collect::<Vec<_>>(),
+            ["Title"],
+            "{name}"
+        );
+        assert_eq!(info_text(&report, "Title").as_deref(), Some("Fresh title"));
+    }
     scratch.assert_private_folder_empty();
 }
 

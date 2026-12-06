@@ -1205,12 +1205,13 @@ fn holds_text(node: &Node) -> bool {
 }
 
 /// Whether a dictionary the trailer's `/Info` points to is some other part of the document (the page
-/// tree, for example): its `/Type` is a name other than `/Info`. A `/Type` held as text, such as
-/// `(Article)`, is an entry of the document information like any other.
+/// tree, for example): its `/Type` is a name other than `/Info`, or is held in another object (document
+/// information holds its values directly, so what that object holds is not looked at). A `/Type` held as
+/// text, such as `(Article)`, is an entry of the document information like any other.
 fn typed_as_other_part(dict: &BTreeMap<String, Node>) -> bool {
     dict.get("/Type")
         .and_then(Node::as_text)
-        .is_some_and(|text| text.starts_with('/') && text != "/Info")
+        .is_some_and(|text| (text.starts_with('/') && text != "/Info") || is_reference(&text))
 }
 
 /// A document information dictionary: a plain dictionary (not a stream), not typed as some other part of
@@ -1623,6 +1624,22 @@ mod tests {
         let info_type = parse(r#"{"value":{"/Type":"/Info","/Author":"u:A"}}"#).unwrap();
         assert!(is_info_dict(&info) && is_info_dict(&text_type) && is_info_dict(&info_type));
         assert!(!is_info_dict(&pointing) && !is_info_dict(&typed) && !is_info_dict(&nested));
+
+        // Only a name other than `/Info`, or a `/Type` held in another object, makes a dictionary some
+        // other part of the document.
+        let typed_by =
+            |value: &str| match parse(&format!(r#"{{"value":{{"/Type":{value}}}}}"#)).unwrap() {
+                PdfObject::Value(Node::Dict(dict)) => typed_as_other_part(&dict),
+                _ => panic!("not a dictionary"),
+            };
+        assert!(typed_by(r#""/Pages""#) && typed_by(r#""7 0 R""#));
+        for value in [r#""/Info""#, r#""u:Article""#, r#""b:ff""#, "3", "null"] {
+            assert!(!typed_by(value), "{value}");
+        }
+        let untyped = parse(r#"{"value":{"/Author":"u:A"}}"#).unwrap();
+        assert!(
+            matches!(&untyped, PdfObject::Value(Node::Dict(dict)) if !typed_as_other_part(dict))
+        );
     }
 
     #[test]
