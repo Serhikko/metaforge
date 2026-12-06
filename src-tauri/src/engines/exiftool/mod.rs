@@ -103,7 +103,8 @@ fn probe(app: &AppHandle) -> ExifToolStatus {
 
 /// Builds the launch paths: creates the private folders under `sidecar_dir` and converts every path to an
 /// ASCII form, because the Windows ExifTool launcher uses ANSI file APIs (see `platform::ascii_path`).
-fn launch_spec(program: &Path, sidecar_dir: &Path) -> Result<SidecarSpec, String> {
+/// The error is a sentence for the user.
+pub fn launch_spec(program: &Path, sidecar_dir: &Path) -> Result<SidecarSpec, String> {
     let work_dir = sidecar_dir.join("cwd");
     let temp_dir = sidecar_dir.join("tmp");
     for dir in [&work_dir, &temp_dir] {

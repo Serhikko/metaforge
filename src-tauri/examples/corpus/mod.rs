@@ -1,8 +1,8 @@
-//! Shared by the PDF corpus runs `pdf_strip_corpus` and `pdf_edit_corpus`: running a program with a
-//! deadline ([`run`]), the checks every saved copy gets from qpdf and pdftoppm rather than from the engine
-//! ([`check_copy`]), the pool of worker processes ([`run_all`]), the summary lines both runs print, the
-//! comparison with a plain qpdf spike run ([`baseline_lines`]) and the masking of local paths in anything
-//! recorded ([`masked`]).
+//! Shared by the PDF corpus runs `pdf_strip_corpus` and `pdf_edit_corpus`: the engine's tools for a worker
+//! ([`engine`]), running a program with a deadline ([`run`]), the checks every saved copy gets from qpdf and
+//! pdftoppm rather than from the engine ([`check_copy`]), the pool of worker processes ([`run_all`]), the
+//! summary lines both runs print, the comparison with a plain qpdf spike run ([`baseline_lines`]) and the
+//! masking of local paths in anything recorded ([`masked`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
@@ -14,6 +14,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use metaforge_lib::engines::exiftool::launch_spec;
+use metaforge_lib::engines::pdf::Qpdf;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -27,29 +29,65 @@ pub const RENDER_DPI: &str = "50";
 /// Pages rendered for a copy saved with `qpdf --check` warnings (all of them, up to this many).
 pub const MAX_PAGES_RENDERED: u64 = 300;
 
-/// The checking tools, with absolute paths (the worker processes run in other folders).
+/// The tools, with absolute paths (the worker processes run in other folders): qpdf, which the engine runs
+/// and which also checks each copy, pdftoppm, and the ExifTool the engine reads each copy with.
 pub struct Tools {
     pub qpdf: PathBuf,
     pub pdftoppm: PathBuf,
+    pub exiftool: PathBuf,
 }
 
 impl Tools {
-    /// The tools named by `--qpdf` and `--pdftoppm`.
+    /// The tools named by `--qpdf`, `--pdftoppm` and `--exiftool`.
     pub fn from_args(args: &[String], usage: &str) -> AnyResult<Self> {
         Ok(Self {
             qpdf: std::path::absolute(arg_value(args, "--qpdf").ok_or(usage)?)?,
             pdftoppm: std::path::absolute(arg_value(args, "--pdftoppm").ok_or(usage)?)?,
+            exiftool: std::path::absolute(arg_value(args, "--exiftool").ok_or(usage)?)?,
         })
     }
 
     /// The tools' versions, for a summary's first line.
     pub fn versions(&self) -> String {
         format!(
-            "qpdf: {}; pdftoppm: {}",
+            "qpdf: {}; pdftoppm: {}; ExifTool: {}",
             tool_version(&self.qpdf, "--version"),
-            tool_version(&self.pdftoppm, "-v")
+            tool_version(&self.pdftoppm, "-v"),
+            tool_version(&self.exiftool, "-ver")
         )
     }
+}
+
+/// The engine's tools in a worker, as the app sets them up: qpdf with `<scratch>/private` as its private
+/// folder, and ExifTool, which reads every copy before it is saved, with its own folders under
+/// `<scratch>/sidecar`.
+pub fn engine(qpdf: &Path, exiftool: &Path, scratch: &Path) -> AnyResult<Qpdf> {
+    let exiftool = launch_spec(exiftool, &scratch.join("sidecar"))?;
+    Ok(Qpdf::new(qpdf.to_path_buf(), scratch.join("private")).with_exiftool(exiftool))
+}
+
+/// Whether `note` is one MetaForge gives when a value the save removed is still found elsewhere in the
+/// copy (check 5 of the structural verifier). Such notes say where, never the value.
+pub fn is_found_note(note: &str) -> bool {
+    note.contains(" still appears in ") || note.contains(" still appear in ")
+}
+
+/// `note` with each run of digits made `N`, so that notes naming pages and counts are counted by kind.
+pub fn note_kind(note: &str) -> String {
+    let mut kind = String::with_capacity(note.len());
+    let mut digits = false;
+    for c in note.chars() {
+        if c.is_ascii_digit() {
+            if !digits {
+                kind.push('N');
+            }
+            digits = true;
+        } else {
+            kind.push(c);
+            digits = false;
+        }
+    }
+    kind
 }
 
 /// The value given after `name` on the command line.

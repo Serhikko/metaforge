@@ -12,11 +12,16 @@
 //! - On Windows: no console window, and a kill-on-close job object so the process dies with MetaForge.
 
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::io::{self, Read};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::platform::KillOnCloseJob;
+
+/// Most of ExifTool's messages (standard error) that a one-shot run reads.
+const MESSAGE_CAP: u64 = 64 * 1024;
 
 /// How to launch ExifTool on this platform: `program leading_args... -config "" args...`.
 /// On Windows `leading_args` is empty (exiftool.exe); on macOS/Linux (v1.1) it will hold the script path
@@ -87,6 +92,73 @@ pub fn spawn_sidecar(spec: &SidecarSpec, args: &[&OsStr]) -> io::Result<Sidecar>
         return Err(error);
     }
     Ok(Sidecar { child, _job: job })
+}
+
+/// What a one-shot run ([`run_once`]) returned.
+#[derive(Debug)]
+pub struct RunOutput {
+    /// How ExifTool exited, or `None` when it was stopped at the deadline.
+    pub status: Option<ExitStatus>,
+    /// Standard output: at most the cap, plus one byte when ExifTool wrote more ([`Self::stdout_over_cap`]).
+    pub stdout: Vec<u8>,
+    /// ExifTool wrote more standard output than the cap allows.
+    pub stdout_over_cap: bool,
+    /// The first 64 KiB of ExifTool's messages.
+    pub stderr: Vec<u8>,
+}
+
+/// Runs ExifTool once with `args` through [`spawn_sidecar`], with no standard input, and stops it (with
+/// anything it started) at `timeout`. Both output pipes are drained at once so neither can fill up and
+/// stall it; a reader that reaches its cap stops, which closes the pipe, so ExifTool's next write fails
+/// and it exits. Errors only when ExifTool cannot be started.
+pub fn run_once(
+    spec: &SidecarSpec,
+    args: &[&OsStr],
+    timeout: Duration,
+    stdout_cap: usize,
+) -> io::Result<RunOutput> {
+    let mut sidecar = spawn_sidecar(spec, args)?;
+    drop(sidecar.child.stdin.take());
+    let stdout = sidecar.child.stdout.take();
+    let stderr = sidecar.child.stderr.take();
+    // One byte past the cap tells output cut off at the cap apart from output that ends exactly there.
+    let stdout_limit = u64::try_from(stdout_cap)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let stdout_reader = thread::spawn(move || read_capped(stdout, stdout_limit));
+    let stderr_reader = thread::spawn(move || read_capped(stderr, MESSAGE_CAP));
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match sidecar.child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) | Err(_) => {
+                let _ = sidecar.child.kill();
+                let _ = sidecar.child.wait();
+                break None;
+            }
+        }
+    };
+    // Closing the job kills anything the launcher left behind, which also unblocks the pipe readers.
+    drop(sidecar);
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(RunOutput {
+        status,
+        stdout_over_cap: stdout.len() > stdout_cap,
+        stdout,
+        stderr,
+    })
+}
+
+fn read_capped<R: Read>(source: Option<R>, cap: u64) -> Vec<u8> {
+    let Some(source) = source else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    let _ = source.take(cap).read_to_end(&mut bytes);
+    bytes
 }
 
 #[cfg(test)]

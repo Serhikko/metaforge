@@ -23,6 +23,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::engines::exiftool::sidecar::SidecarSpec;
 use crate::error::AppError;
 use crate::platform::{self, KillOnCloseJob};
 
@@ -42,11 +43,13 @@ const SUCCEEDED_WITH_WARNINGS: [&str; 2] = [
 /// qpdf's message when it has to rebuild a damaged cross-reference table.
 const RECONSTRUCTS: &str = "Attempting to reconstruct cross-reference table";
 
-/// Where the bundled qpdf is and the private folder it works in.
+/// Where the bundled qpdf is, the private folder it works in, and the bundled ExifTool that cross-checks
+/// each written copy.
 #[derive(Clone, Debug)]
 pub struct Qpdf {
     program: PathBuf,
     private_dir: PathBuf,
+    exiftool: Option<SidecarSpec>,
 }
 
 impl Qpdf {
@@ -56,11 +59,24 @@ impl Qpdf {
         Self {
             program,
             private_dir,
+            exiftool: None,
         }
+    }
+
+    /// The bundled ExifTool, whose PDF reader checks every written copy before it is saved (PLAN §5.2,
+    /// check 6). It reads the copy in the private folder, which is its working folder for that run. Without
+    /// it, files can be inspected but every save is refused ([`AppError::PdfToolUnavailable`]).
+    pub fn with_exiftool(mut self, exiftool: SidecarSpec) -> Self {
+        self.exiftool = Some(exiftool);
+        self
     }
 
     pub fn private_dir(&self) -> &Path {
         &self.private_dir
+    }
+
+    pub(crate) fn exiftool(&self) -> Option<&SidecarSpec> {
+        self.exiftool.as_ref()
     }
 
     /// Runs qpdf with `args` (file names relative to the private folder) and returns its exit code,

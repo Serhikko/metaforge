@@ -17,11 +17,12 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::json::{JsonError, Node, PdfJson, PdfObject, is_reference, references, update_document};
+use super::residue::{self, Edited, Policy};
 use super::xmp::{self, Field, OldPacket};
 use super::{
-    Checked, INEXACT_TEXT, Qpdf, Verified, holds_text, is_info_dict, is_xmp_stream, json_error,
-    judge, min_version_arg, pointer_counts, random_id, reachable, read_changeable, save_checked,
-    typed_as_other_part, unpack, verify_written, write_update,
+    Checked, INEXACT_TEXT, Qpdf, Verified, crosscheck, holds_text, is_info_dict, is_xmp_stream,
+    json_error, judge, min_version_arg, pointer_counts, random_id, reachable, read_changeable,
+    save_checked, typed_as_other_part, unpack, verify_written, write_update,
 };
 use crate::engines::FieldEdit;
 use crate::engines::timestamps::typed_time::TypedTime;
@@ -177,11 +178,10 @@ fn edit_private(
         XmpTarget::Absent => None,
     };
     let readable = old_packet.as_ref().and_then(Option::as_ref);
+    let fields = packet_fields(&entries, changes, readable);
+    let pdfa = readable.and_then(|p| p.pdfa.as_ref());
     let packet = match &target {
-        XmpTarget::Replace(_) => xmp::packet(
-            &packet_fields(&entries, changes, readable),
-            readable.and_then(|p| p.pdfa.as_ref()),
-        ),
+        XmpTarget::Replace(_) => xmp::packet(&fields, pdfa),
         XmpTarget::Absent => None,
     };
 
@@ -230,6 +230,56 @@ fn edit_private(
         packet.as_deref(),
     )?;
 
+    // Check 5: the previous values of the fields set or cleared, and the entries removed, searched for in
+    // the copy's decoded strings and streams.
+    let edited: BTreeMap<Field, Edited> = changes
+        .iter()
+        .filter_map(|(field, change)| match change {
+            Change::Leave => None,
+            Change::Clear => Some((*field, Edited::Cleared)),
+            Change::Set(value) => Some((*field, Edited::Set(value))),
+        })
+        .collect();
+    let removed_keys: BTreeSet<String> = old
+        .entries
+        .keys()
+        .filter(|key| !entries.contains_key(*key))
+        .cloned()
+        .collect();
+    let removed_values = residue::edit_removed(&old.entries, readable, &edited, &removed_keys);
+    let policy = Policy::Edit {
+        set: edited
+            .iter()
+            .filter(|(_, how)| matches!(how, Edited::Set(_)))
+            .map(|(field, _)| *field)
+            .collect(),
+        cleared: edited
+            .iter()
+            .filter(|(_, how)| matches!(how, Edited::Cleared))
+            .map(|(field, _)| *field)
+            .collect(),
+        removed_keys: &removed_keys,
+        packet: packet.as_ref().map(|_| &fields),
+    };
+    let found = residue::search(qpdf, &output, &written, &removed_values, &policy)?;
+    // Check 6: ExifTool reads the fields set as set and none of the entries removed.
+    let check = crosscheck::EditCheck {
+        set: changes
+            .iter()
+            .filter_map(|(field, change)| match change {
+                Change::Set(value) => Some((*field, value.as_str())),
+                _ => None,
+            })
+            .collect(),
+        removed: &removed_keys,
+        packet: packet.as_ref().map(|_| crosscheck::WrittenPacket {
+            fields: &fields,
+            pdfa,
+        }),
+        other_xmp: crosscheck::other_xmp(&written).map_err(|_| AppError::VerificationFailed)?,
+    };
+    crosscheck::confirm_edit(&crosscheck::read(qpdf, &output)?, &check)?;
+
     let removed = packet.is_none();
     let xmp_note = match (&target, &old_packet) {
         (XmpTarget::Absent, _) => XmpNote::None,
@@ -248,10 +298,9 @@ fn edit_private(
         }
         _ => 0,
     };
-    Ok(Checked {
-        output,
-        notes: edit_notes(&verified, &xmp_note, id, shared_xmp),
-    })
+    let mut notes = edit_notes(&verified, &xmp_note, id, shared_xmp);
+    notes.extend(found);
+    Ok(Checked { output, notes })
 }
 
 /// What happened to the original's first `/ID` string.
@@ -520,7 +569,7 @@ fn xmp_target(doc: &PdfJson, pointers: &BTreeMap<&str, usize>) -> Result<XmpTarg
 
 /// The decoded data of the stream `reference` in a private file, or `None` when qpdf cannot decode it
 /// without repairing anything, or it is larger than [`MAX_XMP_BYTES`].
-fn show_stream(
+pub(super) fn show_stream(
     qpdf: &Qpdf,
     file: &PrivateTempFile,
     reference: &str,

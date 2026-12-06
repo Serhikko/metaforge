@@ -1,8 +1,8 @@
-//! Milestone M4 integration tests: the PDF engine with the real bundled qpdf 12.4.2.
+//! Milestone M4 integration tests: the PDF engine with the real bundled qpdf 12.4.2 and ExifTool 13.64.
 //!
 //! Every PDF here is synthetic and built by the test itself; all names and values are fictional. The tests
-//! need qpdf installed by `scripts/fetch-qpdf.ps1`: they are skipped without it locally and fail without it
-//! in CI.
+//! need qpdf and ExifTool installed by `scripts/fetch-qpdf.ps1` and `scripts/fetch-exiftool.ps1`: they are
+//! skipped without them locally and fail without them in CI.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,6 +11,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use metaforge_lib::engines::FieldEdit;
+use metaforge_lib::engines::exiftool::launch_spec;
 use metaforge_lib::engines::pdf::xmp::{self, Field, PdfaId};
 use metaforge_lib::engines::pdf::{
     InfoValue, PdfEditRequest, PdfReport, PdfStripRequest, Qpdf, inspect_pdf, inspect_pdf_reader,
@@ -41,7 +42,24 @@ fn qpdf_program() -> Option<PathBuf> {
     None
 }
 
-/// A scratch folder per test: `docs/` for the documents, `private/` as qpdf's private folder.
+fn exiftool_program() -> Option<PathBuf> {
+    let program = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("resources")
+        .join("exiftool")
+        .join("exiftool.exe");
+    if program.is_file() {
+        return Some(program);
+    }
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "ExifTool must be installed in CI (scripts/fetch-exiftool.ps1)"
+    );
+    eprintln!("skipped: run scripts/fetch-exiftool.ps1 to install ExifTool");
+    None
+}
+
+/// A scratch folder per test: `docs/` for the documents, `private/` as qpdf's private folder, `sidecar/`
+/// for ExifTool's own folders.
 struct Scratch {
     root: PathBuf,
     program: PathBuf,
@@ -53,12 +71,14 @@ struct Scratch {
 impl Scratch {
     fn new(label: &str) -> Option<Self> {
         let program = qpdf_program()?;
+        let exiftool = exiftool_program()?;
         let root =
             std::env::temp_dir().join(format!("metaforge-m4-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("docs")).unwrap();
         fs::create_dir_all(root.join("private")).unwrap();
-        let qpdf = Qpdf::new(program.clone(), root.join("private"));
+        let qpdf = Qpdf::new(program.clone(), root.join("private"))
+            .with_exiftool(launch_spec(&exiftool, &root.join("sidecar")).unwrap());
         let journal = Arc::new(StagingJournal::open(root.join("journal")));
         Some(Self {
             root,
@@ -2092,5 +2112,425 @@ fn edit_accepts_information_values_that_share_one_object() {
         Some("D:20200101120000Z")
     );
     assert_eq!(info_text(&report, "ModDate"), None);
+    scratch.assert_private_folder_empty();
+}
+
+/// Text from Unicode code points, so that the source stays ASCII.
+fn text(codes: &[u32]) -> String {
+    codes
+        .iter()
+        .map(|&code| char::from_u32(code).unwrap())
+        .collect()
+}
+
+/// `value`'s bytes in hexadecimal, for a PDF hex string.
+fn hex(value: &str) -> String {
+    value.bytes().map(|byte| format!("{byte:02X}")).collect()
+}
+
+const HELVETICA: &str = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+
+/// A two-page document whose content repeats the metadata Strip removes: page 1 draws the author's name
+/// in kerned pieces, a bookmark holds the title, a comment by the author holds the subject, and a form
+/// field holds the author's name. The author is a hex string; the title (Cyrillic) and the subject
+/// (Chinese) are UTF-16.
+fn residue_objects() -> Vec<String> {
+    let author = hex("Jane Example");
+    let title = "FEFF0422043504410442";
+    let subject = "FEFF6D4B8BD5";
+    vec![
+        // 1: the catalog, with an XMP packet (object 12).
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R /AcroForm << /Fields [10 0 R] >> \
+           /Metadata 12 0 R >>"
+            .to_owned(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_owned(),
+        // 3 and 4: the pages.
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R \
+               /Resources << {HELVETICA} >> /Annots [9 0 R 10 0 R] >>"
+        ),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R \
+               /Resources << {HELVETICA} >> >>"
+        ),
+        // 5: "Prepared by Jane EXAMPLE", the name in pieces with kerning and a word space between them.
+        stream(
+            "",
+            "BT /F1 12 Tf 72 700 Td [(Prepared by J) 30 (ane) -250 (EXAMPLE)] TJ ET",
+        ),
+        stream("", "BT /F1 12 Tf 72 700 Td (Nothing personal here) Tj ET"),
+        // 7 and 8: the outline and its one bookmark.
+        "<< /Type /Outlines /First 8 0 R /Last 8 0 R /Count 1 >>".to_owned(),
+        format!("<< /Title <{title}> /Parent 7 0 R /Dest [3 0 R /Fit] >>"),
+        // 9: a comment by the author, its text the subject.
+        format!(
+            "<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] /T (Jane Example) /Contents <{subject}> >>"
+        ),
+        // 10: a filled-in form field.
+        format!(
+            "<< /FT /Tx /T (Name) /V <{author}> /Subtype /Widget /Rect [0 0 10 10] /P 3 0 R >>"
+        ),
+        // 11: the document information.
+        format!(
+            "<< /Author <{author}> /Title <{title}> /Subject <{subject}> /Producer (Fictional Writer) >>"
+        ),
+        stream(
+            "/Type /Metadata /Subtype /XML",
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><dc:creator>Jane Example</dc:creator></x:xmpmeta>",
+        ),
+    ]
+}
+
+/// The notes of `outcome` must include each of `expected`, and none may repeat one of `values`.
+fn assert_notes(outcome: &ReplaceOutcome, expected: &[&str], values: &[&str]) {
+    for note in expected {
+        assert!(
+            outcome.warnings.iter().any(|warning| warning == note),
+            "missing: {note}\n{:#?}",
+            outcome.warnings
+        );
+    }
+    let all = outcome.warnings.join("\n").to_lowercase();
+    for value in values {
+        assert!(!all.contains(&value.to_lowercase()), "{value}: {all}");
+    }
+}
+
+#[test]
+fn strip_reports_removed_values_still_in_the_content() {
+    let Some(scratch) = Scratch::new("residue") else {
+        return;
+    };
+    scratch.write(
+        "residue.pdf",
+        &build_pdf("1.7", &residue_objects(), "/Root 1 0 R /Info 11 0 R"),
+    );
+    // The same document with its objects packed into object streams and its streams compressed.
+    scratch.qpdf(&[
+        "--object-streams=generate",
+        "--compress-streams=y",
+        "residue.pdf",
+        "packed.pdf",
+    ]);
+    let packed = fs::read(scratch.root.join("docs").join("packed.pdf")).unwrap();
+    assert!(contains(&packed, "/ObjStm") && !contains(&packed, "Prepared by"));
+
+    let title = text(&[0x0422, 0x0435, 0x0441, 0x0442]);
+    let subject = text(&[0x6D4B, 0x8BD5]);
+    for name in ["residue.pdf", "packed.pdf"] {
+        let id = scratch.add(&scratch.root.join("docs").join(name));
+        // Found where the content repeats them: noted by place, and the copy is saved.
+        let outcome = scratch.strip(id, false).unwrap();
+        assert!(scratch.qpdf_check_passes(&outcome.output_path));
+        assert_notes(
+            &outcome,
+            &[
+                "The author removed from the metadata still appears in the text of page 1, in the author or dates of 1 comment, and in 1 form field.",
+                "The title removed from the metadata still appears in 1 bookmark.",
+                "The subject removed from the metadata still appears in the text of 1 comment.",
+            ],
+            &["Jane", "Example", &title, &subject, "PDF producer"],
+        );
+        let report = scratch.inspect(&outcome.output_path).unwrap();
+        assert!(report.info.is_empty() && !report.has_xmp);
+    }
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn strip_refuses_removed_values_left_in_metadata_it_cannot_remove() {
+    let Some(scratch) = Scratch::new("leftover") else {
+        return;
+    };
+    let mut objects = residue_objects();
+    // A second XMP packet that the catalog keeps under a name of its own (Strip removes the packets that
+    // `/Metadata` entries point to), naming the author with a character reference.
+    objects[0] = objects[0].replace(
+        "/Metadata 12 0 R",
+        "/Metadata 12 0 R /FictionalPacket 13 0 R",
+    );
+    objects.push(stream(
+        "/Type /Metadata /Subtype /XML",
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><x:note>by JANE&#32;example</x:note></x:xmpmeta>",
+    ));
+    assert!(objects[0].contains("13 0 R"));
+    let original = build_pdf("1.7", &objects, "/Root 1 0 R /Info 11 0 R");
+    let path = scratch.write("leftover.pdf", &original);
+    let id = scratch.add(&path);
+    let error = scratch.strip(id, false).unwrap_err().error;
+    assert!(
+        matches!(&error, AppError::UnsupportedFormat(message) if message.contains("also stored elsewhere in this PDF")),
+        "{error:?}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(scratch.docs_entries(), ["leftover.pdf"]);
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn anonymising_reports_author_names_still_in_the_content() {
+    let Some(scratch) = Scratch::new("anonymise-residue") else {
+        return;
+    };
+    // A reviewed page whose text names the comment's author; `leftover` adds an XMP packet the catalog
+    // keeps under a name of its own, which names the author too.
+    let document = |leftover: bool| {
+        let extra = if leftover {
+            " /FictionalPacket 6 0 R"
+        } else {
+            ""
+        };
+        let mut objects = vec![
+            format!("<< /Type /Catalog /Pages 2 0 R{extra} >>"),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+                   /Resources << {HELVETICA} >> /Annots [5 0 R] >>"
+            ),
+            stream(
+                "",
+                "BT /F1 12 Tf 72 700 Td (Reviewed by Ivy Reviewer) Tj ET",
+            ),
+            "<< /Type /Annot /Subtype /Text /Rect [0 0 10 10] /T (Ivy Reviewer) \
+               /Contents (Looks fine) /M (D:20200101120000Z) >>"
+                .to_owned(),
+        ];
+        if leftover {
+            objects.push(stream(
+                "/Type /Metadata /Subtype /XML",
+                "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><x:by>Ivy Reviewer</x:by></x:xmpmeta>",
+            ));
+        }
+        build_pdf("1.7", &objects, "/Root 1 0 R")
+    };
+    let anonymise = PdfStripRequest {
+        anonymise_comment_authors: true,
+        ..PdfStripRequest::default()
+    };
+
+    let path = scratch.write("reviewed.pdf", &document(false));
+    let id = scratch.add(&path);
+    let outcome = scratch.strip_with(id, &anonymise).unwrap();
+    assert_notes(
+        &outcome,
+        &[
+            "The names of the comment authors that were replaced still appear in the text of page 1.",
+        ],
+        &["Ivy", "Reviewer"],
+    );
+    // The page's text is content, kept as it is.
+    let output = fs::read(&outcome.output_path).unwrap();
+    assert!(contains(&output, "Reviewed by Ivy Reviewer") && contains(&output, "(Author)"));
+
+    // A packet Strip keeps still names the author: the names cannot be said to be replaced.
+    let path = scratch.write("leftover.pdf", &document(true));
+    let id = scratch.add(&path);
+    let error = scratch.strip_with(id, &anonymise).unwrap_err().error;
+    assert!(
+        matches!(&error, AppError::UnsupportedFormat(message) if message.contains("also stored elsewhere in this PDF")),
+        "{error:?}"
+    );
+    // Without anonymising, comment authors are kept and not searched for.
+    let outcome = scratch.strip(id, false).unwrap();
+    assert!(!has_warning(&outcome, "comment authors that were replaced"));
+    assert_eq!(
+        scratch.docs_entries(),
+        [
+            "leftover.pdf",
+            "leftover_clean.pdf",
+            "reviewed.pdf",
+            "reviewed_clean.pdf"
+        ]
+    );
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn edit_reports_previous_values_still_in_the_document() {
+    // With and without a PDF/A claim, which the packet Edit writes keeps.
+    for pdfa in [false, true] {
+        let Some(scratch) = Scratch::new(if pdfa {
+            "edit-residue-pdfa"
+        } else {
+            "edit-residue"
+        }) else {
+            return;
+        };
+        let mut objects = edit_objects(pdfa);
+        // The page holds no application data (so ExifTool reads XMP from the document's packet only, and
+        // must read exactly the packet Edit wrote) and draws the author's name and the department; the
+        // picture's XMP names the author; the note quotes the previous title; the catalog's application
+        // data, an object of its own, gives the previous creation date as XMP writes it.
+        objects[2] = objects[2]
+            .replace(
+                " /PieceInfo << /FictionalApp << /Private (page data) >> >>",
+                "",
+            )
+            .replace(
+                "/Resources << /XObject << /Im1 7 0 R >> >>",
+                &format!("/Resources << /XObject << /Im1 7 0 R >> {HELVETICA} >>"),
+            );
+        assert!(!objects[2].contains("/PieceInfo") && objects[2].contains("/F1"));
+        objects[3] = stream(
+            "",
+            "BT /F1 12 Tf 72 700 Td (Drawn by Jane Example for the Fictional Unit) Tj ET",
+        );
+        objects[7] = stream(
+            "/Type /Metadata /Subtype /XML",
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><owner>Jane Example</owner></x:xmpmeta>",
+        );
+        objects[10] = objects[10].replace("/Contents (A note)", "/Contents (About the old title)");
+        assert!(objects[10].contains("old title"));
+        objects[11] = objects[11].replace("(catalog data)", "(Saved 2020-01-01T12:00:00Z)");
+        assert!(objects[11].contains("Saved"));
+        let path = scratch.write(
+            "report.pdf",
+            &build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R"),
+        );
+        let id = scratch.add(&path);
+        let request = PdfEditRequest {
+            author: set("New Person"),
+            title: FieldEdit::Clear,
+            created: FieldEdit::Set {
+                value: TypedTime::parse_iso("2021-03-04T05:06:07+01:00").unwrap(),
+            },
+            remove_other_entries: true,
+            ..PdfEditRequest::default()
+        };
+        let outcome = scratch.edit(id, &request).unwrap();
+        assert!(scratch.qpdf_check_passes(&outcome.output_path));
+        assert_notes(
+            &outcome,
+            &[
+                "The previous author still appears in the text of page 1, and in the XMP metadata of 1 part of the document (such as a picture), which was not changed.",
+                "The previous title still appears in the text of 1 comment.",
+                "Document information that was removed still appears in the text of page 1.",
+                "The previous creation date still appears in the private data of applications that edited the file, which was not changed.",
+            ],
+            &[
+                "Jane",
+                "Example",
+                "old title",
+                "Fictional Unit",
+                "2020",
+                &text(&[0x0422, 0x0435, 0x0441, 0x0442]),
+            ],
+        );
+        assert_eq!(has_warning(&outcome, "PDF/A"), pdfa);
+        let report = scratch.inspect(&outcome.output_path).unwrap();
+        assert_eq!(info_text(&report, "Author").as_deref(), Some("New Person"));
+        assert_eq!(info_text(&report, "Title"), None);
+        assert_eq!(info_text(&report, "Department"), None);
+        assert_eq!(
+            info_text(&report, "CreationDate").as_deref(),
+            Some("D:20210304050607+01'00'")
+        );
+        scratch.assert_private_folder_empty();
+    }
+}
+
+#[test]
+fn information_named_like_catalog_entries_is_told_apart() {
+    let Some(scratch) = Scratch::new("structural") else {
+        return;
+    };
+    // ExifTool gives the catalog's page mode and layout and the page tree's media box the same tags as
+    // document information entries with these names; after Strip or Edit removes the entries, the tags
+    // it still reads are the catalog's and the page tree's.
+    let mut objects = rich_objects();
+    objects[0] = objects[0].replacen(
+        "<< /Type /Catalog",
+        "<< /Type /Catalog /PageMode /UseOutlines /PageLayout /OneColumn",
+        1,
+    );
+    objects[1] = "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>".to_owned();
+    objects[8] = objects[8].replace(
+        "<< /Author",
+        "<< /PageMode (Outline view) /PageLayout (Single column) /MediaBox (Letter size) /Author",
+    );
+    assert!(objects[8].contains("/MediaBox"));
+    let path = scratch.write(
+        "named.pdf",
+        &build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R"),
+    );
+    let id = scratch.add(&path);
+    let outcome = scratch.strip(id, false).unwrap();
+    assert!(
+        scratch
+            .inspect(&outcome.output_path)
+            .unwrap()
+            .info
+            .is_empty()
+    );
+    let request = PdfEditRequest {
+        title: set("Plain title"),
+        remove_other_entries: true,
+        ..PdfEditRequest::default()
+    };
+    let outcome = scratch.edit(id, &request).unwrap();
+    let report = scratch.inspect(&outcome.output_path).unwrap();
+    assert_eq!(info_text(&report, "Title").as_deref(), Some("Plain title"));
+    assert_eq!(info_text(&report, "PageMode"), None);
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn copies_are_not_saved_without_a_working_exiftool() {
+    let Some(scratch) = Scratch::new("no-exiftool") else {
+        return;
+    };
+    let path = scratch.write("report.pdf", &rich_pdf());
+    let id = scratch.add(&path);
+    let private = scratch.root.join("private");
+    let sidecar = scratch.root.join("sidecar");
+    let qpdf = || Qpdf::new(scratch.program.clone(), private.clone());
+    let cases = [
+        // None given: nothing is done.
+        (qpdf(), AppError::PdfToolUnavailable),
+        // One that cannot be started.
+        (
+            qpdf().with_exiftool(
+                launch_spec(&scratch.root.join("no-such-exiftool.exe"), &sidecar).unwrap(),
+            ),
+            AppError::PdfToolUnavailable,
+        ),
+        // A program that gives no reading: qpdf, which refuses ExifTool's arguments.
+        (
+            qpdf().with_exiftool(launch_spec(&scratch.program, &sidecar).unwrap()),
+            AppError::PdfToolFailed,
+        ),
+    ];
+    for (qpdf, expected) in cases {
+        let strip = save_pdf_strip(
+            &qpdf,
+            &scratch.journal,
+            &scratch.registry,
+            id,
+            &PdfStripRequest::default(),
+            SaveMode::Copy {
+                suffix: "_clean".to_owned(),
+            },
+            TargetOsTimestamps::default(),
+            false,
+        );
+        assert_eq!(strip.unwrap_err().error, expected);
+        let edit = save_pdf_edit(
+            &qpdf,
+            &scratch.journal,
+            &scratch.registry,
+            id,
+            &PdfEditRequest {
+                title: set("New title"),
+                ..PdfEditRequest::default()
+            },
+            SaveMode::Copy {
+                suffix: "_edited".to_owned(),
+            },
+            TargetOsTimestamps::default(),
+            false,
+        );
+        assert_eq!(edit.unwrap_err().error, expected);
+    }
+    assert_eq!(scratch.docs_entries(), ["report.pdf"]);
     scratch.assert_private_folder_empty();
 }

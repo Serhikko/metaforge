@@ -451,6 +451,44 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// Bytes from standard base64 with padding (RFC 4648), the form qpdf's JSON gives stream data in; white
+/// space is skipped. `None` for text that is not such base64.
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let sextet = |c: u8| -> Option<u32> {
+        Some(u32::from(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        }))
+    };
+    let bytes: Vec<u8> = text
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (index, chunk) in bytes.chunks(4).enumerate() {
+        let last = (index + 1) * 4 == bytes.len();
+        let padding = chunk.iter().rev().take_while(|&&c| c == b'=').count();
+        if padding > 2 || (padding > 0 && !last) {
+            return None;
+        }
+        let mut triple = 0u32;
+        for &c in &chunk[..4 - padding] {
+            triple = (triple << 6) | sextet(c)?;
+        }
+        triple <<= 6 * padding as u32;
+        let decoded = [(triple >> 16) as u8, (triple >> 8) as u8, triple as u8];
+        out.extend_from_slice(&decoded[..3 - padding]);
+    }
+    Some(out)
+}
+
 /// Builds the document qpdf's `--update-from-json` takes: the header of the JSON it was read from, and the
 /// objects to replace, each replaced whole.
 pub fn update_document(
@@ -553,6 +591,10 @@ mod tests {
             (&[0xFF, 0xFE, 0x00, 0x3F], "//4APw=="),
         ] {
             assert_eq!(base64(bytes), encoded);
+            assert_eq!(base64_decode(encoded).as_deref(), Some(bytes));
+        }
+        for bad in ["Zg=", "Zg==Zg==", "Z===", "Zm9v!A==", "Zm=v"] {
+            assert_eq!(base64_decode(bad), None, "{bad}");
         }
         let stream = PdfObject::StreamData {
             dict: Node::parse(&raw(r#"{"/Type":"/Metadata"}"#)).unwrap(),

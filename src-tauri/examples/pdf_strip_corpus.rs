@@ -3,9 +3,11 @@
 //!
 //! For each PDF a worker process (this program with `--worker`) copies the file into its own scratch
 //! folder under a fixed name, inspects it with `inspect_pdf` and strips it with `save_pdf_strip` as the app
-//! does (copy mode; a signed file is confirmed, so signed files are exercised too), and reports what
-//! happened: the inspection's counts, and the saved output or the error code and message. The worker's
-//! peak memory is the engine's own (qpdf's JSON is parsed in MetaForge's process; qpdf runs separately).
+//! does (copy mode; a signed file is confirmed, so signed files are exercised too; the engine reads every
+//! copy with the ExifTool given by `--exiftool` before it saves it), and reports what happened: the
+//! inspection's counts, and the saved output with the notes that say where a removed value is still found,
+//! or the error code and message. The worker's peak memory is the engine's own (qpdf's JSON is parsed in
+//! MetaForge's process; qpdf and ExifTool run separately).
 //!
 //! The driver then checks each output without the engine's help: `qpdf --check` (when it reports
 //! warnings, also on the original, and every warning of the copy must be reported for the original at
@@ -22,7 +24,7 @@
 //! third-party documents: keep it and the work folder outside the repository.
 //!
 //! ```text
-//! cargo run --release --locked --example pdf_strip_corpus -- <corpus-dir> <work-dir> --qpdf <qpdf.exe> --pdftoppm <pdftoppm.exe> [--jobs N] [--baseline <results.jsonl>] [--anonymise-comments]
+//! cargo run --release --locked --example pdf_strip_corpus -- <corpus-dir> <work-dir> --qpdf <qpdf.exe> --pdftoppm <pdftoppm.exe> --exiftool <exiftool.exe> [--jobs N] [--baseline <results.jsonl>] [--anonymise-comments]
 //! ```
 //!
 //! With `--anonymise-comments`, Strip is asked to anonymise comment authors, and the leftover check also
@@ -42,7 +44,7 @@ use corpus::{
     AnyResult, CopyChecks, Outcome, RENDER_DPI, SavedCopy, Summary, TOOL_TIMEOUT, Timing, bump,
     masked, millis, run,
 };
-use metaforge_lib::engines::pdf::{PdfReport, PdfStripRequest, Qpdf, inspect_pdf, save_pdf_strip};
+use metaforge_lib::engines::pdf::{PdfReport, PdfStripRequest, inspect_pdf, save_pdf_strip};
 use metaforge_lib::registry::{FileId, FileRegistry, Registration};
 use metaforge_lib::safety::replace::{SaveMode, TargetOsTimestamps};
 use metaforge_lib::safety::staging::StagingJournal;
@@ -67,6 +69,8 @@ struct WorkerReport {
     strip: String,
     strip_message: Option<String>,
     warnings: usize,
+    /// The notes that say where a value Strip removed is still found in the copy ([`corpus::is_found_note`]).
+    found: Vec<String>,
     /// Whether the outcome says some content was already damaged in the original (the engine accepted
     /// `qpdf --check` warnings on the copy because the original's check reports them too).
     damage_note: bool,
@@ -133,6 +137,7 @@ fn run_worker(
     input: &Path,
     output: &Path,
     qpdf: &Path,
+    exiftool: &Path,
     scratch: &Path,
     anonymise: bool,
 ) -> WorkerReport {
@@ -141,7 +146,15 @@ fn run_worker(
         strip: "not-run".to_owned(),
         ..WorkerReport::default()
     };
-    if let Err(e) = strip_one(input, output, qpdf, scratch, anonymise, &mut report) {
+    if let Err(e) = strip_one(
+        input,
+        output,
+        qpdf,
+        exiftool,
+        scratch,
+        anonymise,
+        &mut report,
+    ) {
         report.strip = "harness-error".to_owned();
         report.strip_message = Some(masked(&e.to_string(), scratch));
     }
@@ -154,19 +167,19 @@ fn strip_one(
     input: &Path,
     output: &Path,
     qpdf: &Path,
+    exiftool: &Path,
     scratch: &Path,
     anonymise: bool,
     report: &mut WorkerReport,
 ) -> AnyResult<()> {
     let _ = fs::remove_dir_all(scratch);
     let docs = scratch.join("docs");
-    let private = scratch.join("private");
     fs::create_dir_all(&docs)?;
-    fs::create_dir_all(&private)?;
+    fs::create_dir_all(scratch.join("private"))?;
     let document = docs.join("document.pdf");
     fs::copy(input, &document)?;
 
-    let qpdf = Qpdf::new(qpdf.to_path_buf(), private);
+    let qpdf = corpus::engine(qpdf, exiftool, scratch)?;
     let journal = Arc::new(StagingJournal::open(scratch.join("journal")));
     let registry = FileRegistry::default();
     let summary = match registry.register(&document)? {
@@ -210,6 +223,12 @@ fn strip_one(
         Ok(outcome) => {
             report.strip = "ok".to_owned();
             report.warnings = outcome.warnings.len();
+            report.found = outcome
+                .warnings
+                .iter()
+                .filter(|note| corpus::is_found_note(note))
+                .cloned()
+                .collect();
             report.damage_note = outcome
                 .warnings
                 .iter()
@@ -394,6 +413,7 @@ fn check_file(
         file.as_os_str(),
         output.as_os_str(),
         tools.checkers.qpdf.as_os_str(),
+        tools.checkers.exiftool.as_os_str(),
         scratch.as_os_str(),
     ];
     if tools.anonymise {
@@ -528,6 +548,15 @@ fn summarise(
         leftovers.len()
     ));
     let differing = corpus::raster_lines(&mut s, &copies);
+    let found: Vec<&[String]> = saved
+        .iter()
+        .filter_map(|r| Some(r.worker.as_ref()?.found.as_slice()))
+        .filter(|found| !found.is_empty())
+        .collect();
+    s.line(format!(
+        "  {:4}  copies saved with a note that a value Strip removed is still found elsewhere in them",
+        found.len()
+    ));
     let private_left = results
         .iter()
         .filter(|r| r.worker.as_ref().is_some_and(|w| w.private_left > 0))
@@ -535,6 +564,17 @@ fn summarise(
     s.line(format!(
         "  {private_left:4}  files left something in the engine's private folder"
     ));
+
+    // Where removed values are still found: MetaForge's notes, by kind.
+    let mut kinds = BTreeMap::new();
+    for note in found.iter().copied().flatten() {
+        bump(&mut kinds, corpus::note_kind(note));
+    }
+    if !kinds.is_empty() {
+        s.blank();
+        s.line("Notes that a removed value is still found elsewhere (numbers as N):");
+        s.counts(&kinds);
+    }
 
     // Time and memory of the engine itself.
     s.blank();
@@ -589,15 +629,16 @@ fn main() -> AnyResult<()> {
         let input = PathBuf::from(args.get(2).ok_or("missing input")?);
         let output = PathBuf::from(args.get(3).ok_or("missing output")?);
         let qpdf = PathBuf::from(args.get(4).ok_or("missing qpdf")?);
-        let scratch = PathBuf::from(args.get(5).ok_or("missing scratch folder")?);
-        let anonymise = args.get(6).map(String::as_str) == Some(ANONYMISE_FLAG);
-        let mut report = run_worker(&input, &output, &qpdf, &scratch, anonymise);
+        let exiftool = PathBuf::from(args.get(5).ok_or("missing ExifTool")?);
+        let scratch = PathBuf::from(args.get(6).ok_or("missing scratch folder")?);
+        let anonymise = args.get(7).map(String::as_str) == Some(ANONYMISE_FLAG);
+        let mut report = run_worker(&input, &output, &qpdf, &exiftool, &scratch, anonymise);
         (report.peak_working_set, report.peak_private) = corpus::peak_memory();
         println!("{REPORT_PREFIX}{}", serde_json::to_string(&report)?);
         return Ok(());
     }
 
-    let usage = "usage: pdf_strip_corpus <corpus-dir> <work-dir> --qpdf <exe> --pdftoppm <exe> [--jobs N] [--baseline <results.jsonl>] [--anonymise-comments]";
+    let usage = "usage: pdf_strip_corpus <corpus-dir> <work-dir> --qpdf <exe> --pdftoppm <exe> --exiftool <exe> [--jobs N] [--baseline <results.jsonl>] [--anonymise-comments]";
     let corpus_dir = PathBuf::from(args.get(1).ok_or(usage)?);
     let work = PathBuf::from(args.get(2).ok_or(usage)?);
     let tools = Arc::new(Tools {

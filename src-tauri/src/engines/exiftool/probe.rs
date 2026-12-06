@@ -1,47 +1,24 @@
 //! Startup `exiftool -ver` probe (ADR-007: presence and version only, no runtime hash check).
 
 use std::ffi::OsStr;
-use std::io::Read;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::ExifToolStatus;
-use super::sidecar::{SidecarSpec, spawn_sidecar};
+use super::sidecar::{SidecarSpec, run_once};
 
-const OUTPUT_CAP: u64 = 64 * 1024;
+const OUTPUT_CAP: usize = 64 * 1024;
 
 pub fn probe_version(spec: &SidecarSpec, timeout: Duration) -> ExifToolStatus {
-    let mut sidecar = match spawn_sidecar(spec, &[OsStr::new("-ver")]) {
-        Ok(sidecar) => sidecar,
+    let ran = match run_once(spec, &[OsStr::new("-ver")], timeout, OUTPUT_CAP) {
+        Ok(ran) => ran,
         Err(error) => {
             return ExifToolStatus::Failed {
                 reason: format!("ExifTool could not be started ({}).", error.kind()),
             };
         }
     };
-    drop(sidecar.child.stdin.take());
-    let stdout = sidecar.child.stdout.take();
-    let stderr = sidecar.child.stderr.take();
-    // Drain both pipes concurrently so a chatty stderr can never block the child.
-    let stdout_reader = thread::spawn(move || read_capped(stdout));
-    let stderr_reader = thread::spawn(move || read_capped(stderr));
-
-    let deadline = Instant::now() + timeout;
-    let exit = loop {
-        match sidecar.child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
-            Ok(None) | Err(_) => {
-                let _ = sidecar.child.kill();
-                let _ = sidecar.child.wait();
-                break None;
-            }
-        }
-    };
-    // Closing the job kills anything the launcher left behind, which also unblocks the pipe readers.
-    drop(sidecar);
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
 
     // ExifTool's own text can contain install paths (and so the Windows user name); the UI gets fixed
     // sentences only, and debug builds print the raw first lines for developers.
@@ -52,7 +29,7 @@ pub fn probe_version(spec: &SidecarSpec, timeout: Duration) -> ExifToolStatus {
             first_line(&stderr)
         );
     }
-    match exit {
+    match ran.status {
         None => ExifToolStatus::Failed {
             reason: format!(
                 "ExifTool did not answer within {} seconds.",
@@ -72,15 +49,6 @@ pub fn probe_version(spec: &SidecarSpec, timeout: Duration) -> ExifToolStatus {
             },
         },
     }
-}
-
-fn read_capped<R: Read>(source: Option<R>) -> String {
-    let Some(source) = source else {
-        return String::new();
-    };
-    let mut bytes = Vec::new();
-    let _ = source.take(OUTPUT_CAP).read_to_end(&mut bytes);
-    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn first_line(text: &str) -> String {

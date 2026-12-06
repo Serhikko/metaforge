@@ -5,9 +5,10 @@
 //! folder under a fixed name and edits it as the app does (copy mode; a signed file is confirmed, so
 //! signed files are exercised too), always with the same request ([`request`]): a title in accented Latin
 //! letters ([`NEW_TITLE`]) and a subject of two Chinese characters ([`NEW_SUBJECT`]), text that needs
-//! more than ASCII, the author cleared, every other field kept. The worker reports the outcome's error
-//! code and message, or the saved copy with the notes MetaForge gave (its own sentences), and whether the
-//! copy of the original it edited is unchanged.
+//! more than ASCII, the author cleared, every other field kept. The engine reads every copy with the
+//! ExifTool given by `--exiftool` before it saves it. The worker reports the outcome's error code and
+//! message, or the saved copy with the notes MetaForge gave (its own sentences), and whether the copy of the
+//! original it edited is unchanged.
 //!
 //! The driver then checks each saved copy without the engine's help, through qpdf and pdftoppm:
 //! - as the Strip run does: `qpdf --check` (compared with the original's check when it reports
@@ -26,7 +27,8 @@
 //!   PDFDocEncoding bytes): in the new packet only in the request's own values (which may contain the
 //!   name) and in values of fields the request leaves alone, and searched for in other kept `/Info`
 //!   entries, in XMP streams Edit does not change and in uncompressed XMP packets anywhere in the copy's
-//!   bytes, the request's own values set aside (counted, never written).
+//!   bytes, the request's own values set aside (counted, never written), and how many of the copies whose
+//!   other XMP streams hold it have MetaForge's note that the previous author still appears there.
 //!
 //! With `--baseline <results.jsonl>` (from a `pdf_corpus_spike` run with qpdf as the writer), the summary
 //! also lists the files plain qpdf saved but Edit refused, by reason.
@@ -39,7 +41,7 @@
 //! third-party documents: keep it and the work folder outside the repository.
 //!
 //! ```text
-//! cargo run --release --locked --example pdf_edit_corpus -- <corpus-dir> <work-dir> --qpdf <qpdf.exe> --pdftoppm <pdftoppm.exe> [--jobs N] [--baseline <results.jsonl>]
+//! cargo run --release --locked --example pdf_edit_corpus -- <corpus-dir> <work-dir> --qpdf <qpdf.exe> --pdftoppm <pdftoppm.exe> --exiftool <exiftool.exe> [--jobs N] [--baseline <results.jsonl>]
 //! ```
 
 mod corpus;
@@ -58,7 +60,7 @@ use corpus::{
     mask_paths, masked, millis, run,
 };
 use metaforge_lib::engines::FieldEdit;
-use metaforge_lib::engines::pdf::{PdfEditRequest, Qpdf, save_pdf_edit};
+use metaforge_lib::engines::pdf::{PdfEditRequest, save_pdf_edit};
 use metaforge_lib::registry::{FileId, FileRegistry, Registration};
 use metaforge_lib::safety::replace::{SaveMode, TargetOsTimestamps};
 use metaforge_lib::safety::staging::StagingJournal;
@@ -152,12 +154,18 @@ fn request() -> PdfEditRequest {
     }
 }
 
-fn run_worker(input: &Path, output: &Path, qpdf: &Path, scratch: &Path) -> WorkerReport {
+fn run_worker(
+    input: &Path,
+    output: &Path,
+    qpdf: &Path,
+    exiftool: &Path,
+    scratch: &Path,
+) -> WorkerReport {
     let mut report = WorkerReport {
         edit: "not-run".to_owned(),
         ..WorkerReport::default()
     };
-    if let Err(e) = edit_one(input, output, qpdf, scratch, &mut report) {
+    if let Err(e) = edit_one(input, output, qpdf, exiftool, scratch, &mut report) {
         report.edit = "harness-error".to_owned();
         report.edit_message = Some(masked(&e.to_string(), scratch));
     }
@@ -170,18 +178,18 @@ fn edit_one(
     input: &Path,
     output: &Path,
     qpdf: &Path,
+    exiftool: &Path,
     scratch: &Path,
     report: &mut WorkerReport,
 ) -> AnyResult<()> {
     let _ = fs::remove_dir_all(scratch);
     let docs = scratch.join("docs");
-    let private = scratch.join("private");
     fs::create_dir_all(&docs)?;
-    fs::create_dir_all(&private)?;
+    fs::create_dir_all(scratch.join("private"))?;
     let document = docs.join("document.pdf");
     fs::copy(input, &document)?;
 
-    let qpdf = Qpdf::new(qpdf.to_path_buf(), private);
+    let qpdf = corpus::engine(qpdf, exiftool, scratch)?;
     let journal = Arc::new(StagingJournal::open(scratch.join("journal")));
     let registry = FileRegistry::default();
     let summary = match registry.register(&document)? {
@@ -920,6 +928,8 @@ struct AuthorTrace {
     in_new_packet: bool,
     /// The copy's other XMP streams (read ones) that hold it.
     in_other_xmp: usize,
+    /// MetaForge's note says the previous author still appears in the XMP metadata of parts of the copy.
+    noted_in_other_xmp: bool,
     /// Uncompressed XMP packets anywhere in the copy's bytes that hold it besides the request's own
     /// values, and in the original's.
     in_raw_packets: usize,
@@ -1057,6 +1067,10 @@ fn check_edit(
                 .values()
                 .filter(|data| data.as_deref().is_some_and(packet_holds))
                 .count(),
+            noted_in_other_xmp: notes.iter().any(|note| {
+                note.starts_with("The previous author still appears")
+                    && note.contains("the XMP metadata of")
+            }),
             in_raw_packets: in_raw(output, &|packet| copy_packet_holds(packet, &needles)),
             in_raw_packets_before: in_raw(input, &packet_holds),
         });
@@ -1393,6 +1407,7 @@ fn check_file(
         file.as_os_str(),
         output.as_os_str(),
         tools.qpdf.as_os_str(),
+        tools.exiftool.as_os_str(),
         scratch.as_os_str(),
     ];
     let (worker_status, worker) =
@@ -1577,11 +1592,15 @@ fn summarise(
     let mut notes = BTreeMap::new();
     for r in &saved {
         for note in r.notes() {
-            bump(&mut notes, note.clone());
+            if corpus::is_found_note(note) {
+                bump(&mut notes, corpus::note_kind(note));
+            } else {
+                bump(&mut notes, note.clone());
+            }
         }
     }
     s.blank();
-    s.line("Notes given with the saved copies:");
+    s.line("Notes given with the saved copies (numbers as N in those that say where a value is still found):");
     s.counts(&notes);
 
     // Where the original's author still occurs.
@@ -1610,11 +1629,13 @@ fn summarise(
         ),
         (
             format!(
-                "in XMP streams Edit does not change; {} of these copies have the note that Edit leaves such metadata",
+                "in XMP streams Edit does not change; {} of these copies have the note that Edit leaves such metadata, {} the note that the previous author still appears there ({} copies have that note in all)",
                 traces
                     .iter()
                     .filter(|(c, t)| t.in_other_xmp > 0 && c.other_metadata_note)
-                    .count()
+                    .count(),
+                traced(&|t| t.in_other_xmp > 0 && t.noted_in_other_xmp),
+                traced(&|t| t.noted_in_other_xmp)
             ),
             traced(&|t| t.in_other_xmp > 0),
         ),
@@ -1680,14 +1701,15 @@ fn main() -> AnyResult<()> {
         let input = PathBuf::from(args.get(2).ok_or("missing input")?);
         let output = PathBuf::from(args.get(3).ok_or("missing output")?);
         let qpdf = PathBuf::from(args.get(4).ok_or("missing qpdf")?);
-        let scratch = PathBuf::from(args.get(5).ok_or("missing scratch folder")?);
-        let mut report = run_worker(&input, &output, &qpdf, &scratch);
+        let exiftool = PathBuf::from(args.get(5).ok_or("missing ExifTool")?);
+        let scratch = PathBuf::from(args.get(6).ok_or("missing scratch folder")?);
+        let mut report = run_worker(&input, &output, &qpdf, &exiftool, &scratch);
         (report.peak_working_set, report.peak_private) = corpus::peak_memory();
         println!("{REPORT_PREFIX}{}", serde_json::to_string(&report)?);
         return Ok(());
     }
 
-    let usage = "usage: pdf_edit_corpus <corpus-dir> <work-dir> --qpdf <exe> --pdftoppm <exe> [--jobs N] [--baseline <results.jsonl>]";
+    let usage = "usage: pdf_edit_corpus <corpus-dir> <work-dir> --qpdf <exe> --pdftoppm <exe> --exiftool <exe> [--jobs N] [--baseline <results.jsonl>]";
     let corpus_dir = PathBuf::from(args.get(1).ok_or(usage)?);
     let work = PathBuf::from(args.get(2).ok_or(usage)?);
     let tools = Arc::new(corpus::Tools::from_args(&args, usage)?);

@@ -21,13 +21,17 @@
 //!    reachable from the trailer, one revision; objects packed again into object streams when the
 //!    original packed them) into a private output, and the `/ID` strings are made random (Edit may keep
 //!    the first).
-//! 5. The output must pass `qpdf --check` and a structural re-read; only then is it copied into a staged
-//!    file beside the original, compared byte for byte, and committed by the safe-replace pipeline.
+//! 5. The output must pass `qpdf --check` and a structural re-read, the change's own checks, a search of its
+//!    decoded strings and streams for the values the change removed ([`residue`]) and a reading by
+//!    ExifTool's PDF reader ([`crosscheck`]); only then is it copied into a staged file beside the
+//!    original, compared byte for byte, and committed by the safe-replace pipeline.
 
 mod comments;
+mod crosscheck;
 pub mod edit;
 pub mod json;
 pub mod qpdf;
+mod residue;
 pub mod xmp;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -242,6 +246,8 @@ fn save_checked(
     allow_cloud_recall: bool,
     work: impl FnOnce(&PrivateTempFile) -> Result<Checked, AppError>,
 ) -> Result<ReplaceOutcome, SaveError> {
+    // Every copy is read back by ExifTool before it is saved ([`crosscheck`]): without it, nothing is done.
+    qpdf.exiftool().ok_or(AppError::PdfToolUnavailable)?;
     let mut verified_input = registry.open_verified(id, allow_cloud_recall)?;
     let parent = verified_input
         .path
@@ -377,9 +383,48 @@ fn strip_private(
     } else {
         None
     };
+
+    // Check 5: the values Strip removed, searched for in the copy's decoded strings and streams.
+    let packet = match document_packet_reference(&doc).map_err(json_error)? {
+        Some(reference) => {
+            edit::show_stream(qpdf, input, &reference)?.and_then(|bytes| xmp::read_packet(&bytes))
+        }
+        None => None,
+    };
+    let removed = residue::strip_removed(&doc, packet.as_ref(), anonymise).map_err(json_error)?;
+    let found = residue::search(
+        qpdf,
+        &output,
+        &written,
+        &removed,
+        &residue::Policy::Strip { anonymise },
+    )?;
+    // Check 6: ExifTool reads none of the document information and no XMP.
+    let info_keys = crosscheck::info_keys(&doc).map_err(json_error)?;
+    crosscheck::confirm_strip(&crosscheck::read(qpdf, &output)?, &info_keys)?;
+
     Ok(Checked {
         output,
-        notes: strip_notes(&findings, &verified, mentions),
+        notes: strip_notes(&findings, &verified, mentions, found),
+    })
+}
+
+/// The `"N G R"` of the catalog's XMP stream in `doc`, when it has one.
+fn document_packet_reference(doc: &PdfJson) -> Result<Option<String>, JsonError> {
+    let Some(catalog) = doc.catalog()? else {
+        return Ok(None);
+    };
+    let Some(reference) = catalog
+        .dict()
+        .and_then(|d| d.get("/Metadata"))
+        .and_then(Node::as_text)
+        .filter(|text| is_reference(text))
+    else {
+        return Ok(None);
+    };
+    Ok(match doc.object(&reference).transpose()? {
+        Some(object) if object.is_stream() => Some(reference),
+        _ => None,
     })
 }
 
@@ -576,8 +621,14 @@ fn verify_written(
 /// Sentences for the user about what Strip left in place or changed beyond metadata: `input` is what the
 /// original carried, `verified` what the check of the cleaned copy found. `mentions` is `None` unless
 /// comments were anonymised, then how many comments still give an author's name in their text
-/// ([`comments::author_mentions`]).
-fn strip_notes(input: &Findings, verified: &Verified, mentions: Option<usize>) -> Vec<String> {
+/// ([`comments::author_mentions`]). `found` are the places the search of the copy found removed values in
+/// ([`residue::search`]).
+fn strip_notes(
+    input: &Findings,
+    verified: &Verified,
+    mentions: Option<usize>,
+    found: Vec<String>,
+) -> Vec<String> {
     let kept = &verified.kept;
     let mut notes = Vec::new();
     if verified.inherited_damage {
@@ -635,6 +686,7 @@ fn strip_notes(input: &Findings, verified: &Verified, mentions: Option<usize>) -
                 .to_owned(),
         );
     }
+    notes.extend(found);
     notes.push(
         "Pictures inside the PDF may still carry their own metadata (such as camera details); Strip does not change pictures."
             .to_owned(),
