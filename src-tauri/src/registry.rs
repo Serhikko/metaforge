@@ -215,6 +215,20 @@ impl FileRegistry {
         Ok(path)
     }
 
+    /// The checks [`Self::open_verified`] makes before it reads anything, for a caller that asks the user
+    /// something first (such as where to save): the file is still the one that was added and, unless
+    /// `allow_cloud_recall`, it is not online-only. Returns its attributes. Only attributes are read, so an
+    /// online-only file is not downloaded. The caller must still open the file with `open_verified`.
+    pub fn check_before_open(&self, id: FileId, allow_cloud_recall: bool) -> Result<u32, AppError> {
+        let (path, recorded) = self.lookup(id)?;
+        let attributes = platform::read_file_attributes(&path)?;
+        if !allow_cloud_recall && platform::attributes_indicate_online_only(attributes) {
+            return Err(AppError::CloudPlaceholder);
+        }
+        compare_snapshots(recorded, platform::snapshot(&path)?)?;
+        Ok(attributes)
+    }
+
     /// Opens the registered file without updating last-access time and verifies identity, size, modified time
     /// and change time on the opened handle itself (closing the TOCTOU gap between check and open).
     ///
@@ -452,6 +466,49 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert_eq!(registry.verify(id), Err(AppError::FileMissing));
         assert_eq!(registry.check(id), Ok(FileCheckStatus::Missing));
+    }
+
+    /// The checks before a save asks where to save refuse what opening the file would refuse, and report
+    /// the attributes a save in place needs (here: whether the original is read-only).
+    #[cfg(windows)]
+    #[test]
+    fn checks_before_opening_refuse_what_opening_would() {
+        const READ_ONLY: u32 = 0x1; // FILE_ATTRIBUTE_READONLY
+        let dir = TempDir::new("before-open");
+        let registry = FileRegistry::default();
+        let path = dir.file("report.pdf", "original");
+        let locked = dir.file("locked.pdf", "original");
+        let attributes = platform::read_file_attributes(&locked).unwrap();
+        platform::write_file_attributes(&locked, attributes | READ_ONLY).unwrap();
+        let register =
+            |path: &Path| FileId::parse(&added(registry.register(path).unwrap()).id).unwrap();
+        let (id, locked_id) = (register(&path), register(&locked));
+        for allow_cloud_recall in [false, true] {
+            let writable = registry.check_before_open(id, allow_cloud_recall).unwrap();
+            assert!(!platform::attributes_indicate_read_only(writable));
+            let read_only = registry
+                .check_before_open(locked_id, allow_cloud_recall)
+                .unwrap();
+            assert!(platform::attributes_indicate_read_only(read_only));
+        }
+        // So that the folder can be removed afterwards.
+        platform::write_file_attributes(&locked, platform::without_read_only(attributes)).unwrap();
+
+        fs::write(&path, "changed").unwrap();
+        assert_eq!(
+            registry.check_before_open(id, false),
+            Err(AppError::FileChanged)
+        );
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            registry.check_before_open(id, false),
+            Err(AppError::FileMissing)
+        );
+        let unknown = FileId::random().unwrap();
+        assert_eq!(
+            registry.check_before_open(unknown, false),
+            Err(AppError::UnknownFile)
+        );
     }
 
     #[test]

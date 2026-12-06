@@ -17,6 +17,22 @@ mod windows;
 #[cfg(windows)]
 pub use windows::{
     CREATE_NO_WINDOW, KillOnCloseJob, ascii_path, attributes_indicate_online_only,
+    attributes_indicate_read_only, available_disk_space, classify_replace_error,
+    controlled_folder_access, decode_path, encode_path, is_in_use, is_open_elsewhere,
+    is_protected_user_folder, list_alternate_streams, local_to_utc_historical,
+    move_file_ex_replace, move_file_no_replace, open_attributes_only, open_for_attribute_update,
+    open_read_no_atime, read_attributes_info, read_basic_times, read_change_time,
+    read_dacl_descriptor, read_file_attributes, read_identity, read_zone_identifier,
+    replace_file_w, set_os_timestamps, utc_to_local_historical, validate_os_timestamps,
+    volume_filesystem, volume_label, without_read_only, write_dacl_descriptor,
+    write_file_attributes, write_file_attributes_by_handle, write_zone_identifier,
+};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::{
+    KillOnCloseJob, ascii_path, attributes_indicate_online_only, attributes_indicate_read_only,
     available_disk_space, classify_replace_error, controlled_folder_access, decode_path,
     encode_path, is_in_use, is_open_elsewhere, is_protected_user_folder, list_alternate_streams,
     local_to_utc_historical, move_file_ex_replace, move_file_no_replace, open_attributes_only,
@@ -26,21 +42,6 @@ pub use windows::{
     validate_os_timestamps, volume_filesystem, volume_label, without_read_only,
     write_dacl_descriptor, write_file_attributes, write_file_attributes_by_handle,
     write_zone_identifier,
-};
-
-#[cfg(unix)]
-mod unix;
-#[cfg(unix)]
-pub use unix::{
-    KillOnCloseJob, ascii_path, attributes_indicate_online_only, available_disk_space,
-    classify_replace_error, controlled_folder_access, decode_path, encode_path, is_in_use,
-    is_open_elsewhere, is_protected_user_folder, list_alternate_streams, local_to_utc_historical,
-    move_file_ex_replace, move_file_no_replace, open_attributes_only, open_for_attribute_update,
-    open_read_no_atime, read_attributes_info, read_basic_times, read_change_time,
-    read_dacl_descriptor, read_file_attributes, read_identity, read_zone_identifier,
-    replace_file_w, set_os_timestamps, utc_to_local_historical, validate_os_timestamps,
-    volume_filesystem, volume_label, without_read_only, write_dacl_descriptor,
-    write_file_attributes, write_file_attributes_by_handle, write_zone_identifier,
 };
 
 /// Identifies a file independently of its path: the volume plus the file system's own file id.

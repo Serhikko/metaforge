@@ -115,19 +115,21 @@ pub fn launch_spec(program: &Path, sidecar_dir: &Path) -> Result<SidecarSpec, St
             )
         })?;
     }
-    let ascii = |path: &Path| {
-        platform::ascii_path(path).ok_or_else(|| {
-            "ExifTool cannot run from a folder whose name contains characters outside the system's \
-             code page, and Windows has no short name for it. Reinstall MetaForge into a folder with a \
-             plain Latin name."
-                .to_owned()
-        })
-    };
+    let ascii =
+        |path: &Path, reason: &str| platform::ascii_path(path).ok_or_else(|| reason.to_owned());
+    // The program is in the install folder, which the user chose; the working folders are in MetaForge's
+    // data folder inside the Windows user profile, which reinstalling does not move.
+    let program_reason = "ExifTool cannot run from a folder whose name contains characters outside the \
+                          system's code page, and Windows has no short name for it. Reinstall MetaForge \
+                          into a folder with a plain Latin name.";
+    let data_reason = "ExifTool cannot work in MetaForge's data folder in your Windows user profile: its \
+                       path contains characters outside the system's code page, and Windows has no short \
+                       name for it.";
     Ok(SidecarSpec {
-        program: ascii(program)?,
+        program: ascii(program, program_reason)?,
         leading_args: Vec::new(),
-        work_dir: ascii(&work_dir)?,
-        temp_dir: ascii(&temp_dir)?,
+        work_dir: ascii(&work_dir, data_reason)?,
+        temp_dir: ascii(&temp_dir, data_reason)?,
     })
 }
 

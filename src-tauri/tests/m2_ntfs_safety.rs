@@ -833,7 +833,7 @@ fn save_as_writes_a_new_file_replaces_the_chosen_file_and_refuses_the_original()
     assert_eq!(fs::read(&existing).expect("read"), b"CLEAN_2");
     assert!(outcome.carried_mark_of_the_web);
 
-    // The original itself, however it is named: that needs the explicit in-place confirmation.
+    // The original itself, however it is named: replacing it takes the in-place mode and its confirmation.
     let shouted = dir.path().join("ESSAY.DOCX");
     let roundabout = dir.path().join(".").join("essay.docx");
     for destination in [original.clone(), shouted, roundabout, other_name.clone()] {
@@ -843,11 +843,7 @@ fn save_as_writes_a_new_file_replaces_the_chosen_file_and_refuses_the_original()
             snapshot,
             SaveMode::CopyToPath(destination.clone()),
         );
-        assert_eq!(
-            result,
-            Err(AppError::OverwriteNotConfirmed),
-            "{destination:?}"
-        );
+        assert_eq!(result, Err(AppError::SaveAsOriginal), "{destination:?}");
     }
     assert_eq!(fs::read(&original).expect("read"), b"ORIGINAL");
     assert_eq!(fs::read(&other_name).expect("read"), b"ORIGINAL");

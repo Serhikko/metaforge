@@ -13,9 +13,11 @@ use crate::engines::pdf::service::PdfService;
 use crate::engines::pdf::{self, PdfEditRequest, PdfReport, PdfStripRequest};
 use crate::error::{AppError, guard};
 use crate::ingest::{AddFilesResult, RejectedFile, ingest_paths};
+use crate::platform;
 use crate::registry::{FileCheckStatus, FileId, FileRegistry, FileSummary};
 use crate::safety::replace::{
     DEFAULT_COPY_SUFFIX, ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps, derive_copy_path,
+    is_the_original,
 };
 use crate::safety::staging::StagingJournal;
 
@@ -152,6 +154,7 @@ pub async fn strip_pdf(
     let service = Arc::clone(&service);
     run_blocking(move || {
         let id = FileId::parse(&id)?;
+        refuse_early(&service, &registry, id, save, allow_cloud_recall)?;
         let Some(mode) = save_mode(&window, &registry, id, save)? else {
             return Ok(None);
         };
@@ -191,6 +194,7 @@ pub async fn edit_pdf(
     let service = Arc::clone(&service);
     run_blocking(move || {
         let id = FileId::parse(&id)?;
+        refuse_early(&service, &registry, id, save, allow_cloud_recall)?;
         let Some(mode) = save_mode(&window, &registry, id, save)? else {
             return Ok(None);
         };
@@ -282,10 +286,57 @@ fn save_mode(
             let destination = chosen.into_path().map_err(|_| {
                 AppError::SaveFailed("the chosen place is not a folder on this computer".to_owned())
             })?;
-            SaveMode::CopyToPath(destination)
+            save_as_mode(registry, id, destination)?
         }
     };
     Ok(Some(mode))
+}
+
+/// The mode for the place the user chose in the Save As dialog. The original itself, under any name, is
+/// refused here, before any work: replacing it takes "Replace the original" and its confirmation. The
+/// commit refuses it again, in case the file at that name changes in between.
+fn save_as_mode(
+    registry: &FileRegistry,
+    id: FileId,
+    destination: PathBuf,
+) -> Result<SaveMode, AppError> {
+    let (original, recorded) = registry.lookup(id)?;
+    if is_the_original(&destination, &original, recorded.identity) {
+        return Err(AppError::SaveAsOriginal);
+    }
+    Ok(SaveMode::CopyToPath(destination))
+}
+
+/// Refuses at once what would refuse the save later anyway, whatever its destination: no tools to save
+/// with; a file that changed, or that is online-only while its download was not allowed; an overwrite that
+/// is not confirmed, or that would replace a read-only original the user did not allow. This runs before
+/// the Save As dialog asks the user anything and before the job waits for its turn. The save checks all of
+/// it again where it acts (ADR-009).
+fn refuse_early(
+    service: &PdfService,
+    registry: &FileRegistry,
+    id: FileId,
+    save: SaveChoice,
+    allow_cloud_recall: bool,
+) -> Result<(), AppError> {
+    if let SaveChoice::Overwrite {
+        confirmed_irreversible: false,
+        ..
+    } = save
+    {
+        return Err(AppError::OverwriteNotConfirmed);
+    }
+    service.check_can_save()?;
+    let attributes = registry.check_before_open(id, allow_cloud_recall)?;
+    if let SaveChoice::Overwrite {
+        allow_readonly: false,
+        ..
+    } = save
+        && platform::attributes_indicate_read_only(attributes)
+    {
+        return Err(AppError::ReadOnlyFile);
+    }
+    Ok(())
 }
 
 /// After a save that replaced the original, the registry takes the saved file as the one it holds; after a
@@ -403,5 +454,148 @@ mod tests {
         let without_seconds =
             r#"{"created":{"op":"set","value":{"kind":"local","iso":"2024-07-15T14:30"}}}"#;
         assert!(serde_json::from_str::<PdfEditRequest>(without_seconds).is_err());
+    }
+
+    /// A scratch folder with a registered stand-in PDF, removed afterwards.
+    struct Scratch {
+        dir: PathBuf,
+        original: PathBuf,
+        registry: FileRegistry,
+        id: FileId,
+    }
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("metaforge-commands-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let original = dir.join("report.pdf");
+            std::fs::write(&original, b"%PDF-1.7 stand-in").unwrap();
+            let registry = FileRegistry::default();
+            let id = register(&registry, &original);
+            Self {
+                dir,
+                original,
+                registry,
+                id,
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn register(registry: &FileRegistry, path: &std::path::Path) -> FileId {
+        match registry.register(path).unwrap() {
+            crate::registry::Registration::Added(summary) => FileId::parse(&summary.id).unwrap(),
+            other => panic!("expected a new registration, got {other:?}"),
+        }
+    }
+
+    fn overwrite(confirmed_irreversible: bool, allow_readonly: bool) -> SaveChoice {
+        SaveChoice::Overwrite {
+            confirmed_irreversible,
+            allow_readonly,
+        }
+    }
+
+    /// Choosing the original in the Save As dialog, under any name, is refused as soon as the dialog
+    /// returns, with a message that says what to do instead.
+    #[test]
+    fn save_as_onto_the_original_is_refused_before_any_work() {
+        let scratch = Scratch::new("save-as");
+        let other_link = scratch.dir.join("same-file.pdf");
+        std::fs::hard_link(&scratch.original, &other_link).unwrap();
+        for destination in [
+            scratch.original.clone(),
+            scratch.dir.join("REPORT.PDF"),
+            scratch.dir.join(".").join("report.pdf"),
+            other_link,
+        ] {
+            assert_eq!(
+                save_as_mode(&scratch.registry, scratch.id, destination.clone()),
+                Err(AppError::SaveAsOriginal),
+                "{destination:?}"
+            );
+        }
+        let elsewhere = scratch.dir.join("report_clean.pdf");
+        assert_eq!(
+            save_as_mode(&scratch.registry, scratch.id, elsewhere.clone()),
+            Ok(SaveMode::CopyToPath(elsewhere))
+        );
+        assert!(
+            AppError::SaveAsOriginal
+                .to_string()
+                .contains("Replace the original")
+        );
+    }
+
+    /// What would refuse a save whatever its destination is refused before the user is asked where to
+    /// save, and before the job waits for its turn.
+    #[cfg(windows)]
+    #[test]
+    fn saves_that_cannot_succeed_are_refused_before_the_dialog() {
+        const READ_ONLY: u32 = 0x1; // FILE_ATTRIBUTE_READONLY
+        let scratch = Scratch::new("early");
+        let stand_in = |name: &str| {
+            let program = scratch.dir.join(name);
+            std::fs::write(&program, b"").unwrap();
+            Some(program)
+        };
+        let sidecar = scratch.dir.join("sidecar");
+        let service = PdfService::new(stand_in("qpdf.exe"), stand_in("exiftool.exe"), &sidecar);
+        let without_tools = PdfService::new(None, None, &sidecar);
+        let early = |service: &PdfService, id: FileId, save: SaveChoice| {
+            refuse_early(service, &scratch.registry, id, save, false)
+        };
+        let every_choice = [
+            SaveChoice::Copy,
+            SaveChoice::SaveAs,
+            overwrite(true, false),
+            overwrite(true, true),
+        ];
+
+        for save in every_choice {
+            assert_eq!(early(&service, scratch.id, save), Ok(()), "{save:?}");
+            assert_eq!(
+                early(&without_tools, scratch.id, save),
+                Err(AppError::PdfToolUnavailable),
+                "{save:?}"
+            );
+        }
+        assert_eq!(
+            early(&service, scratch.id, overwrite(false, true)),
+            Err(AppError::OverwriteNotConfirmed)
+        );
+
+        // A read-only original: only replacing it needs the user's leave.
+        let locked = scratch.dir.join("locked.pdf");
+        std::fs::write(&locked, b"%PDF-1.7 stand-in").unwrap();
+        let attributes = platform::read_file_attributes(&locked).unwrap();
+        platform::write_file_attributes(&locked, attributes | READ_ONLY).unwrap();
+        let locked_id = register(&scratch.registry, &locked);
+        assert_eq!(
+            early(&service, locked_id, overwrite(true, false)),
+            Err(AppError::ReadOnlyFile)
+        );
+        for save in [SaveChoice::Copy, SaveChoice::SaveAs, overwrite(true, true)] {
+            assert_eq!(early(&service, locked_id, save), Ok(()), "{save:?}");
+        }
+        // So that the folder can be removed afterwards.
+        platform::write_file_attributes(&locked, attributes).unwrap();
+
+        // A file that changed since it was added.
+        std::fs::write(&scratch.original, b"changed").unwrap();
+        for save in every_choice {
+            assert_eq!(
+                early(&service, scratch.id, save),
+                Err(AppError::FileChanged),
+                "{save:?}"
+            );
+        }
     }
 }

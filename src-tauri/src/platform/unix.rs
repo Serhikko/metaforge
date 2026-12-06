@@ -82,6 +82,11 @@ pub fn without_read_only(attrs: u32) -> u32 {
     attrs
 }
 
+/// `attrs` is the file's mode here: read-only when nobody may write it.
+pub fn attributes_indicate_read_only(attrs: u32) -> bool {
+    attrs & 0o222 == 0
+}
+
 pub fn read_attributes_info(file: &File) -> io::Result<FileAttributesInfo> {
     let metadata = file.metadata()?;
     Ok(FileAttributesInfo {

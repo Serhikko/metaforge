@@ -544,7 +544,11 @@ fn commit_as_copy(
 
 /// True when `destination` is the original itself: the same file under any name (another hard link, a
 /// different spelling of the path), or the same path when the file system reports no file identity.
-fn is_the_original(destination: &Path, original: &Path, original_identity: FileIdentity) -> bool {
+pub(crate) fn is_the_original(
+    destination: &Path,
+    original: &Path,
+    original_identity: FileIdentity,
+) -> bool {
     if original_identity.is_known() && identity_at(destination) == Some(original_identity) {
         return true;
     }
@@ -567,8 +571,9 @@ fn commit_to_path(
     final_os_times: TargetOsTimestamps,
 ) -> Result<ReplaceOutcome, AppError> {
     // Saving "as" the original would overwrite it without the confirmation in-place overwrite requires.
+    // The commands refuse this as soon as the Save As dialog returns; this check stays for any other way in.
     if is_the_original(destination, original, original_identity) {
-        return Err(AppError::OverwriteNotConfirmed);
+        return Err(AppError::SaveAsOriginal);
     }
     let mut warnings = Vec::new();
     let marker = capture_marker(original);

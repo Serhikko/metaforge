@@ -325,6 +325,11 @@ pub fn without_read_only(attrs: u32) -> u32 {
     attrs & !FILE_ATTRIBUTE_READONLY
 }
 
+/// True when the attributes mark the file read-only.
+pub fn attributes_indicate_read_only(attrs: u32) -> bool {
+    (attrs & FILE_ATTRIBUTE_READONLY) != 0
+}
+
 /// Reads attributes, hard-link count and cloud flags from an open handle.
 pub fn read_attributes_info(file: &File) -> io::Result<FileAttributesInfo> {
     // SAFETY: valid handle owned by `file`; BY_HANDLE_FILE_INFORMATION is a plain C struct.

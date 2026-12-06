@@ -38,6 +38,10 @@ pub enum AppError {
     ReadOnlyFile,
     #[error("Overwriting the original file cannot be undone and requires explicit confirmation.")]
     OverwriteNotConfirmed,
+    #[error(
+        "You chose the original file itself. To save over it, choose \"Replace the original\" and confirm; otherwise choose another name."
+    )]
+    SaveAsOriginal,
     #[error("There is not enough free disk space on the target drive to stage this save safely.")]
     InsufficientDiskSpace,
     #[error(
@@ -117,6 +121,9 @@ pub enum AppError {
         "MetaForge's PDF component did not finish with this file (it may be too large or too complex). Your original file was not modified."
     )]
     PdfToolFailed,
+    /// A bundled tool is in place but cannot be used on this computer; the text says why.
+    #[error("{0}")]
+    ToolCannotRun(String),
     #[error("Something went wrong inside MetaForge. Please report this.")]
     Internal,
 }
@@ -134,6 +141,7 @@ impl AppError {
             Self::ProtectedFolderDenied => "protected_folder_denied",
             Self::ReadOnlyFile => "read_only_file",
             Self::OverwriteNotConfirmed => "overwrite_not_confirmed",
+            Self::SaveAsOriginal => "save_as_original",
             Self::InsufficientDiskSpace => "insufficient_disk_space",
             Self::InvalidTimestamp => "invalid_timestamp",
             Self::LocalTimeSkipped => "local_time_skipped",
@@ -158,6 +166,7 @@ impl AppError {
             Self::PdfSigned => "pdf_signed",
             Self::PdfToolUnavailable => "pdf_tool_unavailable",
             Self::PdfToolFailed => "pdf_tool_failed",
+            Self::ToolCannotRun(_) => "tool_cannot_run",
             Self::Internal => "internal",
         }
     }
