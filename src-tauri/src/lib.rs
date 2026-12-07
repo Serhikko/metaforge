@@ -22,6 +22,7 @@ mod webview_env;
 mod webview_guard;
 mod window;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use engines::exiftool::ExifToolService;
@@ -32,6 +33,27 @@ use prepared::{PreparedSaves, PrivateFolder};
 use registry::FileRegistry;
 use safety::staging::StagingJournal;
 use tauri::Manager;
+
+/// The identifier in tauri.conf.json. MetaForge's data folder is %LOCALAPPDATA%\<identifier>, the folder
+/// Tauri's app_local_data_dir() gives and WebView2's data goes to (a test checks that they agree).
+pub(crate) const IDENTIFIER: &str = "org.metaforge.desktop";
+
+/// MetaForge's data folder, found as Tauri finds it, or a folder in the system temp folder if Windows
+/// cannot say where %LOCALAPPDATA% is. The crash journal and the private working folder live in it.
+fn data_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .map(|dir| dir.join(IDENTIFIER))
+        .unwrap_or_else(|| std::env::temp_dir().join("metaforge"))
+}
+
+/// `metaforge.exe --sweep-journal`, which the uninstallers run before they delete the data folder
+/// (ADR-023). It sweeps the crash journal as a start does, so the staged copies a crash left beside
+/// documents are deleted (ADR-022) before the journal that names them goes, and returns. It opens no
+/// window and starts no WebView2; the entries of a save that a running copy of MetaForge is making are
+/// skipped, as at a start.
+pub fn sweep_journal() {
+    let _ = StagingJournal::open(data_dir().join("staging-journal")).sweep();
+}
 
 pub fn run() -> tauri::Result<()> {
     tauri::Builder::default()
@@ -67,13 +89,11 @@ pub fn run() -> tauri::Result<()> {
         .setup(|app| {
             window::create_main_window(app)?;
             // Every staged temporary file is journalled here first, so the files a crash or power cut
-            // left beside users' documents can be found and removed on the next start. If the data
-            // folder cannot be resolved the journal sits in the system temp folder; a save then still
-            // fails cleanly if even that cannot be written.
-            let data_dir = app
-                .path()
-                .app_local_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("metaforge"));
+            // left beside users' documents can be found and removed on the next start (or by the
+            // uninstallers, through sweep_journal). If the data folder cannot be resolved the journal
+            // sits in the system temp folder; a save then still fails cleanly if even that cannot be
+            // written.
+            let data_dir = data_dir();
             let journal = Arc::new(StagingJournal::open(data_dir.join("staging-journal")));
             app.manage(Arc::clone(&journal));
             app.manage(Arc::new(PreferencesStore::new(

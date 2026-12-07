@@ -10,8 +10,10 @@
 
   1. The WebView2 browser process (msedgewebview2.exe started by the app, without a --type switch) has
      --edge-webview-disable-crash-reporting=1, which WebView2 adds for IsCustomCrashReportingEnabled, every
-     switch of the main window's additionalBrowserArgs in tauri.conf.json, a --lang switch, and the data
-     folder Tauri gives the window: <local application data>\<identifier>\EBWebView.
+     switch of the main window's additionalBrowserArgs in tauri.conf.json, one --lang switch naming the
+     language of Windows' interface as the app names it (webview_env.rs: LCIDToLocaleName of
+     GetUserDefaultUILanguage, neutral names allowed), and the data folder Tauri gives the window:
+     <local application data>\<identifier>\EBWebView.
   2. The crash handler's settings (EBWebView\Crashpad\settings.dat), which the browser process writes each
      time it starts, have uploads switched off. It is a Crashpad settings file: four bytes "sdPC" (the magic
      number 'CPds' stored little-endian), a 32-bit version, then a 32-bit options field whose lowest bit
@@ -50,6 +52,14 @@ if (-not $mainWindow) { throw 'tauri.conf.json has no window labelled "main".' }
 $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
 $profileDir = Join-Path $localAppData "$($config.identifier)\EBWebView"
 $settings = Join-Path $profileDir 'Crashpad\settings.dat'
+# The language of Windows' interface, named as webview_env.rs names it for WebView2 (ui_language).
+Add-Type -Namespace MetaForgeCheck -Name Locale -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern ushort GetUserDefaultUILanguage();
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern int LCIDToLocaleName(uint locale, System.Text.StringBuilder name, int size, uint flags);
+'@
+$localeName = [Text.StringBuilder]::new(85) # LOCALE_NAME_MAX_LENGTH
+$nameLength = [MetaForgeCheck.Locale]::LCIDToLocaleName([MetaForgeCheck.Locale]::GetUserDefaultUILanguage(), $localeName, $localeName.Capacity, 0x08000000) # LOCALE_ALLOW_NEUTRAL_NAMES
+$uiLanguage = if ($nameLength -gt 0) { $localeName.ToString() } else { '' }
 
 function Read-Settings {
   # Shared read: the browser process may still hold the file open.
@@ -127,11 +137,14 @@ if (-not $browser) {
   } else {
     Fail 'The browser process does not use the data folder Tauri gives the window.'
   }
-  $languages = @($arguments | Where-Object { $_ -match '^--lang=[A-Za-z0-9-]+$' })
-  if ($languages.Count -eq 1) {
-    Pass "The browser process has the interface language ($($languages[0]))."
+  $languages = @($arguments | Where-Object { $_.StartsWith('--lang=') })
+  if (-not $uiLanguage) {
+    Fail 'Windows gives no name for its interface language, so the --lang switch cannot be checked.'
+  } elseif ($languages.Count -eq 1 -and $languages[0] -ieq "--lang=$uiLanguage") {
+    Pass "The browser process has the language of Windows' interface ($($languages[0]))."
   } else {
-    Fail 'The browser process has no --lang switch for the language of Windows'' interface.'
+    $found = if ($languages.Count) { $languages -join ' ' } else { 'no --lang switch' }
+    Fail "The browser process has $found, not --lang=$uiLanguage, the language of Windows' interface."
   }
 }
 

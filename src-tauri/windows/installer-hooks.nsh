@@ -11,6 +11,16 @@
 ; application data" box stays on that page; English.nsh names what it still does.
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "$(metaforgeUninstallConfirm)"
 
+!macro NSIS_HOOK_PREUNINSTALL
+  ; ADR-022: before the folder goes, MetaForge deletes the staged copies a crash left beside documents,
+  ; which the crash journal in that folder names. The program is still installed at this point; it sweeps
+  ; the journal as a start does and exits without a window.
+  ${If} $UpdateMode <> 1
+  ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --sweep-journal'
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_POSTUNINSTALL
   ; Every uninstall deletes the folder, also the one MetaForge's installer runs before installing another
   ; version over this one; only an update (/UPDATE, which MetaForge does not use) keeps it.

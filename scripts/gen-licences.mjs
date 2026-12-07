@@ -11,7 +11,8 @@
 // A package's licence texts are the licence, copying and notice files at the top of its folder (or in a
 // LICENSES folder). A crate that ships none takes the texts of a crate from the same repository or project
 // (BORROWED_TEXTS) or the licence file of its repository, copied here (COPIED_TEXTS); any other package
-// that ships none stops the script, so that a new one is looked at.
+// that ships none stops the script, so that a new one is looked at. A crate that links code from elsewhere
+// into the program also lists that code's licence (LINKED_TEXTS).
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -35,9 +36,11 @@ const BORROWED_TEXTS = new Map([
   ['selectors', 'cssparser'], // both Servo crates under MPL-2.0, whose text names no copyright holder
   ['tauri-plugin', 'tauri'], // both are published from github.com/tauri-apps/tauri
 ]);
-// The licence file of the repository the webview2-com crates are published from; the crates ship none.
+// The licence file of the repository the webview2-com crates are published from; the crates ship none. The
+// source given is the file at the commit each crate version was published from (its .cargo_vcs_info.json).
 const WEBVIEW2_RS_LICENCE = {
-  source: 'https://github.com/wravery/webview2-rs/blob/main/LICENSE',
+  repository: 'https://github.com/wravery/webview2-rs',
+  file: 'LICENSE',
   text: [
     'MIT License',
     '',
@@ -67,6 +70,61 @@ const COPIED_TEXTS = new Map([
   ['webview2-com-macros', WEBVIEW2_RS_LICENCE],
   ['webview2-com-sys', WEBVIEW2_RS_LICENCE],
 ]);
+// Code a crate links into the program besides its own, and that code's licence. webview2-com-sys links
+// Microsoft's WebView2 loader (WebView2LoaderStatic.lib from the Microsoft.Web.WebView2 NuGet package,
+// whose LICENSE.txt is copied here). Checked for the crate version given: another version stops the script,
+// so that what it links is looked at again.
+const LINKED_TEXTS = new Map([
+  [
+    'webview2-com-sys',
+    {
+      version: '0.39.1',
+      licence: 'the WebView2 loader it links in is under the licence of the Microsoft.Web.WebView2 1.0.3800.47 NuGet package',
+      source:
+        'LICENSE.txt of the Microsoft.Web.WebView2 1.0.3800.47 NuGet package, ' +
+        'https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47/License',
+      text: [
+        'Copyright (C) Microsoft Corporation. All rights reserved.',
+        '',
+        'Redistribution and use in source and binary forms, with or without',
+        'modification, are permitted provided that the following conditions are',
+        'met:',
+        '',
+        '   * Redistributions of source code must retain the above copyright',
+        'notice, this list of conditions and the following disclaimer.',
+        '   * Redistributions in binary form must reproduce the above',
+        'copyright notice, this list of conditions and the following disclaimer',
+        'in the documentation and/or other materials provided with the',
+        'distribution.',
+        '   * The name of Microsoft Corporation, or the names of its contributors',
+        'may not be used to endorse or promote products derived from this',
+        'software without specific prior written permission.',
+        '',
+        'THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS',
+        '"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT',
+        'LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR',
+        'A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT',
+        'OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,',
+        'SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT',
+        'LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,',
+        'DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY',
+        'THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT',
+        '(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE',
+        'OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.',
+      ].join('\n'),
+    },
+  ],
+]);
+
+// The commit a crate version was published from, as `cargo package` records it in .cargo_vcs_info.json.
+function publishedCommit(pkg) {
+  const file = join(pkg.folder, '.cargo_vcs_info.json');
+  const sha = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')).git?.sha1 : undefined;
+  if (!/^[0-9a-f]{40}$/.test(sha ?? '')) {
+    throw new Error(`${pkg.name} ${pkg.version} records no commit in .cargo_vcs_info.json: check COPIED_TEXTS`);
+  }
+  return sha;
+}
 
 function licenceFiles(folder) {
   const pick = (dir) =>
@@ -229,7 +287,9 @@ function build() {
     const lender = kind === 'crate' && crates.find((c) => c.name === BORROWED_TEXTS.get(pkg.name) && c.files.length);
     if (lender) return read(lender).map(({ text, from }) => ({ text, from: `${from} of ${lender.name} ${lender.version}` }));
     const copied = kind === 'crate' && COPIED_TEXTS.get(pkg.name);
-    if (copied) return [{ text: normalise(copied.text), from: copied.source }];
+    if (copied) {
+      return [{ text: normalise(copied.text), from: `${copied.repository}/blob/${publishedCommit(pkg)}/${copied.file}` }];
+    }
     throw new Error(
       `${pkg.name} ${pkg.version} ships no licence text: add it to BORROWED_TEXTS or COPIED_TEXTS in scripts/gen-licences.mjs`,
     );
@@ -237,8 +297,17 @@ function build() {
   let withoutTexts = 0;
   const describe = (pkg, kind) => {
     if (!pkg.files.length) withoutTexts += 1;
+    const linked = kind === 'crate' && LINKED_TEXTS.get(pkg.name);
+    if (linked && linked.version !== pkg.version) {
+      throw new Error(
+        `${pkg.name} is now ${pkg.version}: check what it links into the program and update LINKED_TEXTS in ` +
+          `scripts/gen-licences.mjs (checked for ${linked.version})`,
+      );
+    }
+    const all = textsOf(pkg, kind);
+    if (linked) all.push({ text: normalise(linked.text), from: linked.source });
     const numbers = [];
-    for (const { text, from } of textsOf(pkg, kind)) {
+    for (const { text, from } of all) {
       if (!text) continue;
       if (!texts.has(text)) texts.set(text, { number: texts.size + 1, users: [] });
       const entry = texts.get(text);
@@ -247,7 +316,8 @@ function build() {
     }
     if (!numbers.length) throw new Error(`${pkg.name} ${pkg.version}: its licence files are empty`);
     const source = pkg.repository ? `; source ${pkg.repository}` : '';
-    return wrap(`  ${pkg.name} ${pkg.version} (${kind}): ${pkg.licence}; texts ${numbers.join(' ')}${source}`, '      ');
+    const licence = linked ? `${pkg.licence}; ${linked.licence}` : pkg.licence;
+    return wrap(`  ${pkg.name} ${pkg.version} (${kind}): ${licence}; texts ${numbers.join(' ')}${source}`, '      ');
   };
   const crateLines = crates.map((c) => describe(c, 'crate'));
   const npmLines = npm.map((p) => describe(p, 'npm'));
@@ -261,7 +331,8 @@ function build() {
       'Generated by scripts/gen-licences.mjs; do not edit by hand. Rust crates: those src-tauri/Cargo.lock ' +
         `resolves for ${target}, reached from MetaForge through normal and build dependencies. npm packages: ` +
         'those package-lock.json does not mark as development-only, and ' +
-        `${SHIPPED_DEV_PACKAGES.join(', ')}, whose output is part of the built interface. The programs ` +
+        `${SHIPPED_DEV_PACKAGES.join(', ')}, whose output is part of the built interface. webview2-com-sys ` +
+        "also links Microsoft's WebView2 loader into MetaForge; the loader's licence is listed with that crate. The programs " +
         'installed beside MetaForge (ExifTool, Perl, qpdf and the libraries qpdf uses) and the fonts are ' +
         'described in THIRD-PARTY-NOTICES. The source code of each package is available from the repository ' +
         'named with it, and from crates.io or the npm registry under its name and version.',

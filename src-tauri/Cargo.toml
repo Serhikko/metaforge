@@ -27,6 +27,9 @@ dunce = "1.0.5"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 quick-xml = { version = "=0.42.0", default-features = false }
 aho-corasick = "1.1.5"
+# Where %LOCALAPPDATA% is, found as Tauri finds it (the version tauri uses, Cargo.lock), so the uninstallers'
+# journal sweep (`metaforge.exe --sweep-journal`) uses the data folder the app uses without starting Tauri.
+dirs = "=7.0.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

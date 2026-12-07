@@ -9,6 +9,17 @@
   when MetaForge is uninstalled, and when a newer MSI removes this version before installing itself, as
   the NSIS installer's default choice, "Uninstall before installing", does too. Nothing in the folder is
   the person's own data.
+
+  ADR-022: before that, the program sweeps the crash journal (the sweep-journal switch of metaforge.exe), so the
+  staged copies a crash left beside documents are deleted before the journal that names them goes. It runs
+  as the person who uninstalls, while the program is still installed, and a failure does not stop the
+  uninstall.
+
+  The per-user setup remembers the folder it installed MetaForge in under HKCU (the default value of the
+  key below), and Tauri's MSI template takes INSTALLDIR from there. The MSI installs MetaForge for every
+  account, so it does not reuse that folder: when INSTALLDIR came from the setup's value, it is cleared
+  and the folder of the Directory table, C:\Program Files\MetaForge, applies. AppSearch runs in both
+  sequences, so this does too. A folder an earlier MSI recorded (its InstallDir value) is kept.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi" xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
   <Fragment>
@@ -19,5 +30,15 @@
         <util:RemoveFolderEx On="uninstall" Property="METAFORGEDATAFOLDER" />
       </Component>
     </DirectoryRef>
+
+    <CustomAction Id="MetaForgeSweepJournal" FileKey="Path" ExeCommand="--sweep-journal" Execute="deferred" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="MetaForgeSweepJournal" Before="RemoveFiles">REMOVE~="ALL"</Custom>
+    </InstallExecuteSequence>
+
+    <Property Id="METAFORGESETUPDIR">
+      <RegistrySearch Id="MetaForgeSetupDir" Root="HKCU" Key="Software\MetaForge Contributors\MetaForge" Type="raw" />
+    </Property>
+    <SetProperty Id="INSTALLDIR" Value="{}" After="AppSearch" Sequence="both">NOT Installed AND METAFORGESETUPDIR AND INSTALLDIR = METAFORGESETUPDIR</SetProperty>
   </Fragment>
 </Wix>

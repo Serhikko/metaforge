@@ -2050,6 +2050,7 @@ name = "metaforge"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
+ "dirs",
  "dunce",
  "getrandom 0.4.3",
  "image",

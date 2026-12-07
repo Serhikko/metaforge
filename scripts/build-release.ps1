@@ -9,8 +9,10 @@
   the person or machine that built it. This script maps the Cargo folder and the repository folder to
   neutral names (rustc's --remap-path-prefix, through CARGO_ENCODED_RUSTFLAGS so folder names with
   spaces work), builds with `npm run tauri build`, then fails if the program still holds a path under a
-  user profile, the builder's user name, or the repository's location. Cargo's own trim-paths option
-  would do the mapping, but it is not stable in the pinned toolchain.
+  user profile, the builder's user name, or the repository's or Cargo folder's location. Tauri embeds the
+  interface (dist/) in the program compressed, where a scan of the program cannot see it, so the files of
+  dist/ are checked the same way. Cargo's own trim-paths option would do the mapping, but it is not stable
+  in the pinned toolchain.
 
   It then writes SHA256SUMS.txt beside the installers (sha256sum's format: the hash, two spaces, the
   file name), which the README's verification steps and the release workflow use.
@@ -47,22 +49,36 @@ $installers = @(
 )
 if ($installers.Count -ne 2) { throw "Expected one NSIS setup and one MSI, found $($installers.Count) installer(s)." }
 
-# The installers compress the program, so it is checked on its own.
-$bytes = [IO.File]::ReadAllBytes($program)
-$latin1 = [Text.Encoding]::Latin1.GetString($bytes)
-$utf16 = [Text.Encoding]::Unicode.GetString($bytes) + [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1)
-$found = [System.Collections.Generic.List[string]]::new()
+# What a file of the release holds of the local folder names, read as Latin-1, UTF-8 and UTF-16 (at both
+# byte alignments).
 $profilePath = '(?i)[a-z]:[\\/]+users[\\/]+[^\\/\x00]+'
-$profilePaths = [regex]::Matches($latin1, $profilePath).Count + [regex]::Matches($utf16, $profilePath).Count
-if ($profilePaths) { $found.Add("$profilePaths path(s) under a user profile") }
-foreach ($needle in @($env:USERNAME, $repo, $cargoHome) | Where-Object { $_ }) {
-  if ($latin1.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $utf16.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-    $found.Add('the builder''s user name or folders')
-    break
+$needles = @($env:USERNAME, $repo, $cargoHome) | Where-Object { $_ }
+function Find-LocalName([byte[]] $bytes) {
+  $texts = @(
+    [Text.Encoding]::Latin1.GetString($bytes)
+    [Text.Encoding]::UTF8.GetString($bytes)
+    [Text.Encoding]::Unicode.GetString($bytes)
+    if ($bytes.Length -gt 1) { [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1) }
+  )
+  $profilePaths = ($texts | ForEach-Object { [regex]::Matches($_, $profilePath).Count } | Measure-Object -Maximum).Maximum
+  if ($profilePaths) { "$profilePaths path(s) under a user profile" }
+  foreach ($needle in $needles) {
+    if ($texts | Where-Object { $_.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) {
+      'the builder''s user name or folders'
+      break
+    }
   }
 }
-if ($found.Count) { throw "metaforge.exe still holds local folder names: $($found -join '; '). Not a release build." }
-'metaforge.exe holds no local folder names.'
+
+# The installers compress the program, so it is checked on its own. Tauri embeds the interface in the
+# program compressed too, so the files it was made from (dist/) are checked one by one.
+$checked = @(Get-Item -LiteralPath $program) + @(Get-ChildItem -LiteralPath (Join-Path $repo 'dist') -Recurse -File)
+$problems = foreach ($file in $checked) {
+  $found = @(Find-LocalName ([IO.File]::ReadAllBytes($file.FullName)))
+  if ($found.Count) { "$($file.Name): $($found -join '; ')" }
+}
+if ($problems) { throw "The release still holds local folder names ($($problems -join ' / ')). Not a release build." }
+"metaforge.exe and the $($checked.Count - 1) files of its interface hold no local folder names."
 
 $sums = foreach ($installer in $installers | Sort-Object Name) {
   '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath $installer.FullName).Hash.ToLowerInvariant(), $installer.Name

@@ -66,7 +66,7 @@ jobs:
       - name: Check that THIRD-PARTY-LICENSES.txt lists every crate and package the app ships
         run: node scripts/gen-licences.mjs --check
 
-      - name: Build the installers, check the program for local folder names, write SHA256SUMS.txt
+      - name: Build the installers, check the program and its interface for local folder names, write SHA256SUMS.txt
         run: ./scripts/build-release.ps1
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

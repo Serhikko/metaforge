@@ -366,6 +366,16 @@ fn both_installers_delete_the_data_folder_on_uninstall() {
         config["identifier"], "org.metaforge.desktop",
         "the hook and the fragment name the data folder after the identifier"
     );
+    // ADR-022: before deleting it, both uninstallers run `metaforge.exe --sweep-journal`, which finds the
+    // data folder without Tauri (lib.rs, data_dir), so it must be where Tauri puts it.
+    assert_eq!(config["identifier"], crate::IDENTIFIER);
+    assert!(
+        config["app"].get("appDirectoriesOverride").is_none(),
+        "the data folder must stay %LOCALAPPDATA%\\<identifier>, where the journal sweep looks"
+    );
+    let main = include_str!("main.rs");
+    assert!(main.contains(r#"if args.len() == 1 && args[0] == "--sweep-journal" {"#));
+    assert!(main.contains("metaforge_lib::sweep_journal();"));
 
     let nsis = &windows["nsis"];
     assert_eq!(nsis["installMode"], "currentUser");
@@ -375,6 +385,8 @@ fn both_installers_delete_the_data_folder_on_uninstall() {
         "./windows/English.nsh"
     );
     let hooks = include_str!("../windows/installer-hooks.nsh");
+    assert!(hooks.contains("!macro NSIS_HOOK_PREUNINSTALL"));
+    assert!(hooks.contains(r#"ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --sweep-journal'"#));
     assert!(hooks.contains("!macro NSIS_HOOK_POSTUNINSTALL"));
     assert!(hooks.contains(r#"RMDir /r "$LOCALAPPDATA\${BUNDLEID}""#));
     assert!(hooks.contains(r#"!define MUI_UNCONFIRMPAGE_TEXT_TOP "$(metaforgeUninstallConfirm)""#));
@@ -400,4 +412,30 @@ fn both_installers_delete_the_data_folder_on_uninstall() {
         fragment
             .contains(r#"<util:RemoveFolderEx On="uninstall" Property="METAFORGEDATAFOLDER" />"#)
     );
+    // "Path" is the File Id of metaforge.exe in Tauri's MSI template; the sweep runs before the files go.
+    assert!(fragment.contains(
+        r#"<CustomAction Id="MetaForgeSweepJournal" FileKey="Path" ExeCommand="--sweep-journal" Execute="deferred" Impersonate="yes" Return="ignore" />"#
+    ));
+    assert!(fragment.contains(
+        r#"<Custom Action="MetaForgeSweepJournal" Before="RemoveFiles">REMOVE~="ALL"</Custom>"#
+    ));
+}
+
+#[test]
+fn the_msi_does_not_install_into_the_setups_folder() {
+    // Tauri's MSI template takes INSTALLDIR from the folder the per-user setup remembers under
+    // HKCU\Software\<publisher>\<productName>. The per-machine MSI clears it when it came from there.
+    let config = json(CONFIG);
+    let key = format!(
+        r"Software\{}\{}",
+        config["bundle"]["publisher"].as_str().expect("publisher"),
+        config["productName"].as_str().expect("productName")
+    );
+    let fragment = include_str!("../windows/data-folder.wxs");
+    assert!(fragment.contains(&format!(
+        r#"<RegistrySearch Id="MetaForgeSetupDir" Root="HKCU" Key="{key}" Type="raw" />"#
+    )));
+    assert!(fragment.contains(
+        r#"<SetProperty Id="INSTALLDIR" Value="{}" After="AppSearch" Sequence="both">NOT Installed AND METAFORGESETUPDIR AND INSTALLDIR = METAFORGESETUPDIR</SetProperty>"#
+    ));
 }
