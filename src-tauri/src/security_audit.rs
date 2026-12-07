@@ -152,6 +152,23 @@ fn the_config_keeps_the_security_settings() {
         "the webview must not keep a profile"
     );
     assert_ne!(main["devtools"], true, "devtools must not be forced on");
+    // MetaForge creates the WebView2 environment (webview_env.rs, ADR-024) with the window's browser flags
+    // and its own fixed choices for these, so a value set here would be ignored.
+    for unapplied in [
+        "dataDirectory",
+        "data-directory",
+        "browserExtensionsEnabled",
+        "browser-extensions-enabled",
+        "scrollBarStyle",
+        "scroll-bar-style",
+        "proxyUrl",
+        "proxy-url",
+    ] {
+        assert!(
+            main.get(unapplied).is_none(),
+            "the main window sets {unapplied}, which its WebView2 environment does not apply"
+        );
+    }
 
     // Setting additionalBrowserArgs replaces wry's defaults, so they are repeated verbatim, followed by the
     // switches that stop WebView2's component updater and other background requests (verified with a NetLog
@@ -313,4 +330,16 @@ fn the_main_window_denies_downloads_and_new_windows() {
     );
     assert!(window.contains(".on_new_window(|_url, _features| NewWindowResponse::Deny)"));
     assert!(window.contains(".on_navigation("));
+}
+
+#[test]
+fn the_main_window_keeps_crash_reports_on_the_computer() {
+    let window = include_str!("window.rs");
+    assert!(
+        window.contains(".with_environment(crate::webview_env::create_environment("),
+        "the main window must use the WebView2 environment MetaForge creates (ADR-024)"
+    );
+    let environment = include_str!("webview_env.rs");
+    assert!(environment.contains("options.set_is_custom_crash_reporting_enabled(true);"));
+    assert!(environment.contains("options.set_are_browser_extensions_enabled(false);"));
 }

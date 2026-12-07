@@ -10,9 +10,9 @@ MetaForge reads and changes your files only on this computer. It has no account,
 
 The window is drawn by Microsoft Edge WebView2, a Windows component that many apps share. MetaForge switches off WebView2's optional background connections, but WebView2 still sends Microsoft its own required diagnostic data, which Microsoft says apps cannot turn off. Microsoft describes that data in [Data and privacy in WebView2](https://learn.microsoft.com/microsoft-edge/webview2/concepts/data-privacy). Windows lets you limit it to the required minimum under **Settings > Privacy & security > Diagnostics & feedback**.
 
-If WebView2 crashes, Windows may also send Microsoft a crash report, depending on your Windows settings. Keeping those reports on your computer is planned before the first release.
+If WebView2 crashes, its crash report stays on your computer. MetaForge starts WebView2 with its `IsCustomCrashReportingEnabled` option, which stops WebView2 from sending crash reports to Microsoft; the reports are kept in MetaForge's data folder, under `%LOCALAPPDATA%\org.metaforge.desktop\EBWebView\Crashpad`. A crash of MetaForge's own process is handled by Windows Error Reporting, as for any other program, following your Windows settings.
 
-`scripts/check-network.ps1` checks this on a built app: it fails if anything other than that one WebView2 diagnostic connection leaves the app.
+`scripts/check-network.ps1` checks this on a built app: it fails if anything other than that one WebView2 diagnostic connection leaves the app. `scripts/check-webview-environment.ps1` checks that WebView2 runs with its crash-report uploads turned off.
 
 ## Develop
 

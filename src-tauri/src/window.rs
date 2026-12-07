@@ -38,7 +38,18 @@ pub fn create_main_window(app: &App) -> Result<(), Box<dyn Error>> {
 
     #[cfg(windows)]
     let guard_dev_url = dev_url.clone();
-    let window = WebviewWindowBuilder::from_config(app.handle(), &config)?
+    let builder = WebviewWindowBuilder::from_config(app.handle(), &config)?;
+    // MetaForge creates the WebView2 environment so that crash reports stay on the computer (ADR-024), in
+    // the data folder Tauri would give the window, with the window's browser flags.
+    #[cfg(windows)]
+    let builder = builder.with_environment(crate::webview_env::create_environment(
+        &app.path().app_local_data_dir()?,
+        config
+            .additional_browser_args
+            .as_deref()
+            .ok_or("tauri.conf.json sets no browser flags for the main window")?,
+    )?);
+    let window = builder
         .on_navigation(move |url| is_app_origin(url, app_scheme, dev_url.as_ref()))
         .on_new_window(|_url, _features| NewWindowResponse::Deny)
         // Without a handler WebView2 saves any download (data:, blob:, same-origin) to the user's Downloads

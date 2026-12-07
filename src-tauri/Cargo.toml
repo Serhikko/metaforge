@@ -31,6 +31,7 @@ aho-corasick = "1.1.5"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_Globalization",
   "Win32_Security",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
@@ -40,8 +41,9 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Time",
   "Win32_UI_Shell",
 ] }
-# The fail-closed navigation handler (webview_guard.rs) is added to the webview Tauri creates, so these are
-# the versions tauri-runtime-wry and wry use (Cargo.lock), pinned with them.
+# The fail-closed navigation handler (webview_guard.rs) is added to the webview Tauri creates, and the
+# WebView2 environment (webview_env.rs, ADR-024) is handed to Tauri, so these are the versions
+# tauri-runtime-wry and wry use (Cargo.lock), pinned with them.
 webview2-com = "=0.39.1"
 windows-core = "=0.62.2"
 

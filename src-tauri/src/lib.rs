@@ -17,6 +17,8 @@ pub mod safety;
 mod security_audit;
 mod time_fmt;
 #[cfg(windows)]
+mod webview_env;
+#[cfg(windows)]
 mod webview_guard;
 mod window;
 

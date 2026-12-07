@@ -400,7 +400,7 @@ metaforge/
 - [ ] **M7 — Packaging, Final QA & GitHub Launch**
   - [ ] Build & test **both NSIS `.exe` and `.msi`** installers on Windows (document WebView2 bootstrapper mode & unsigned SHA-256 verification)
   - [ ] Final manual real-app QA (Word, Excel, PowerPoint, Edge/Acrobat PDF, Photos, external `exiftool`)
-  - [ ] (from M1, ADR-015) Keep WebView2 crash dumps on the computer (`IsCustomCrashReportingEnabled`): MetaForge creates the WebView2 environment itself (ADR-024, decided 2026-12-07), then update the README note
+  - [x] (from M1, ADR-015) Keep WebView2 crash dumps on the computer (`IsCustomCrashReportingEnabled`): MetaForge creates the WebView2 environment itself (ADR-024, decided 2026-12-07; `webview_env.rs`). The browser process starts with `--edge-webview-disable-crash-reporting=1` and the crash handler's uploads are off; every other WebView2 switch is unchanged. `scripts/check-webview-environment.ps1` checks it (and fails with the option off); `check-webview.ps1`, `check-network.ps1` and `check-e2e.ps1` (222 checks) pass on the release build. README note updated
   - [ ] (from M1, ADR-015) Windows Firewall test (admin; approve the UAC prompt): block all of the app's traffic, confirm every feature still works, remove the rules
   - [ ] (from M1) Installer QA from a profile/install folder with non-ANSI characters; the uninstallers remove `%LOCALAPPDATA%\org.metaforge.desktop` (ADR-023; WebView2 keeps an `EBWebView` folder there even in incognito); ship full OFL font licence texts and a generated dependency licence list
   - [ ] Write polished `README.md` (demo screenshots/GIF, accurate comparison vs ExifCleaner/MAT2/ExifToolGUI, Coverage Matrix, security architecture, SHA-256 verification instructions)
