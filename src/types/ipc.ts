@@ -84,6 +84,11 @@ export interface PdfReport {
   hasHiddenLayers: boolean;
   hasPdfaOutputIntent: boolean;
   unusedObjectCount: number;
+  /**
+   * The document information is stored in a place another part of the file also uses (such as a form's
+   * settings) and holds nothing but values: Strip asks whether to empty it (SharedInfo).
+   */
+  infoShared: boolean;
 }
 
 /** A timestamp as Rust's TypedTime sends and accepts it; `kind` must match the form of `iso`. */
@@ -95,12 +100,19 @@ export interface TypedTime {
 /** One field of an edit: leave it, clear it, or set it (FieldEdit). */
 export type FieldEdit<T> = { op: "leave" } | { op: "clear" } | { op: "set"; value: T };
 
+/**
+ * What Strip does with document information that another part of the file also uses: remove only the
+ * information and keep the rest ("keepOtherUse"), or empty it, so that part may stop working ("emptyAll").
+ */
+export type SharedInfo = "keepOtherUse" | "emptyAll";
+
 /** Strip's options (PdfStripRequest). */
 export interface PdfStripRequest {
   /** Keep comments, with "Author" as each one's author and without their dates. */
   anonymiseCommentAuthors: boolean;
   /** Must be true to strip a signed PDF: the copy's signature will no longer be valid. */
   allowBreakingSignature: boolean;
+  sharedInfo: SharedInfo;
 }
 
 /** Edit's request. Setting a text field to "" clears it. */

@@ -10,7 +10,7 @@ import { usePdfSave, type SaveStatus } from "@/hooks/usePdfSave";
 import { ipc } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { hasHiddenCharacters, visibleText } from "@/lib/visible-text";
-import type { FileSummary, PdfReport, SaveChoice, SaveResult } from "@/types/ipc";
+import type { FileSummary, PdfReport, SaveChoice, SaveResult, SharedInfo } from "@/types/ipc";
 
 interface PdfPanelProps {
   file: FileSummary;
@@ -89,9 +89,9 @@ export function PdfPanel({ file, onClose, onFileReplaced, onSavingChange }: PdfP
     );
   };
 
-  const strip = (anonymiseCommentAuthors: boolean) =>
+  const strip = (anonymiseCommentAuthors: boolean, sharedInfo: SharedInfo) =>
     startSave((allowBreakingSignature, choice, allowCloudRecall) =>
-      ipc.stripPdf(file.id, { anonymiseCommentAuthors, allowBreakingSignature }, choice, allowCloudRecall),
+      ipc.stripPdf(file.id, { anonymiseCommentAuthors, allowBreakingSignature, sharedInfo }, choice, allowCloudRecall),
     );
 
   const edit = (changes: EditChanges) =>
@@ -145,7 +145,7 @@ export function PdfPanel({ file, onClose, onFileReplaced, onSavingChange }: PdfP
             </label>
           ) : null}
           <div className="grid items-start gap-4 lg:grid-cols-2">
-            <StripForm busy={saving} canSave={ready} onStrip={strip} />
+            <StripForm key={done.key} busy={saving} canSave={ready} infoShared={done.report.infoShared} onStrip={strip} />
             <EditForm key={done.key} report={done.report} busy={saving} canSave={ready} onEdit={edit} />
           </div>
         </div>

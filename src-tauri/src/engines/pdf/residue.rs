@@ -246,19 +246,21 @@ impl Removed {
     }
 }
 
-/// The values Strip removed: the text of the original's document information (the standard fields first),
-/// the document fields of its XMP packet (`packet`), and, when comments are anonymised, their authors'
-/// names. `/Trapped` is a flag, not something that identifies anyone, and is not searched for.
+/// The values Strip removed: the text of the original's document information (the standard fields first)
+/// but the entries in `kept` (those Strip keeps in a dictionary another part of the file also uses), the
+/// document fields of its XMP packet (`packet`), and, when comments are anonymised, their authors' names.
+/// `/Trapped` is a flag, not something that identifies anyone, and is not searched for.
 pub(super) fn strip_removed(
     doc: &PdfJson,
     packet: Option<&OldPacket>,
     anonymise: bool,
+    kept: &BTreeSet<String>,
 ) -> Result<Removed, JsonError> {
     let mut removed = Removed::default();
     let info = info_texts(doc)?;
     for standard in [true, false] {
         for (key, text) in &info {
-            if Field::from_info_key(key).is_some() == standard {
+            if Field::from_info_key(key).is_some() == standard && !kept.contains(key) {
                 removed.add_info(key, text);
             }
         }

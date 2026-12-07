@@ -14,8 +14,8 @@ use metaforge_lib::engines::FieldEdit;
 use metaforge_lib::engines::exiftool::launch_spec;
 use metaforge_lib::engines::pdf::xmp::{self, Field, PdfaId};
 use metaforge_lib::engines::pdf::{
-    InfoValue, MAX_PDF_BYTES, PdfEditRequest, PdfReport, PdfStripRequest, Qpdf, inspect_pdf,
-    inspect_pdf_reader, save_pdf_edit, save_pdf_strip,
+    InfoValue, MAX_PDF_BYTES, PdfEditRequest, PdfReport, PdfStripRequest, Qpdf, SharedInfo,
+    inspect_pdf, inspect_pdf_reader, save_pdf_edit, save_pdf_strip,
 };
 use metaforge_lib::engines::timestamps::typed_time::TypedTime;
 use metaforge_lib::error::AppError;
@@ -349,6 +349,19 @@ fn edit_objects(pdfa: bool) -> Vec<String> {
         "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><owner>Picture Owner</owner></x:xmpmeta>",
     );
     objects[8] = objects[8].replace("<< /Author", "<< /Department (Fictional Unit) /Author");
+    objects
+}
+
+/// The document Edit gets, whose document information (object 9) is also the page's graphics state, as
+/// in files some tools make: the page draws with its opacity.
+fn shared_info_objects() -> Vec<String> {
+    let mut objects = edit_objects(false);
+    objects[2] = objects[2].replace(
+        "/Resources << /XObject << /Im1 7 0 R >> >>",
+        "/Resources << /XObject << /Im1 7 0 R >> /ExtGState << /GS1 9 0 R >> >>",
+    );
+    objects[8] = objects[8].replace("<< /Department", "<< /CA 0.5 /Department");
+    assert!(objects[2].contains("/GS1 9 0 R") && objects[8].contains("/CA 0.5"));
     objects
 }
 
@@ -1191,6 +1204,133 @@ fn strip_lets_the_document_information_go_with_what_it_holds() {
             .any(|object| object["value"]["/T"] == "u:Survey"),
         "the element's title is kept"
     );
+    scratch.assert_private_folder_empty();
+}
+
+/// The object of `written` (qpdf's JSON of a file) the entry `value` points to.
+fn pointed<'a>(
+    written: &'a serde_json::Map<String, serde_json::Value>,
+    value: &serde_json::Value,
+) -> &'a serde_json::Value {
+    &written[&format!("obj:{}", value.as_str().expect("a reference"))]["value"]
+}
+
+fn find_typed<'a>(
+    written: &'a serde_json::Map<String, serde_json::Value>,
+    kind: &str,
+) -> &'a serde_json::Value {
+    written
+        .values()
+        .map(|object| &object["value"])
+        .find(|value| value["/Type"] == kind)
+        .expect("an object of that type")
+}
+
+#[test]
+fn strip_asks_what_to_do_with_information_other_parts_also_use() {
+    let Some(scratch) = Scratch::new("strip-shared-info") else {
+        return;
+    };
+    let original = build_pdf("1.7", &shared_info_objects(), "/Root 1 0 R /Info 9 0 R");
+    let keep = scratch.write("keep.pdf", &original);
+    let empty = scratch.write("empty.pdf", &original);
+    assert!(scratch.inspect(&keep).unwrap().info_shared);
+    let plain = scratch.write("plain.pdf", &rich_pdf());
+    assert!(!scratch.inspect(&plain).unwrap().info_shared);
+
+    // By default the page keeps its graphics state, without the information.
+    let outcome = scratch.strip(scratch.add(&keep), false).unwrap();
+    let output = fs::read(&outcome.output_path).unwrap();
+    for removed in ["Fictional Unit", "Fictional Writer", "Jane Example"] {
+        assert!(!contains(&output, removed), "{removed}");
+    }
+    let written = scratch.qpdf_objects(&outcome.output_path);
+    let page = find_typed(&written, "/Page");
+    assert_eq!(
+        pointed(&written, &page["/Resources"]["/ExtGState"]["/GS1"]),
+        &serde_json::json!({"/CA": 0.5})
+    );
+    assert!(has_warning(
+        &outcome,
+        "the rest kept, so that part still works"
+    ));
+    assert!(
+        !has_warning(&outcome, "still appear"),
+        "{:?}",
+        outcome.warnings
+    );
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+
+    // Emptied, as asked: the page's graphics state goes with it.
+    let request = PdfStripRequest {
+        shared_info: SharedInfo::EmptyAll,
+        ..PdfStripRequest::default()
+    };
+    let outcome = scratch.strip_with(scratch.add(&empty), &request).unwrap();
+    let written = scratch.qpdf_objects(&outcome.output_path);
+    let page = find_typed(&written, "/Page");
+    assert_eq!(page["/Resources"]["/ExtGState"], serde_json::json!({}));
+    assert!(
+        !written
+            .values()
+            .any(|object| object["value"].get("/CA").is_some())
+    );
+    assert!(has_warning(&outcome, "everything stored there was removed"));
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
+    assert_eq!(fs::read(&keep).unwrap(), original);
+    assert_eq!(fs::read(&empty).unwrap(), original);
+    scratch.assert_private_folder_empty();
+}
+
+#[test]
+fn strip_keeps_a_form_that_shares_the_information() {
+    let Some(scratch) = Scratch::new("strip-shared-form") else {
+        return;
+    };
+    // The catalog's form, with its field, is also the document information: it holds more than values, so
+    // it is never emptied, and keeps what is not information whatever the request says. Its default
+    // appearance is bytes qpdf shows undecoded, so it can be kept exactly; kept, it is not reported as
+    // removed information found in the copy.
+    let mut objects = rich_objects();
+    objects[0] = objects[0].replace("/AcroForm << /Fields [10 0 R] >>", "/AcroForm 9 0 R");
+    objects[8] = objects[8].replace(
+        "<< /Author",
+        "<< /Fields [10 0 R] /NeedAppearances true /DA <E9E9E9E9> /Author",
+    );
+    assert!(objects[0].contains("/AcroForm 9 0 R") && objects[8].contains("/Fields [10 0 R]"));
+    let original = build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R");
+    let path = scratch.write("form.pdf", &original);
+    assert!(!scratch.inspect(&path).unwrap().info_shared);
+    let request = PdfStripRequest {
+        shared_info: SharedInfo::EmptyAll,
+        ..PdfStripRequest::default()
+    };
+    let outcome = scratch.strip_with(scratch.add(&path), &request).unwrap();
+    let written = scratch.qpdf_objects(&outcome.output_path);
+    let form = pointed(&written, &find_typed(&written, "/Catalog")["/AcroForm"]);
+    assert_eq!(
+        form.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["/DA", "/Fields", "/NeedAppearances"]
+    );
+    assert_eq!(form["/DA"], "b:e9e9e9e9");
+    assert_eq!(
+        pointed(&written, &form["/Fields"][0])["/V"],
+        "u:Filled In Value"
+    );
+    let output = fs::read(&outcome.output_path).unwrap();
+    for removed in ["Fictional Writer", "Jane Example"] {
+        assert!(!contains(&output, removed), "{removed}");
+    }
+    assert!(has_warning(
+        &outcome,
+        "the rest kept, so that part still works"
+    ));
+    assert!(
+        !has_warning(&outcome, "still appear"),
+        "{:?}",
+        outcome.warnings
+    );
+    assert!(scratch.qpdf_check_passes(&outcome.output_path));
     scratch.assert_private_folder_empty();
 }
 
@@ -2140,15 +2280,8 @@ fn edit_refuses_document_information_other_parts_also_use() {
     let Some(scratch) = Scratch::new("edit-shared-info") else {
         return;
     };
-    let mut objects = edit_objects(false);
     // The page also uses the /Info dictionary as a graphics state, so changing it would change the page.
-    objects[2] = objects[2].replace(
-        "/Resources << /XObject << /Im1 7 0 R >> >>",
-        "/Resources << /XObject << /Im1 7 0 R >> /ExtGState << /GS1 9 0 R >> >>",
-    );
-    objects[8] = objects[8].replace("<< /Department", "<< /CA 0.5 /Department");
-    assert!(objects[2].contains("/GS1 9 0 R") && objects[8].contains("/CA 0.5"));
-    let original = build_pdf("1.7", &objects, "/Root 1 0 R /Info 9 0 R");
+    let original = build_pdf("1.7", &shared_info_objects(), "/Root 1 0 R /Info 9 0 R");
     let path = scratch.write("shared-info.pdf", &original);
     let id = scratch.add(&path);
     let request = PdfEditRequest {

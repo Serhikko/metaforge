@@ -171,6 +171,10 @@ pub struct PdfReport {
     /// Objects the file holds but nothing in it uses (often left over from earlier edits). They are not
     /// scanned above, and a saved copy does not keep them.
     pub unused_object_count: usize,
+    /// The document information is stored in a dictionary that another part of the file also uses (such as
+    /// a form's settings or a page's drawing settings) and that holds nothing but values, so Strip can
+    /// either remove only the information from it or empty it ([`SharedInfo`]).
+    pub info_shared: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -192,7 +196,8 @@ pub enum InfoValue {
     Other { raw: String },
 }
 
-/// Options for [`save_pdf_strip`]. Both are off unless the request says otherwise.
+/// Options for [`save_pdf_strip`]. The first two are off, and document information that another part of
+/// the file also uses is removed from it without emptying it, unless the request says otherwise.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PdfStripRequest {
@@ -200,6 +205,26 @@ pub struct PdfStripRequest {
     pub allow_breaking_signature: bool,
     /// Keep comments but replace each one's author with "Author" and remove its dates (PLAN §5.2).
     pub anonymise_comment_authors: bool,
+    /// What to do with document information that another part of the file also uses
+    /// ([`PdfReport::info_shared`]).
+    pub shared_info: SharedInfo,
+}
+
+/// What Strip does with a document information dictionary that another part of the file also uses, such
+/// as a form's settings or a page's drawing settings (decided by the project owner on 2026-12-07,
+/// ADR-018). Edit refuses such a file whatever this says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SharedInfo {
+    /// Remove the document information from the dictionary ([`is_info_entry`]) and keep the rest, so the
+    /// other part keeps working.
+    #[default]
+    KeepOtherUse,
+    /// Empty the dictionary, as Strip does when nothing else uses it: every entry pointing to it goes too,
+    /// so the other part may stop working or look different. Only a dictionary that holds nothing but
+    /// values ([`is_info_dict`]) is emptied; another loses only its information, as with
+    /// [`SharedInfo::KeepOtherUse`].
+    EmptyAll,
 }
 
 /// Inspects a file the registry holds.
@@ -371,7 +396,12 @@ fn strip_private(
         Some(unpacked) => (&unpacked.file, &unpacked.doc),
         None => (input, &doc),
     };
-    let update = strip_update(source_doc, [&first_id, &placeholder_id], anonymise)?;
+    let update = strip_update(
+        source_doc,
+        [&first_id, &placeholder_id],
+        anonymise,
+        request.shared_info,
+    )?;
     let (output, second_id) = write_update(
         qpdf,
         source,
@@ -410,14 +440,28 @@ fn strip_private(
         None
     };
 
-    // Check 5: the values Strip removed, searched for in the copy's decoded strings and streams.
+    // Check 5: the values Strip removed, searched for in the copy's decoded strings and streams. Entries
+    // kept in a document information dictionary another part of the file also uses were not removed.
     let packet = match document_packet_reference(&doc).map_err(json_error)? {
         Some(reference) => {
             edit::show_stream(qpdf, input, &reference)?.and_then(|bytes| xmp::read_packet(&bytes))
         }
         None => None,
     };
-    let removed = residue::strip_removed(&doc, packet.as_ref(), anonymise).map_err(json_error)?;
+    let shared = shared_info_of(&doc).map_err(json_error)?;
+    let shared_kept = shared
+        .as_ref()
+        .filter(|shared| !shared.emptied_by(request.shared_info));
+    let kept_info_keys = match shared_kept {
+        Some(shared) => crosscheck::info_keys(&doc)
+            .map_err(json_error)?
+            .difference(&shared.info_keys)
+            .cloned()
+            .collect(),
+        None => BTreeSet::new(),
+    };
+    let removed = residue::strip_removed(&doc, packet.as_ref(), anonymise, &kept_info_keys)
+        .map_err(json_error)?;
     let found = residue::search(
         qpdf,
         &output,
@@ -429,10 +473,28 @@ fn strip_private(
     let info_keys = crosscheck::info_keys(&doc).map_err(json_error)?;
     crosscheck::confirm_strip(&crosscheck::read(qpdf, &output, input)?, &info_keys)?;
 
+    let shared = shared.map(|shared| {
+        if shared.emptied_by(request.shared_info) {
+            SharedOutcome::Emptied
+        } else {
+            SharedOutcome::Kept {
+                removed_any: !shared.info_keys.is_empty(),
+            }
+        }
+    });
     Ok(Checked {
         output,
-        notes: strip_notes(&findings, &verified, mentions, found),
+        notes: strip_notes(&findings, &verified, shared, mentions, found),
     })
+}
+
+/// What Strip did with a document information dictionary that another part of the file also uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SharedOutcome {
+    /// It was kept, with its information removed when it had any.
+    Kept { removed_any: bool },
+    /// It was emptied, with everything stored in it ([`SharedInfo::EmptyAll`]).
+    Emptied,
 }
 
 /// The `"N G R"` of the catalog's XMP stream in `doc`, when it has one.
@@ -645,13 +707,15 @@ fn verify_written(
 }
 
 /// Sentences for the user about what Strip left in place or changed beyond metadata: `input` is what the
-/// original carried, `verified` what the check of the cleaned copy found. `mentions` is `None` unless
-/// comments were anonymised, then how many comments still give an author's name in their text
-/// ([`comments::author_mentions`]). `found` are the places the search of the copy found removed values in
-/// ([`residue::search`]).
+/// original carried, `verified` what the check of the cleaned copy found. `shared` is what Strip did with
+/// a document information dictionary another part of the file also uses, if there was one. `mentions` is
+/// `None` unless comments were anonymised, then how many comments still give an author's name in their
+/// text ([`comments::author_mentions`]). `found` are the places the search of the copy found removed
+/// values in ([`residue::search`]).
 fn strip_notes(
     input: &Findings,
     verified: &Verified,
+    shared: Option<SharedOutcome>,
     mentions: Option<usize>,
     found: Vec<String>,
 ) -> Vec<String> {
@@ -662,6 +726,17 @@ fn strip_notes(
             "Some content in this PDF (such as a picture or a page's drawing) was already damaged in the original; it was copied unchanged."
                 .to_owned(),
         );
+    }
+    match shared {
+        Some(SharedOutcome::Kept { removed_any: true }) => notes.push(
+            "This PDF stored its document information in a place another part of the file also uses (such as a form's settings). The information was removed from it and the rest kept, so that part still works."
+                .to_owned(),
+        ),
+        Some(SharedOutcome::Emptied) => notes.push(
+            "This PDF stored its document information in a place another part of the file also uses (such as a form's settings). As chosen, everything stored there was removed, so that part may no longer work or may look different."
+                .to_owned(),
+        ),
+        Some(SharedOutcome::Kept { removed_any: false }) | None => {}
     }
     if kept.signed {
         notes
@@ -1052,6 +1127,7 @@ fn report(
         has_hidden_layers: findings.hidden_layers,
         has_pdfa_output_intent: findings.pdfa_intent,
         unused_object_count: findings.unused_objects,
+        info_shared: shared_info_of(doc)?.is_some_and(|shared| shared.may_empty),
     })
 }
 
@@ -1124,8 +1200,10 @@ fn info_value(value: &Node) -> InfoValue {
 /// file uses, the object the entry points to is emptied (replaced with null; qpdf then leaves out every
 /// entry that points to it) when it is what the entry says ([`may_empty`]). Otherwise, or when the entry
 /// holds its value directly, the object holding the entry is replaced whole without the entries. The
-/// trailer loses `/Info` (whose dictionary is also emptied when it is plainly one, [`is_info_dict`]) and
-/// gets `ids` as its `/ID` (as `b:` hex).
+/// trailer loses `/Info` and gets `ids` as its `/ID` (as `b:` hex). The dictionary `/Info` pointed to is
+/// also emptied when it is plainly one ([`is_info_dict`]), unless another part of the file also uses it
+/// ([`shared_info_in`]): then it loses only its information ([`is_info_entry`]), unless `shared_info`
+/// says to empty it and it may be.
 ///
 /// Emptying rather than rewriting keeps most objects out of the update: qpdf's JSON shows text strings
 /// decoded (`u:`), and an object sent back with such text would be written in qpdf's encoding of it, not
@@ -1135,10 +1213,19 @@ fn info_value(value: &Node) -> InfoValue {
 /// too, with its comments anonymised and the text of its annotations written as bytes
 /// ([`comments::anonymise`]); one that still holds other text is refused
 /// ([`comments::INEXACT_COMMENT_TEXT`]).
-fn strip_update(doc: &PdfJson, ids: [&str; 2], anonymise: bool) -> Result<Vec<u8>, AppError> {
+fn strip_update(
+    doc: &PdfJson,
+    ids: [&str; 2],
+    anonymise: bool,
+    shared_info: SharedInfo,
+) -> Result<Vec<u8>, AppError> {
     let reachable = reachable(doc);
     // How often each object is pointed to from the objects qpdf will write...
     let pointers = pointer_counts(doc, &reachable);
+    // A document information dictionary another part of the file also uses, unless it is to be emptied.
+    let kept_info = shared_info_in(doc, &reachable, &pointers)
+        .map_err(json_error)?
+        .filter(|shared| !shared.emptied_by(shared_info));
     // ...and how often by each stripped entry; with the entries each object holds.
     let mut keyed: BTreeMap<(&str, String), usize> = BTreeMap::new();
     // The trailer's /Info goes too, so a structure element's /Info pointing to the same dictionary is
@@ -1161,8 +1248,9 @@ fn strip_update(doc: &PdfJson, ids: [&str; 2], anonymise: bool) -> Result<Vec<u8
         }
         let object = PdfObject::parse(raw).map_err(json_error)?;
         // The document information goes with the trailer's /Info (emptied below, or no longer used), so
-        // pdfTeX's version in it is no reason to rewrite it.
-        let in_info = info_object.as_deref() == Some(*key);
+        // pdfTeX's version in it is no reason to rewrite it; one another part also uses is kept, and loses
+        // such entries as any other object does.
+        let in_info = info_object.as_deref() == Some(*key) && kept_info.is_none();
         let mut entries: Vec<(&str, Option<String>)> = Vec::new();
         object.node().for_each_dict(&mut |dict| {
             for (entry, value) in dict {
@@ -1243,11 +1331,34 @@ fn strip_update(doc: &PdfJson, ids: [&str; 2], anonymise: bool) -> Result<Vec<u8
         }
     }
 
-    if let Some(target) = info_target
-        && let Some(info) = doc.object(&target).transpose().map_err(json_error)?
-        && is_info_dict(&info)
-    {
-        emptied.insert(target);
+    match &kept_info {
+        // Kept: it loses its information, after any change made above.
+        Some(shared) if !shared.info_keys.is_empty() => {
+            let key = format!("obj:{}", shared.target);
+            let mut object = match replacements.remove(&key) {
+                Some(object) => object,
+                None => doc
+                    .object(&shared.target)
+                    .transpose()
+                    .map_err(json_error)?
+                    .ok_or(AppError::PdfToolFailed)?,
+            };
+            object
+                .node_mut()
+                .as_dict_mut()
+                .ok_or(AppError::PdfToolFailed)?
+                .retain(|entry, _| !shared.info_keys.contains(entry));
+            replacements.insert(key, object);
+        }
+        Some(_) => {}
+        None => {
+            if let Some(target) = info_target
+                && let Some(info) = doc.object(&target).transpose().map_err(json_error)?
+                && is_info_dict(&info)
+            {
+                emptied.insert(target);
+            }
+        }
     }
     let mut trailer = doc.trailer().map_err(json_error)?;
     // An emptied object replaces any rewrite of it.
@@ -1403,6 +1514,111 @@ fn is_info_dict(object: &PdfObject) -> bool {
         }
         _ => false,
     }
+}
+
+/// A document information dictionary that another part of the file also uses (ADR-018).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SharedDict {
+    /// The `"N G R"` the trailer's `/Info` points to.
+    target: String,
+    /// It holds nothing but values ([`is_info_dict`]), so it may be emptied ([`SharedInfo::EmptyAll`]).
+    may_empty: bool,
+    /// Its entries that are document information ([`is_info_entry`]): what Strip removes when it keeps
+    /// the dictionary.
+    info_keys: BTreeSet<String>,
+}
+
+impl SharedDict {
+    /// Whether Strip empties the dictionary when the request says `choice`.
+    fn emptied_by(&self, choice: SharedInfo) -> bool {
+        self.may_empty && choice == SharedInfo::EmptyAll
+    }
+}
+
+/// [`shared_info_in`] for a whole document.
+fn shared_info_of(doc: &PdfJson) -> Result<Option<SharedDict>, JsonError> {
+    let reachable = reachable(doc);
+    let pointers = pointer_counts(doc, &reachable);
+    shared_info_in(doc, &reachable, &pointers)
+}
+
+/// The document information dictionary of `doc` when another part of the file also uses it: a dictionary
+/// the trailer's `/Info` points to, not typed as some other part of the document ([`typed_as_other_part`]),
+/// that more entries point to than the trailer's `/Info` and the `/Info` of structure elements (which
+/// Strip removes too, [`is_producer_entry`]). `reachable` and `pointers` are as [`reachable`] and
+/// [`pointer_counts`] give them.
+fn shared_info_in(
+    doc: &PdfJson,
+    reachable: &BTreeSet<&str>,
+    pointers: &BTreeMap<&str, usize>,
+) -> Result<Option<SharedDict>, JsonError> {
+    let Some(target) = info_target(doc)? else {
+        return Ok(None);
+    };
+    let Some(object) = doc.object(&target).transpose()? else {
+        return Ok(None);
+    };
+    let PdfObject::Value(Node::Dict(dict)) = &object else {
+        return Ok(None);
+    };
+    if typed_as_other_part(doc, dict)? {
+        return Ok(None);
+    }
+    // The trailer's /Info, and the /Info of each structure element pointing to the same dictionary.
+    let mut info_uses = 1;
+    for key in reachable {
+        let Some(raw) = doc.objects.get(*key) else {
+            continue;
+        };
+        if !raw.get().contains("\"/Info\"") {
+            continue;
+        }
+        PdfObject::parse(raw)?.node().for_each_dict(&mut |entries| {
+            if is_producer_entry(entries, "/Info")
+                && entries.get("/Info").and_then(Node::as_text).as_deref() == Some(target.as_str())
+            {
+                info_uses += 1;
+            }
+        });
+    }
+    if pointers.get(target.as_str()).copied().unwrap_or(0) <= info_uses {
+        return Ok(None);
+    }
+    let mut info_keys = BTreeSet::new();
+    for (key, value) in dict {
+        if is_info_entry(doc, dict, key, value)? {
+            info_keys.insert(key.clone());
+        }
+    }
+    Ok(Some(SharedDict {
+        may_empty: is_info_dict(&object),
+        target,
+        info_keys,
+    }))
+}
+
+/// Whether the entry `key` (holding `value`) of a document information dictionary `dict` that another part
+/// of the file also uses is document information, which Strip removes from it: a standard entry
+/// ([`xmp::Field`]), one of [`is_producer_entry`], or any other that holds a string, as the PDF
+/// specification has document information hold. A form's default appearance (`/DA`) is a string the form
+/// uses, and is kept.
+fn is_info_entry(
+    doc: &PdfJson,
+    dict: &BTreeMap<String, Node>,
+    key: &str,
+    value: &Node,
+) -> Result<bool, JsonError> {
+    if xmp::Field::from_info_key(key).is_some() || is_producer_entry(dict, key) {
+        return Ok(true);
+    }
+    if key == "/DA" {
+        return Ok(false);
+    }
+    Ok(doc
+        .resolve(value)?
+        .as_ref()
+        .and_then(Node::as_text)
+        .is_some_and(|text| text.starts_with("u:") || text.starts_with("b:")))
 }
 
 /// An XMP metadata stream: `/Type /Metadata` or `/Subtype /XML`.
@@ -1697,7 +1913,8 @@ mod tests {
     fn strip_update_empties_what_it_can_and_rewrites_the_rest() {
         let doc = doc(STRIP_OBJECTS, "1.7");
         let ids = ["a".repeat(32), "b".repeat(32)];
-        let update = strip_update(&doc, [&ids[0], &ids[1]], false).unwrap();
+        let update =
+            strip_update(&doc, [&ids[0], &ids[1]], false, SharedInfo::KeepOtherUse).unwrap();
         // Number text survives exactly (checked on the bytes: serde_json::Value would round it).
         assert!(
             String::from_utf8(update.clone())
@@ -1741,6 +1958,113 @@ mod tests {
         assert_eq!(trailer["/ID"][1], format!("b:{}", ids[1]));
     }
 
+    /// A form whose settings are also the document information (as in a file some overlay tools make), and
+    /// a structure element that shares it too.
+    const SHARED_INFO_OBJECTS: &str = r#""obj:1 0 R":{"value":{"/Type":"/Catalog","/Pages":"2 0 R","/AcroForm":"4 0 R","/StructTreeRoot":"5 0 R"}},
+        "obj:2 0 R":{"value":{"/Type":"/Pages","/Kids":["3 0 R"],"/Count":1}},
+        "obj:3 0 R":{"value":{"/Type":"/Page","/Parent":"2 0 R"}},
+        "obj:4 0 R":{"value":{"/NeedAppearances":true,"/Producer":"u:Fictional Writer","/Company":"b:41","/Trapped":"/False","/PTEX.Fullbanner":"u:pdfTeX","/SigFlags":0}},
+        "obj:5 0 R":{"value":{"/Type":"/StructTreeRoot","/K":"6 0 R"}},
+        "obj:6 0 R":{"value":{"/Type":"/StructElem","/S":"/Document","/P":"5 0 R","/Info":"4 0 R"}},
+        "trailer":{"value":{"/Root":"1 0 R","/Info":"4 0 R","/Size":7}}"#;
+
+    #[test]
+    fn shared_information_loses_only_the_information_unless_emptying_is_chosen() {
+        let doc = doc(SHARED_INFO_OBJECTS, "1.7");
+        let shared = shared_info_of(&doc).unwrap().unwrap();
+        assert_eq!(shared.target, "4 0 R");
+        assert!(shared.may_empty);
+        assert_eq!(
+            shared
+                .info_keys
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["/Company", "/PTEX.Fullbanner", "/Producer", "/Trapped"]
+        );
+        let ids = ["a".repeat(32), "b".repeat(32)];
+        let objects = |choice| {
+            let update = strip_update(&doc, [&ids[0], &ids[1]], false, choice).unwrap();
+            let update: serde_json::Value = serde_json::from_slice(&update).unwrap();
+            update["qpdf"][1].as_object().unwrap().clone()
+        };
+
+        // Kept: the form's settings stay; the element loses its /Info entry.
+        let kept = objects(SharedInfo::KeepOtherUse);
+        assert_eq!(
+            kept["obj:4 0 R"]["value"],
+            serde_json::json!({"/NeedAppearances": true, "/SigFlags": 0})
+        );
+        assert!(kept["obj:6 0 R"]["value"].get("/Info").is_none());
+        assert!(kept["trailer"]["value"].get("/Info").is_none());
+
+        // Emptied: qpdf leaves out every entry pointing to it.
+        let emptied = objects(SharedInfo::EmptyAll);
+        assert_eq!(emptied["obj:4 0 R"], serde_json::json!({"value": null}));
+        assert!(emptied["trailer"]["value"].get("/Info").is_none());
+    }
+
+    #[test]
+    fn information_shared_only_with_structure_elements_is_not_shared() {
+        // Without the catalog's /AcroForm, only the trailer and the element point to it: both entries go,
+        // so it is emptied whatever the request says.
+        let objects = SHARED_INFO_OBJECTS.replace(r#","/AcroForm":"4 0 R""#, "");
+        let doc = doc(&objects, "1.7");
+        assert_eq!(shared_info_of(&doc).unwrap(), None);
+        let ids = ["a".repeat(32), "b".repeat(32)];
+        let update =
+            strip_update(&doc, [&ids[0], &ids[1]], false, SharedInfo::KeepOtherUse).unwrap();
+        let update: serde_json::Value = serde_json::from_slice(&update).unwrap();
+        assert_eq!(
+            update["qpdf"][1]["obj:4 0 R"],
+            serde_json::json!({"value": null})
+        );
+    }
+
+    #[test]
+    fn shared_information_holding_more_than_values_is_never_emptied() {
+        // The form has fields, and keeps its default appearance, which is text: kept, it would have to
+        // be rewritten with that text, so Strip refuses rather than write it inexactly.
+        let objects = SHARED_INFO_OBJECTS.replace(
+            r#""/NeedAppearances":true,"#,
+            r#""/NeedAppearances":true,"/Fields":[],"/DA":"u:/Helv 0 Tf 0 g","#,
+        );
+        let with_text = doc(&objects, "1.7");
+        let shared = shared_info_of(&with_text).unwrap().unwrap();
+        assert!(!shared.may_empty && !shared.emptied_by(SharedInfo::EmptyAll));
+        assert!(!shared.info_keys.contains("/DA") && !shared.info_keys.contains("/Fields"));
+        let ids = ["a".repeat(32), "b".repeat(32)];
+        for choice in [SharedInfo::KeepOtherUse, SharedInfo::EmptyAll] {
+            assert_eq!(
+                strip_update(&with_text, [&ids[0], &ids[1]], false, choice),
+                Err(AppError::UnsupportedFormat(INEXACT_TEXT.to_owned()))
+            );
+        }
+        // Without the text, it is kept with its fields, whatever the request says, and loses pdfTeX's
+        // entries wherever they are in it, as any other object does.
+        let objects = objects.replace(
+            r#","/DA":"u:/Helv 0 Tf 0 g""#,
+            r#","/DR":{"/PTEX.FileName":"b:41"}"#,
+        );
+        let doc = doc(&objects, "1.7");
+        let update = strip_update(&doc, [&ids[0], &ids[1]], false, SharedInfo::EmptyAll).unwrap();
+        let update: serde_json::Value = serde_json::from_slice(&update).unwrap();
+        assert_eq!(
+            update["qpdf"][1]["obj:4 0 R"]["value"],
+            serde_json::json!({"/DR": {}, "/Fields": [], "/NeedAppearances": true, "/SigFlags": 0})
+        );
+    }
+
+    #[test]
+    fn requests_keep_shared_information_working_unless_they_say_otherwise() {
+        let request: PdfStripRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(request.shared_info, SharedInfo::KeepOtherUse);
+        let request: PdfStripRequest =
+            serde_json::from_str(r#"{"sharedInfo":"emptyAll"}"#).unwrap();
+        assert_eq!(request.shared_info, SharedInfo::EmptyAll);
+        assert!(serde_json::from_str::<PdfStripRequest>(r#"{"sharedInfo":"other"}"#).is_err());
+    }
+
     #[test]
     fn strip_update_refuses_to_rewrite_text() {
         // The page must be rewritten (its private data is held directly), and it also holds a comment
@@ -1754,7 +2078,7 @@ mod tests {
         );
         let ids = ["a".repeat(32), "b".repeat(32)];
         assert_eq!(
-            strip_update(&doc, [&ids[0], &ids[1]], false),
+            strip_update(&doc, [&ids[0], &ids[1]], false, SharedInfo::KeepOtherUse),
             Err(AppError::UnsupportedFormat(INEXACT_TEXT.to_owned()))
         );
     }
@@ -1773,7 +2097,8 @@ mod tests {
                "trailer":{"value":{"/Root":"1 0 R","/Size":7}}"#;
         let doc = doc(objects, "1.7");
         let ids = ["a".repeat(32), "b".repeat(32)];
-        let update = strip_update(&doc, [&ids[0], &ids[1]], true).unwrap();
+        let update =
+            strip_update(&doc, [&ids[0], &ids[1]], true, SharedInfo::KeepOtherUse).unwrap();
         let update: serde_json::Value = serde_json::from_slice(&update).unwrap();
         let objects = update["qpdf"][1].as_object().unwrap();
         let mut keys: Vec<&str> = objects.keys().map(String::as_str).collect();

@@ -214,6 +214,7 @@ fn strip_one(
         &PdfStripRequest {
             allow_breaking_signature: true,
             anonymise_comment_authors: anonymise,
+            ..PdfStripRequest::default()
         },
         SaveMode::Copy {
             suffix: "_clean".to_owned(),
