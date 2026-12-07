@@ -712,6 +712,29 @@ fn tracked_changes_blocks_corporate_clean_by_default_and_anonymises_with_overrid
 }
 
 #[test]
+fn fresh_document_blocks_on_tracked_changes_only_with_its_rsid_option() {
+    // Removing the files a document does not use leaves its tracked changes alone, so Fresh Document
+    // keeps them, unless its rsid and document-id option is ticked, which blocks as Corporate Clean does.
+    let fixed_now = UNIX_EPOCH + Duration::from_secs(1_764_620_077);
+    let orig = read_fixture("word_tracked.docx");
+    let keep = OoxmlEditRequest::fresh_document(OoxmlKind::Docx, fixed_now, false, false).unwrap();
+    assert!(keep.remove_unreferenced_parts);
+    let out = rewrite_and_verify(&orig, &keep);
+    let (_, parts) = read_all_zip_parts(&out);
+    let doc_xml = std::str::from_utf8(&parts["word/document.xml"]).unwrap();
+    assert!(doc_xml.contains("Alex Mercer"));
+    assert!(doc_xml.contains("w:delText"));
+
+    let strict = OoxmlEditRequest::fresh_document(OoxmlKind::Docx, fixed_now, false, true).unwrap();
+    let err =
+        rewrite_ooxml_stream(Cursor::new(&orig), Cursor::new(Vec::new()), &strict).unwrap_err();
+    assert!(
+        matches!(err, AppError::TrackedChangesPresent { .. }),
+        "{err:?}"
+    );
+}
+
+#[test]
 fn fresh_document_preset_truncates_word_to_minute_and_preserves_excel_seconds() {
     let fixed_now = UNIX_EPOCH + Duration::from_secs(1_764_620_077); // 2025-12-01T20:14:37Z
 
@@ -1737,6 +1760,20 @@ fn unused_parts_hyperlink_base_and_labelled_custom_properties_are_reported_and_h
     assert!(!String::from_utf8_lossy(&parts["docProps/app.xml"]).contains("HyperlinkBase"));
     assert_no_removable_findings(&inspect_bytes(&out));
 
+    // Fresh Document removes the files the document does not use too, and leaves the rest of
+    // app.xml (here its hyperlink base) as it is.
+    let fixed_now = UNIX_EPOCH + Duration::from_secs(1_764_620_077);
+    let fresh = OoxmlEditRequest::fresh_document(OoxmlKind::Docx, fixed_now, false, false).unwrap();
+    let out = rewrite_and_verify(&raw, &fresh);
+    let (names, parts) = read_all_zip_parts(&out);
+    assert!(!names.contains(&"docProps/custom.xml".to_owned()));
+    assert!(!names.contains(&"[trash]/0001.dat".to_owned()));
+    assert!(!String::from_utf8_lossy(&parts["[Content_Types].xml"]).contains("custom.xml"));
+    assert!(String::from_utf8_lossy(&parts["docProps/app.xml"]).contains("HyperlinkBase"));
+    let after = inspect_bytes(&out);
+    assert!(find_finding(&after, "ooxml_unreferenced_parts").is_none());
+    assert!(find_finding(&after, "ooxml_hyperlink_base").is_some());
+
     // A custom.xml that also holds a sensitivity label is kept, and its other properties are
     // reported as kept rather than silently hidden behind the label finding.
     let root_rels = rels_xml(&format!(
@@ -1858,8 +1895,7 @@ fn core_and_app_parts_left_without_a_relationship_are_replaced_not_duplicated() 
     assert!(find_finding(&after, "ooxml_unreferenced_parts").is_none());
     assert_no_removable_findings(&after);
 
-    // Fresh Document does not remove unused files, so the new parts meet the old entries
-    // directly; they are replaced the same way.
+    // Fresh Document removes the unused files too, then writes its new parts the same way.
     let fixed_now = UNIX_EPOCH + Duration::from_secs(1_764_620_077);
     let fresh = OoxmlEditRequest::fresh_document(OoxmlKind::Docx, fixed_now, false, false).unwrap();
     let out = rewrite_and_verify(&raw, &fresh);

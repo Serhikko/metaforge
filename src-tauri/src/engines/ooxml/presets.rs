@@ -105,6 +105,8 @@ impl OoxmlEditRequest {
     /// - Optionally clears `dc:creator` / `cp:lastModifiedBy` if `clear_authors` is true.
     /// - Normalises ZIP entries as Office stores them; leaves comments/content untouched;
     ///   optionally removes `rsids`/`docIds` if `remove_rsids_and_doc_ids` is true.
+    /// - Removes files the document does not use, as Corporate Clean does (decided by the project
+    ///   owner on 2026-12-07: Office never shows them, but they can hold old pictures or data).
     pub fn fresh_document(
         kind: OoxmlKind,
         now: SystemTime,
@@ -138,6 +140,7 @@ impl OoxmlEditRequest {
             modified: FieldEdit::Set { value: formatted },
             last_printed: FieldEdit::Clear,
             remove_rsids_and_doc_ids,
+            remove_unreferenced_parts: true,
             normalise_zip_timestamps_1980: true,
             ..Self::default()
         })

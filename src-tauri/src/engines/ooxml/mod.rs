@@ -549,12 +549,14 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         .iter()
         .filter(|p| !remove_lower.contains(&p.to_ascii_lowercase()))
         .collect();
+    // Removing files nothing refers to leaves the kept parts, and so their tracked changes, alone:
+    // on its own it does not make the request a clean that tracked changes would contradict, so
+    // Fresh Document (which removes them since 2026-12-07) blocks only with its rsid option.
     let is_privacy_clean = request.remove_comments_and_authors
         || request.remove_rsids_and_doc_ids
         || request.remove_custom_properties
         || request.remove_thumbnail
-        || request.remove_sharepoint_custom_xml
-        || request.remove_unreferenced_parts;
+        || request.remove_sharepoint_custom_xml;
     if is_docx && is_privacy_clean && !request.anonymise_tracked_changes_override {
         let mut tracked_count = 0usize;
         let mut deleted_text_count = 0usize;
