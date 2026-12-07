@@ -2,7 +2,8 @@
 //!
 //! Every picture and video here is synthetic and made by the test itself: JPEG, PNG, GIF, TIFF and WebP
 //! pictures with the `image` crate, Photoshop files, MP4 and QuickTime videos and a WAV file box by box,
-//! and their metadata written by running the bundled ExifTool directly (not through MetaForge). All
+//! and their metadata written by running the bundled ExifTool directly (not through MetaForge), but for
+//! one EXIF block with a camera maker's note, written byte by byte. All
 //! names, places and values are fictional. The tests need ExifTool installed by
 //! `scripts/fetch-exiftool.ps1`: they are skipped without it locally and fail without it in CI.
 
@@ -954,6 +955,112 @@ fn strip_can_also_remove_the_colour_profile() {
     assert_eq!(planted_left(&after), Vec::<String>::new());
     assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
     assert!(outcome.warnings[0].contains("colour profile was removed"));
+    scratch.assert_nothing_left_behind(&[&scratch.docs()]);
+}
+
+/// One 12-byte entry of a little-endian TIFF directory.
+fn ifd_entry(tag: u16, kind: u16, count: u32, value: [u8; 4]) -> Vec<u8> {
+    let mut entry = Vec::with_capacity(12);
+    entry.extend(tag.to_le_bytes());
+    entry.extend(kind.to_le_bytes());
+    entry.extend(count.to_le_bytes());
+    entry.extend(value);
+    entry
+}
+
+/// A JPEG whose EXIF block, written byte by byte, says the camera is a Panasonic and the picture upright,
+/// and holds a Panasonic maker note of one entry (the camera's `Rotation`, 0x0030), which ExifTool 13.64
+/// reads but cannot rebuild.
+fn panasonic_jpeg() -> Vec<u8> {
+    const ASCII: u16 = 2;
+    const SHORT: u16 = 3;
+    const LONG: u16 = 4;
+    const UNDEFINED: u16 = 7;
+    let make = b"Panasonic\0";
+    let mut note = b"Panasonic\0\0\0".to_vec();
+    note.extend(1u16.to_le_bytes());
+    note.extend(ifd_entry(0x0030, SHORT, 1, [1, 0, 0, 0]));
+    note.extend(0u32.to_le_bytes());
+    let make_at: u32 = 8 + 2 + 3 * 12 + 4;
+    let exif_at = make_at + make.len() as u32;
+    let note_at = exif_at + 2 + 12 + 4;
+    let mut tiff = b"II*\0".to_vec();
+    tiff.extend(8u32.to_le_bytes());
+    tiff.extend(3u16.to_le_bytes());
+    tiff.extend(ifd_entry(
+        0x010F,
+        ASCII,
+        make.len() as u32,
+        make_at.to_le_bytes(),
+    ));
+    tiff.extend(ifd_entry(0x0112, SHORT, 1, [1, 0, 0, 0]));
+    tiff.extend(ifd_entry(0x8769, LONG, 1, exif_at.to_le_bytes()));
+    tiff.extend(0u32.to_le_bytes());
+    tiff.extend(make);
+    tiff.extend(1u16.to_le_bytes());
+    tiff.extend(ifd_entry(
+        0x927C,
+        UNDEFINED,
+        note.len() as u32,
+        note_at.to_le_bytes(),
+    ));
+    tiff.extend(0u32.to_le_bytes());
+    tiff.extend(note);
+    let jpeg = encode(ImageFormat::Jpeg);
+    let mut file = jpeg[..2].to_vec();
+    file.extend([0xFF, 0xE1]);
+    file.extend(u16::try_from(2 + 6 + tiff.len()).unwrap().to_be_bytes());
+    file.extend(b"Exif\0\0");
+    file.extend(tiff);
+    file.extend(&jpeg[2..]);
+    file
+}
+
+#[test]
+fn maker_notes_a_strip_removes_give_no_note() {
+    let Some(scratch) = Scratch::new("strip-maker-notes") else {
+        return;
+    };
+    let path = scratch.write("lumix.jpg", &panasonic_jpeg());
+    let planted = scratch.tags(&path);
+    assert_eq!(
+        planted.get("Panasonic:Rotation"),
+        Some(&Value::from(1)),
+        "{planted:#?}"
+    );
+    // ExifTool reads the original's maker notes whenever tags are copied from it, as a Strip copies the
+    // orientation and colour tags back, and warns that it cannot rebuild these.
+    let direct = scratch.exiftool(&[
+        OsStr::new("-o"),
+        OsStr::new("direct.jpg"),
+        OsStr::new("-all="),
+        OsStr::new("-tagsfromfile"),
+        OsStr::new("@"),
+        OsStr::new("-EXIF:Orientation"),
+        path.as_os_str(),
+    ]);
+    assert!(
+        String::from_utf8_lossy(&direct.stderr).contains("Error rebuilding maker notes"),
+        "{direct:?}"
+    );
+    fs::remove_file(scratch.docs().join("direct.jpg")).unwrap();
+
+    let before = fs::read(&path).unwrap();
+    let id = scratch.add(&path);
+    let outcome = saved(scratch.strip(id));
+    // The copy has no maker notes, so the warning says nothing about it.
+    assert_eq!(outcome.warnings, Vec::<String>::new());
+    let after = scratch.tags(&outcome.output_path);
+    assert!(
+        after
+            .keys()
+            .all(|key| !key.starts_with("Panasonic:") && !key.ends_with(":Make")),
+        "{after:#?}"
+    );
+    assert_eq!(after.get("IFD0:Orientation"), Some(&Value::from(1)));
+    let copy = fs::read(&outcome.output_path).unwrap();
+    assert_eq!(pixels(&copy), pixels(&before));
+    assert_eq!(fs::read(&path).unwrap(), before);
     scratch.assert_nothing_left_behind(&[&scratch.docs()]);
 }
 

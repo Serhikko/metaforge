@@ -482,8 +482,12 @@ fn strip_private(job: &Job, request: &MediaStripRequest) -> Result<Checked, AppE
     args.push("-XMPToolkit=");
     let (output, mut notes) = write(job, &args, &[])?;
     // ExifTool warns that it deleted the colour profile even when it copies the profile back; whether it
-    // is still there is checked below, and the note for its removal is MetaForge's own.
-    notes.retain(|note| !note.contains("ICC_Profile deleted"));
+    // is still there is checked below, and the note for its removal is MetaForge's own. It also reads the
+    // original's maker notes whenever it copies tags from it, and warns when it cannot rebuild them: the
+    // copy has none.
+    notes.retain(|note| {
+        !note.contains("ICC_Profile deleted") && !note.contains("Error rebuilding maker notes")
+    });
 
     let (before, after) = read_pair(job, &output, &file_type, video)?;
     check_same_data(job, &output, &before, &after, &file_type, video)?;
