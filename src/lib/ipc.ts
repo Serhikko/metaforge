@@ -8,6 +8,9 @@ import type {
   FileCheckStatus,
   FileId,
   FileSummary,
+  MediaEditRequest,
+  MediaReport,
+  MediaStripRequest,
   NamedStream,
   PdfEditRequest,
   PdfReport,
@@ -34,6 +37,17 @@ export const ipc = {
   /** null when the user cancelled the Save As dialog. */
   editPdf: (id: FileId, request: PdfEditRequest, save: SaveChoice, allowCloudRecall: boolean) =>
     invoke<SaveResult | null>("edit_pdf", { id, request, save, allowCloudRecall }),
+  /** deepScan also reads embedded and timed metadata, which takes longer on a long video. */
+  inspectMedia: (id: FileId, allowCloudRecall: boolean, deepScan: boolean) =>
+    invoke<MediaReport>("inspect_media", { id, allowCloudRecall, deepScan }),
+  /** null when the user cancelled the Save As dialog. */
+  stripMedia: (id: FileId, request: MediaStripRequest, save: SaveChoice, allowCloudRecall: boolean) =>
+    invoke<SaveResult | null>("strip_media", { id, request, save, allowCloudRecall }),
+  /** null when the user cancelled the Save As dialog. */
+  editMedia: (id: FileId, request: MediaEditRequest, save: SaveChoice, allowCloudRecall: boolean) =>
+    invoke<SaveResult | null>("edit_media", { id, request, save, allowCloudRecall }),
+  /** Asks the media save that is running to stop; it then rejects with code "save_cancelled". */
+  cancelMediaSave: () => invoke<null>("cancel_media_save"),
 };
 
 // Event names emitted by Rust (src-tauri/src/events.rs).

@@ -1,8 +1,13 @@
-//! Bundled ExifTool: launcher (sidecar.rs) and the startup probe (probe.rs).
-//! The persistent reader, one-shot writers and the tag catalogue arrive in M5 (ADR-012).
+//! Bundled ExifTool (ADR-007, ADR-012): the launcher (sidecar.rs), the startup probe (probe.rs), the
+//! persistent reader (reader.rs), its JSON (tags.rs), the fields a person can change (catalog.rs) and what
+//! MetaForge does with each kind of file (capability.rs). The media engine (`engines::media`) uses them.
 
+pub mod capability;
+pub mod catalog;
 mod probe;
+pub mod reader;
 pub mod sidecar;
+pub mod tags;
 
 use std::path::Path;
 #[cfg(test)]
@@ -28,9 +33,16 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum ExifToolStatus {
     Checking,
-    Ready { version: String },
+    Ready {
+        version: String,
+        /// Something about this computer that can change how ExifTool runs.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+    },
     Missing,
-    Failed { reason: String },
+    Failed {
+        reason: String,
+    },
 }
 
 pub struct ExifToolService {
@@ -96,7 +108,13 @@ fn probe(app: &AppHandle) -> ExifToolStatus {
         };
     };
     match launch_spec(&program, &data_dir.join("sidecar")) {
-        Ok(spec) => probe::probe_version(&spec, PROBE_TIMEOUT),
+        Ok(spec) => match probe::probe_version(&spec, PROBE_TIMEOUT) {
+            ExifToolStatus::Ready { version, .. } => ExifToolStatus::Ready {
+                version,
+                warning: probe::perl_settings_warning(&platform::perl_registry_settings()),
+            },
+            other => other,
+        },
         Err(reason) => ExifToolStatus::Failed { reason },
     }
 }

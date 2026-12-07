@@ -43,12 +43,37 @@ pub fn probe_version(spec: &SidecarSpec, timeout: Duration) -> ExifToolStatus {
             },
         },
         Some(_) => match parse_version(&stdout) {
-            Some(version) => ExifToolStatus::Ready { version },
+            Some(version) => ExifToolStatus::Ready {
+                version,
+                warning: None,
+            },
             None => ExifToolStatus::Failed {
                 reason: "ExifTool gave an unexpected answer to the version check.".to_owned(),
             },
         },
     }
+}
+
+/// A warning for the status when the registry holds Perl settings that reach the bundled Perl whatever
+/// MetaForge sets in its environment (see sidecar.rs), naming them; `None` when there are none.
+pub fn perl_settings_warning(settings: &[String]) -> Option<String> {
+    if settings.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = settings
+        .iter()
+        .take(8)
+        .map(|name| name.chars().filter(|c| !c.is_control()).take(80).collect())
+        .collect();
+    let more = settings.len().saturating_sub(names.len());
+    let mut list = names.join(", ");
+    if more > 0 {
+        list.push_str(&format!(" and {more} more"));
+    }
+    Some(format!(
+        "The Windows registry holds Perl settings ({list}) that reach the Perl inside the bundled ExifTool, \
+         and MetaForge cannot block them. If you did not set them up for a Perl installation, remove them."
+    ))
 }
 
 fn first_line(text: &str) -> String {
@@ -124,7 +149,7 @@ mod tests {
         let leftovers = std::fs::read_dir(&work_dir).unwrap().count();
         let _ = std::fs::remove_dir_all(&scratch);
         match status {
-            ExifToolStatus::Ready { version } => {
+            ExifToolStatus::Ready { version, .. } => {
                 assert!(version.starts_with("13."), "unexpected version {version}")
             }
             other => panic!("probe failed: {other:?}"),

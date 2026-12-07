@@ -134,6 +134,22 @@ pub enum AppError {
     /// A bundled tool is in place but cannot be used on this computer; the text says why.
     #[error("{0}")]
     ToolCannotRun(String),
+    #[error(
+        "MetaForge's media component (ExifTool) is missing or could not be started. Reinstalling MetaForge should fix this."
+    )]
+    MediaToolUnavailable,
+    /// ExifTool failed on a file; the text says how, in a few words MetaForge wrote or ExifTool's own
+    /// message reduced to plain characters.
+    #[error(
+        "ExifTool could not process this file ({0}). Nothing was saved; your original file was not modified."
+    )]
+    MediaToolFailed(String),
+    #[error(
+        "This file holds more metadata than MetaForge can read (over 64 MB of it), so it was not opened."
+    )]
+    MediaTooMuchMetadata,
+    #[error("The save was cancelled. Your original file was not modified.")]
+    SaveCancelled,
     #[error("Something went wrong inside MetaForge. Please report this.")]
     Internal,
 }
@@ -179,6 +195,10 @@ impl AppError {
             Self::PdfTooLarge => "pdf_too_large",
             Self::CheckLimitReached => "check_limit_reached",
             Self::ToolCannotRun(_) => "tool_cannot_run",
+            Self::MediaToolUnavailable => "media_tool_unavailable",
+            Self::MediaToolFailed(_) => "media_tool_failed",
+            Self::MediaTooMuchMetadata => "media_too_much_metadata",
+            Self::SaveCancelled => "save_cancelled",
             Self::Internal => "internal",
         }
     }

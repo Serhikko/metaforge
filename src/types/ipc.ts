@@ -1,4 +1,5 @@
-// Mirrors of the Rust IPC DTOs (src-tauri/src/registry.rs, commands.rs, engines/exiftool, engines/pdf).
+// Mirrors of the Rust IPC DTOs (src-tauri/src/registry.rs, commands.rs, engines/exiftool, engines/pdf,
+// engines/media).
 // Keep field names in sync with the serde `rename_all = "camelCase"` attributes on the Rust side.
 
 /** Opaque 128-bit file handle minted by Rust. The frontend never sends file paths. */
@@ -32,7 +33,12 @@ export type FileCheckStatus = "unchanged" | "changed" | "replaced" | "missing";
 
 export type ExifToolStatus =
   | { state: "checking" }
-  | { state: "ready"; version: string }
+  | {
+      state: "ready";
+      version: string;
+      /** Something about this computer that can change how ExifTool runs, as a sentence for the user. */
+      warning?: string;
+    }
   | { state: "missing" }
   | { state: "failed"; reason: string };
 
@@ -166,9 +172,112 @@ export interface SaveOutcome {
   warnings: string[];
 }
 
-/** What strip_pdf and edit_pdf return; they return null when the Save As dialog was cancelled. */
+/** What strip_pdf, edit_pdf, strip_media and edit_media return; they return null when the Save As dialog was cancelled. */
 export interface SaveResult {
   outcome: SaveOutcome;
   /** The file's entry as it is now, after a save that replaced the original; null after a copy. */
   file: FileSummary | null;
+}
+
+// Media engine (src-tauri/src/engines/media/mod.rs, report.rs; engines/exiftool/capability.rs, catalog.rs).
+// Every text below comes from the file or from ExifTool and may contain control or bidi characters:
+// render it via visibleText().
+
+export type MediaKind = "image" | "video" | "audio" | "other";
+
+/** What MetaForge can do with one media file (Capability). */
+export interface MediaCapability {
+  kind: MediaKind;
+  /** Change the fields below (images only). */
+  canEdit: boolean;
+  /** Remove metadata: everything an image can lose, or a video's container tags. */
+  canStrip: boolean;
+  /** Why the file can only be inspected, when it can; a sentence for the user. */
+  reason: string | null;
+}
+
+/** What a file reveals, by kind. */
+export type FindingKind =
+  | "location"
+  | "people"
+  | "device"
+  | "makerNotes"
+  | "dates"
+  | "previews"
+  | "descriptions"
+  | "history";
+
+export interface Finding {
+  kind: FindingKind;
+  count: number;
+  /** Descriptions of a few of the tags. */
+  examples: string[];
+}
+
+/** The fields a person can change in an image (MediaField). */
+export type MediaField = "title" | "description" | "creator" | "copyright" | "keywords" | "dateTaken";
+
+/** A field's current value (FieldValue). */
+export interface FieldValue {
+  field: MediaField;
+  /** One value for most fields, any number of keywords; empty when the file has none. */
+  values: string[];
+}
+
+/** One tag, as the read-only table shows it (TagRow). */
+export interface TagRow {
+  /** The kind of metadata (EXIF, XMP, QuickTime...). */
+  group: string;
+  /** Where in the file (IFD0, XMP-dc...). */
+  location: string;
+  /** ExifTool's category (Camera, Location, Time...). */
+  category: string;
+  /** "Main" for the file itself, "Doc1"... for an embedded document or a sample of timed metadata. */
+  document: string;
+  name: string;
+  description: string;
+  value: string;
+  /** The number behind the value, when ExifTool gives one that differs. */
+  number: string | null;
+  /** The value was longer than 2000 characters and is cut there. */
+  valueTruncated: boolean;
+}
+
+/** What a media file carries (MediaReport). */
+export interface MediaReport {
+  /** ExifTool's name for the type ("JPEG", "MP4"...), or "" when it did not recognise the file. */
+  fileType: string;
+  mimeType: string;
+  capability: MediaCapability;
+  findings: Finding[];
+  /** The fields a person can change, with their current values (images that can be edited only). */
+  fields: FieldValue[];
+  tags: TagRow[];
+  /** More than 20,000 tags were read; the rest are not listed. */
+  tagsTruncated: boolean;
+  /** ExifTool's warnings about the file. */
+  warnings: string[];
+  /** Embedded and timed metadata was read. */
+  deepScan: boolean;
+}
+
+/** Strip's options for a media file (MediaStripRequest). */
+export interface MediaStripRequest {
+  /** Also remove an image's colour profile. Without it, colours can look different. */
+  removeColourProfile: boolean;
+}
+
+/**
+ * One change to a field (FieldChange). "setList" is for keywords and gives them exactly these values, in
+ * this order. A date taken looks like "2024:05:31 14:30:00", optionally followed by "Z" or an offset such
+ * as "+02:00".
+ */
+export type FieldChange =
+  | { action: "set"; field: MediaField; value: string }
+  | { action: "setList"; field: MediaField; values: string[] }
+  | { action: "clear"; field: MediaField };
+
+/** An Edit of a media file: each field at most once (MediaEditRequest). */
+export interface MediaEditRequest {
+  changes: FieldChange[];
 }

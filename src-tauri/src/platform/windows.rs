@@ -37,11 +37,15 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectExtendedLimitInformation, SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
-use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, RRF_RT_REG_DWORD, RegCloseKey,
+    RegEnumValueW, RegGetValueW, RegOpenKeyExW,
+};
 use windows_sys::Win32::System::Time::{
     DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation,
     SystemTimeToTzSpecificLocalTimeEx, TIME_ZONE_ID_INVALID, TzSpecificLocalTimeToSystemTimeEx,
@@ -61,6 +65,10 @@ use crate::error::AppError;
 
 /// Process creation flag that stops a console window flashing up when a GUI app starts a console program.
 pub const CREATE_NO_WINDOW: u32 = windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+/// Process creation flag that starts a console program with no console at all, so Windows starts no
+/// console host (conhost.exe) for it either: ExifTool then runs as a single process.
+pub const DETACHED_PROCESS: u32 = windows_sys::Win32::System::Threading::DETACHED_PROCESS;
 
 /// Cap for reading `Zone.Identifier` alternate data streams so a hostile stream cannot exhaust memory.
 const MAX_ZONE_IDENTIFIER_BYTES: u64 = 64 * 1024;
@@ -936,6 +944,55 @@ pub fn controlled_folder_access() -> FolderProtection {
     }
 }
 
+/// The values under `HKCU\SOFTWARE\Perl` and `HKLM\SOFTWARE\Perl` that a Windows Perl reads whatever its
+/// environment: `lib`, `sitelib` and `vendorlib` (folders it loads modules from) and any name starting
+/// with `PERL` (read as the environment variable of that name when the variable is not set). Each is given
+/// as `HKCU\name` or `HKLM\name`; none when the keys are absent.
+pub fn perl_registry_settings() -> Vec<String> {
+    let subkey: Vec<u16> = r"SOFTWARE\Perl".encode_utf16().chain(Some(0)).collect();
+    let mut found = Vec::new();
+    for (root, label) in [(HKEY_CURRENT_USER, "HKCU"), (HKEY_LOCAL_MACHINE, "HKLM")] {
+        let mut key: HKEY = std::ptr::null_mut();
+        // SAFETY: a predefined root key, a NUL-terminated name and a valid out pointer.
+        let status = unsafe { RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) };
+        if status != ERROR_SUCCESS {
+            continue;
+        }
+        // Value names are at most 16,383 characters.
+        let mut name = vec![0u16; 16_384];
+        for index in 0..4096 {
+            let mut length = name.len() as u32;
+            // SAFETY: `key` is open; the name buffer and its length describe each other; the other
+            // pointers may be null.
+            let status = unsafe {
+                RegEnumValueW(
+                    key,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut length,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if status != ERROR_SUCCESS {
+                break;
+            }
+            let value = String::from_utf16_lossy(&name[..length as usize]);
+            let lower = value.to_ascii_lowercase();
+            if matches!(lower.as_str(), "lib" | "sitelib" | "vendorlib")
+                || lower.starts_with("perl")
+            {
+                found.push(format!(r"{label}\{value}"));
+            }
+        }
+        // SAFETY: `key` was opened above and is closed once.
+        unsafe { RegCloseKey(key) };
+    }
+    found
+}
+
 /// Encodes a path for the staging journal without losing any character (UTF-16 little-endian).
 pub fn encode_path(path: &Path) -> Vec<u8> {
     path.as_os_str()
@@ -1161,16 +1218,24 @@ pub struct KillOnCloseJob(OwnedHandle);
 
 impl KillOnCloseJob {
     pub fn new() -> io::Result<Self> {
-        Self::create(None)
+        Self::create(None, false)
     }
 
     /// Like [`Self::new`], and Windows also stops any process in the job from committing more than
     /// `bytes` of memory: an allocation beyond that fails inside the process, which then exits.
     pub fn with_process_memory_limit(bytes: usize) -> io::Result<Self> {
-        Self::create(Some(bytes))
+        Self::create(Some(bytes), false)
     }
 
-    fn create(process_memory_limit: Option<usize>) -> io::Result<Self> {
+    /// A job that holds one process: no process in it can start another, because Windows refuses to create
+    /// a process that would make the job hold two (E12). For ExifTool, which runs Perl inside its own
+    /// process and, started with [`DETACHED_PROCESS`], has no console host either: a file that made it try to
+    /// start a program would fail there. With `process_memory_limit`, as [`Self::with_process_memory_limit`].
+    pub fn single_process(process_memory_limit: Option<usize>) -> io::Result<Self> {
+        Self::create(process_memory_limit, true)
+    }
+
+    fn create(process_memory_limit: Option<usize>, single_process: bool) -> io::Result<Self> {
         // SAFETY: null security attributes and a null name are documented as valid for an anonymous job.
         let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if raw.is_null() {
@@ -1186,6 +1251,10 @@ impl KillOnCloseJob {
             limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
             limits.ProcessMemoryLimit = bytes;
         }
+        if single_process {
+            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            limits.BasicLimitInformation.ActiveProcessLimit = 1;
+        }
         let ok = unsafe {
             SetInformationJobObject(
                 job.as_raw_handle() as HANDLE,
@@ -1200,8 +1269,9 @@ impl KillOnCloseJob {
         Ok(Self(job))
     }
 
-    /// Puts `child` in the job. A process the child started before this call is not covered; M5 confirms
-    /// whether the ExifTool launcher starts one and, if so, switches to creating the child suspended.
+    /// Puts `child` in the job. A process the child started before this call is not covered: ExifTool
+    /// starts none (its process tree was checked in M5), and it reads no file before it is given one, which
+    /// happens after this call.
     pub fn assign(&self, child: &Child) -> io::Result<()> {
         // SAFETY: both handles are valid and owned for the duration of the call.
         let ok = unsafe {

@@ -11,6 +11,10 @@ const COMMANDS: &[&str] = &[
     "strip_pdf",
     "edit_pdf",
     "list_other_streams",
+    "inspect_media",
+    "strip_media",
+    "edit_media",
+    "cancel_media_save",
 ];
 
 fn main() {

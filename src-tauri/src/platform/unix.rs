@@ -222,6 +222,11 @@ pub fn ascii_path(path: &Path) -> Option<PathBuf> {
     Some(path.to_path_buf())
 }
 
+/// Only Windows Perl reads settings from the registry.
+pub fn perl_registry_settings() -> Vec<String> {
+    Vec::new()
+}
+
 /// No job objects on Unix; v1.1 will use a process group instead.
 pub struct KillOnCloseJob;
 
@@ -231,6 +236,10 @@ impl KillOnCloseJob {
     }
 
     pub fn with_process_memory_limit(_bytes: usize) -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    pub fn single_process(_process_memory_limit: Option<usize>) -> io::Result<Self> {
         Ok(Self)
     }
 

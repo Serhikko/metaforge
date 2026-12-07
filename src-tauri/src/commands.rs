@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use tauri::{State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 
+use crate::engines::exiftool::catalog::MediaEditRequest;
 use crate::engines::exiftool::{ExifToolService, ExifToolStatus};
+use crate::engines::media::{self, MediaReport, MediaService, MediaStripRequest};
 use crate::engines::pdf::service::PdfService;
 use crate::engines::pdf::{self, PdfEditRequest, PdfReport, PdfStripRequest};
 use crate::error::{AppError, guard};
@@ -34,6 +36,10 @@ pub const COMMAND_NAMES: &[&str] = &[
     "strip_pdf",
     "edit_pdf",
     "list_other_streams",
+    "inspect_media",
+    "strip_media",
+    "edit_media",
+    "cancel_media_save",
 ];
 
 /// Added to the entry of a file a save replaced when MetaForge could not read it back afterwards.
@@ -171,8 +177,14 @@ pub async fn strip_pdf(
     let service = Arc::clone(&service);
     run_blocking(move || {
         let id = FileId::parse(&id)?;
-        refuse_early(&service, &registry, id, save, allow_cloud_recall)?;
-        let Some(mode) = save_mode(&window, &registry, id, save)? else {
+        refuse_early(
+            service.check_can_save(),
+            &registry,
+            id,
+            save,
+            allow_cloud_recall,
+        )?;
+        let Some(mode) = save_mode(&window, &registry, id, save, SaveKind::Pdf)? else {
             return Ok(None);
         };
         let in_place = matches!(mode, SaveMode::OverwriteInPlace { .. });
@@ -211,8 +223,14 @@ pub async fn edit_pdf(
     let service = Arc::clone(&service);
     run_blocking(move || {
         let id = FileId::parse(&id)?;
-        refuse_early(&service, &registry, id, save, allow_cloud_recall)?;
-        let Some(mode) = save_mode(&window, &registry, id, save)? else {
+        refuse_early(
+            service.check_can_save(),
+            &registry,
+            id,
+            save,
+            allow_cloud_recall,
+        )?;
+        let Some(mode) = save_mode(&window, &registry, id, save, SaveKind::Pdf)? else {
             return Ok(None);
         };
         let in_place = matches!(mode, SaveMode::OverwriteInPlace { .. });
@@ -230,6 +248,129 @@ pub async fn edit_pdf(
         finish_save(&registry, id, in_place, saved).map(Some)
     })
     .await
+}
+
+/// Reads what an image or video carries (PLAN §5.3). A file stored online only is read, which makes its
+/// sync program download it, only when `allow_cloud_recall` is `true` (the user confirmed that).
+/// `deep_scan` also reads embedded and timed metadata, which takes longer on a long video.
+#[tauri::command]
+pub async fn inspect_media(
+    id: String,
+    allow_cloud_recall: bool,
+    deep_scan: bool,
+    registry: State<'_, Arc<FileRegistry>>,
+    service: State<'_, Arc<MediaService>>,
+) -> Result<MediaReport, AppError> {
+    let registry = Arc::clone(&registry);
+    let service = Arc::clone(&service);
+    run_blocking(move || {
+        let id = FileId::parse(&id)?;
+        media::inspect_media(&service, &registry, id, allow_cloud_recall, deep_scan)
+    })
+    .await
+}
+
+/// Strip (PLAN §5.3): saves the image without the metadata ExifTool can remove, keeping how it is shown,
+/// or the video without its container tags and with its header dates set to zero. `None` when the user
+/// cancelled the Save As dialog.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn strip_media(
+    window: WebviewWindow,
+    id: String,
+    request: MediaStripRequest,
+    save: SaveChoice,
+    allow_cloud_recall: bool,
+    registry: State<'_, Arc<FileRegistry>>,
+    journal: State<'_, Arc<StagingJournal>>,
+    service: State<'_, Arc<MediaService>>,
+) -> Result<Option<SaveResult>, AppError> {
+    let registry = Arc::clone(&registry);
+    let journal = Arc::clone(&journal);
+    let service = Arc::clone(&service);
+    run_blocking(move || {
+        let id = FileId::parse(&id)?;
+        refuse_early(
+            service.check_can_save(),
+            &registry,
+            id,
+            save,
+            allow_cloud_recall,
+        )?;
+        let Some(mode) = save_mode(&window, &registry, id, save, SaveKind::Media)? else {
+            return Ok(None);
+        };
+        let in_place = matches!(mode, SaveMode::OverwriteInPlace { .. });
+        let (_turn, cancel) = service.job();
+        let saved = media::save_media_strip(
+            &service,
+            &journal,
+            &registry,
+            id,
+            &request,
+            mode,
+            TargetOsTimestamps::default(),
+            allow_cloud_recall,
+            cancel,
+        );
+        finish_save(&registry, id, in_place, saved).map(Some)
+    })
+    .await
+}
+
+/// Edit (PLAN §5.3): saves the image with the requested fields written. `None` when the user cancelled
+/// the Save As dialog.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn edit_media(
+    window: WebviewWindow,
+    id: String,
+    request: MediaEditRequest,
+    save: SaveChoice,
+    allow_cloud_recall: bool,
+    registry: State<'_, Arc<FileRegistry>>,
+    journal: State<'_, Arc<StagingJournal>>,
+    service: State<'_, Arc<MediaService>>,
+) -> Result<Option<SaveResult>, AppError> {
+    let registry = Arc::clone(&registry);
+    let journal = Arc::clone(&journal);
+    let service = Arc::clone(&service);
+    run_blocking(move || {
+        let id = FileId::parse(&id)?;
+        refuse_early(
+            service.check_can_save(),
+            &registry,
+            id,
+            save,
+            allow_cloud_recall,
+        )?;
+        let Some(mode) = save_mode(&window, &registry, id, save, SaveKind::Media)? else {
+            return Ok(None);
+        };
+        let in_place = matches!(mode, SaveMode::OverwriteInPlace { .. });
+        let (_turn, cancel) = service.job();
+        let saved = media::save_media_edit(
+            &service,
+            &journal,
+            &registry,
+            id,
+            &request,
+            mode,
+            TargetOsTimestamps::default(),
+            allow_cloud_recall,
+            cancel,
+        );
+        finish_save(&registry, id, in_place, saved).map(Some)
+    })
+    .await
+}
+
+/// Asks the media save that is running, if any, to stop. It then ends with [`AppError::SaveCancelled`] and
+/// leaves the original as it was, unless it had already reached the replace itself, which completes.
+#[tauri::command]
+pub async fn cancel_media_save(service: State<'_, Arc<MediaService>>) -> Result<(), AppError> {
+    service.cancel();
+    Ok(())
 }
 
 /// Where a save goes, as the frontend asks for it (ADR-004). It never sends a path (ADR-009): for Save As,
@@ -265,6 +406,43 @@ pub struct SaveResult {
     pub file: Option<FileSummary>,
 }
 
+/// Which engine a save belongs to, for the Save As dialog's title and file type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveKind {
+    Pdf,
+    Media,
+}
+
+impl SaveKind {
+    fn dialog_title(self) -> &'static str {
+        match self {
+            Self::Pdf => "Save the changed PDF as",
+            Self::Media => "Save the changed file as",
+        }
+    }
+
+    /// The Save As dialog's file type: a PDF, or a media file of the original's own type (named by its
+    /// extension, when that is plain letters and digits).
+    fn dialog_filter(self, original: &std::path::Path) -> Option<(String, String)> {
+        match self {
+            Self::Pdf => Some(("PDF document".to_owned(), "pdf".to_owned())),
+            Self::Media => original
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .filter(|extension| {
+                    (1..=8).contains(&extension.len())
+                        && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+                .map(|extension| {
+                    (
+                        format!("{} file", extension.to_ascii_uppercase()),
+                        extension.to_owned(),
+                    )
+                }),
+        }
+    }
+}
+
 /// The save mode for `choice`; `None` when the user cancels the Save As dialog, which opens in the
 /// original's folder and suggests the name a copy would get.
 fn save_mode(
@@ -272,6 +450,7 @@ fn save_mode(
     registry: &FileRegistry,
     id: FileId,
     choice: SaveChoice,
+    kind: SaveKind,
 ) -> Result<Option<SaveMode>, AppError> {
     let mode = match choice {
         SaveChoice::Copy => SaveMode::Copy {
@@ -292,8 +471,10 @@ fn save_mode(
                 .dialog()
                 .file()
                 .set_parent(window)
-                .set_title("Save the changed PDF as")
-                .add_filter("PDF document", &["pdf"]);
+                .set_title(kind.dialog_title());
+            if let Some((name, extension)) = kind.dialog_filter(&original) {
+                dialog = dialog.add_filter(name, &[extension.as_str()]);
+            }
             if let Some(folder) = original.parent() {
                 dialog = dialog.set_directory(folder);
             }
@@ -331,12 +512,12 @@ fn save_as_mode(
 }
 
 /// Refuses at once what would refuse the save later anyway, whatever its destination: no tools to save
-/// with; a file that changed, or that is online-only while its download was not allowed; an overwrite that
-/// is not confirmed, or that would replace a read-only original the user did not allow. This runs before
-/// the Save As dialog asks the user anything and before the job waits for its turn. The save checks all of
-/// it again where it acts (ADR-009).
+/// with (`can_save`, the engine's own check); a file that changed, or that is online-only while its
+/// download was not allowed; an overwrite that is not confirmed, or that would replace a read-only original
+/// the user did not allow. This runs before the Save As dialog asks the user anything and before the job
+/// waits for its turn. The save checks all of it again where it acts (ADR-009).
 fn refuse_early(
-    service: &PdfService,
+    can_save: Result<(), AppError>,
     registry: &FileRegistry,
     id: FileId,
     save: SaveChoice,
@@ -349,7 +530,7 @@ fn refuse_early(
     {
         return Err(AppError::OverwriteNotConfirmed);
     }
-    service.check_can_save()?;
+    can_save?;
     let attributes = registry.check_before_open(id, allow_cloud_recall)?;
     if let SaveChoice::Overwrite {
         allow_readonly: false,
@@ -442,6 +623,71 @@ mod tests {
         )
         .unwrap();
         assert!(request.anonymise_comment_authors && request.allow_breaking_signature);
+    }
+
+    #[test]
+    fn media_requests_come_as_the_frontend_sends_them() {
+        use crate::engines::exiftool::catalog::{FieldChange, MediaField};
+
+        let strip: MediaStripRequest = serde_json::from_str("{}").unwrap();
+        assert!(!strip.remove_colour_profile);
+        let strip: MediaStripRequest =
+            serde_json::from_str(r#"{"removeColourProfile":true}"#).unwrap();
+        assert!(strip.remove_colour_profile);
+        assert!(
+            serde_json::from_str::<MediaStripRequest>(r#"{"removeColorProfile":true}"#).is_err()
+        );
+
+        let edit: MediaEditRequest = serde_json::from_str(
+            r#"{"changes":[{"action":"set","field":"title","value":"Holiday"},
+                {"action":"setList","field":"keywords","values":["a","b"]},
+                {"action":"clear","field":"dateTaken"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            edit.changes,
+            [
+                FieldChange::Set {
+                    field: MediaField::Title,
+                    value: "Holiday".to_owned()
+                },
+                FieldChange::SetList {
+                    field: MediaField::Keywords,
+                    values: vec!["a".to_owned(), "b".to_owned()]
+                },
+                FieldChange::Clear {
+                    field: MediaField::DateTaken
+                },
+            ]
+        );
+        // No tag names: only the fields MetaForge offers.
+        assert!(
+            serde_json::from_str::<MediaEditRequest>(
+                r#"{"changes":[{"action":"set","field":"EXIF:Make","value":"x"}]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<MediaEditRequest>(
+                r#"{"changes":[{"action":"set","field":"title","value":"x","tag":"Make"}]}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_save_as_dialog_offers_the_original_type() {
+        let filter = |kind: SaveKind, path: &str| kind.dialog_filter(std::path::Path::new(path));
+        assert_eq!(
+            filter(SaveKind::Pdf, "D:/a/report.pdf"),
+            Some(("PDF document".to_owned(), "pdf".to_owned()))
+        );
+        assert_eq!(
+            filter(SaveKind::Media, "D:/a/photo.jpeg"),
+            Some(("JPEG file".to_owned(), "jpeg".to_owned()))
+        );
+        assert_eq!(filter(SaveKind::Media, "D:/a/photo"), None);
+        assert_eq!(filter(SaveKind::Media, "D:/a/photo.j;pg"), None);
     }
 
     #[test]
@@ -586,7 +832,7 @@ mod tests {
         let service = PdfService::new(stand_in("qpdf.exe"), stand_in("exiftool.exe"), &sidecar);
         let without_tools = PdfService::new(None, None, &sidecar);
         let early = |service: &PdfService, id: FileId, save: SaveChoice| {
-            refuse_early(service, &scratch.registry, id, save, false)
+            refuse_early(service.check_can_save(), &scratch.registry, id, save, false)
         };
         let every_choice = [
             SaveChoice::Copy,

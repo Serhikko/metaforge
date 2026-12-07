@@ -254,7 +254,7 @@ pub fn sweep_private_dirs(dirs: &[&Path]) -> SweepReport {
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if !(is_staging_name(name) || name.ends_with(EXIFTOOL_TMP_SUFFIX)) {
+            if !(is_private_temp_name(name) || name.ends_with(EXIFTOOL_TMP_SUFFIX)) {
                 continue;
             }
             match std::fs::remove_file(entry.path()) {
@@ -334,9 +334,24 @@ impl PrivateTempFile {
     /// Creates a new, empty file in `dir` with `create_new` (never opening an existing file) and returns
     /// it with a handle open for writing.
     pub fn create(dir: &Path, name_hint: &str) -> Result<(Self, File), AppError> {
+        Self::create_with_extension(dir, name_hint, None)
+    }
+
+    /// Like [`Self::create`], with the name ending in `.extension` when that is a plain extension (1 to 8
+    /// ASCII letters and digits; anything else is left out), so a tool that reads the extension as a hint
+    /// to the file's type sees the document's own.
+    pub fn create_with_extension(
+        dir: &Path,
+        name_hint: &str,
+        extension: Option<&str>,
+    ) -> Result<(Self, File), AppError> {
         let stem = sanitize_hint(name_hint);
+        let suffix = extension
+            .filter(|extension| is_plain_extension(extension))
+            .map(|extension| format!(".{}", extension.to_ascii_lowercase()))
+            .unwrap_or_default();
         for _ in 0..16 {
-            let name = format!("{stem}{STAGING_MARKER}{}", random_hex_16()?);
+            let name = format!("{stem}{STAGING_MARKER}{}{suffix}", random_hex_16()?);
             let path = dir.join(&name);
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => return Ok((Self { path, name }, file)),
@@ -514,6 +529,25 @@ pub fn check_free_space(dir: &Path, estimated_bytes: u64) -> Result<(), AppError
     }
 }
 
+/// Whether two files hold the same bytes.
+pub fn same_contents(a: &Path, b: &Path) -> io::Result<bool> {
+    let (mut a, mut b) = (File::open(a)?, File::open(b)?);
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut left, mut right) = (vec![0u8; 1024 * 1024], vec![0u8; 1024 * 1024]);
+    loop {
+        let read = a.read(&mut left)?;
+        if read == 0 {
+            return Ok(b.read(&mut right[..1])? == 0);
+        }
+        b.read_exact(&mut right[..read])?;
+        if left[..read] != right[..read] {
+            return Ok(false);
+        }
+    }
+}
+
 /// Short, path-free description of an I/O failure for a user-facing message.
 pub fn describe_io_error(error: &io::Error) -> String {
     match error.raw_os_error() {
@@ -572,6 +606,21 @@ pub(crate) fn decide_denied(
     } else {
         AppError::AccessDenied
     }
+}
+
+/// A name [`PrivateTempFile`] generates: a staging name, which may end in a document's extension
+/// ([`PrivateTempFile::create_with_extension`]). Only for MetaForge's private folders: beside a user's
+/// documents only the exact staging name counts ([`is_staging_name`]).
+pub fn is_private_temp_name(name: &str) -> bool {
+    is_staging_name(name)
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(stem, extension)| is_plain_extension(extension) && is_staging_name(stem))
+}
+
+/// 1 to 8 ASCII letters and digits.
+fn is_plain_extension(extension: &str) -> bool {
+    (1..=8).contains(&extension.len()) && extension.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 fn sanitize_hint(hint: &str) -> String {
@@ -661,6 +710,42 @@ mod tests {
         ] {
             assert!(!is_staging_name(not_ours), "{not_ours}");
         }
+    }
+
+    #[test]
+    fn private_temp_names_may_end_in_an_extension() {
+        for ours in [
+            "report.metaforge.tmp.0123456789abcdef",
+            "media-input.metaforge.tmp.0123456789abcdef.jpg",
+            "media-input.metaforge.tmp.0123456789abcdef.jpeg2000",
+        ] {
+            assert!(is_private_temp_name(ours), "{ours}");
+        }
+        for not_ours in [
+            "media-input.metaforge.tmp.0123456789abcdef.",
+            "media-input.metaforge.tmp.0123456789abcdef.jpeg20000",
+            "media-input.metaforge.tmp.0123456789abcdef.j-g",
+            "media-input.metaforge.tmp.0123456789abcdef.tar.gz",
+            "media-input.metaforge.tmp.0123456789abcde.jpg",
+            "photo.jpg",
+        ] {
+            assert!(!is_private_temp_name(not_ours), "{not_ours}");
+        }
+        let dir =
+            std::env::temp_dir().join(format!("metaforge-private-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, _) =
+            PrivateTempFile::create_with_extension(&dir, "media-input", Some("JPG")).unwrap();
+        assert!(file.name().ends_with(".jpg"), "{}", file.name());
+        assert!(is_private_temp_name(file.name()));
+        let (plain, _) =
+            PrivateTempFile::create_with_extension(&dir, "x", Some("../evil")).unwrap();
+        assert!(is_staging_name(plain.name()), "{}", plain.name());
+        std::mem::forget(file);
+        std::mem::forget(plain);
+        assert_eq!(sweep_private_dirs(&[dir.as_path()]).deleted, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

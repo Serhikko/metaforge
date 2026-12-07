@@ -19,6 +19,7 @@ mod window;
 use std::sync::Arc;
 
 use engines::exiftool::ExifToolService;
+use engines::media::MediaService;
 use engines::pdf::service::PdfService;
 use registry::FileRegistry;
 use safety::staging::StagingJournal;
@@ -40,6 +41,10 @@ pub fn run() -> tauri::Result<()> {
             commands::strip_pdf,
             commands::edit_pdf,
             commands::list_other_streams,
+            commands::inspect_media,
+            commands::strip_media,
+            commands::edit_media,
+            commands::cancel_media_save,
         ])
         .setup(|app| {
             window::create_main_window(app)?;
@@ -53,11 +58,11 @@ pub fn run() -> tauri::Result<()> {
                 .unwrap_or_else(|_| std::env::temp_dir().join("metaforge"));
             let journal = Arc::new(StagingJournal::open(data_dir.join("staging-journal")));
             app.manage(Arc::clone(&journal));
-            // The private folder the bundled programs work in is swept before the PDF engine can use it,
-            // so the sweep never removes a copy a PDF job of this run is working on; and only when no
-            // other copy of MetaForge is running, so never one of theirs either. This copy then holds
-            // its claim until it exits. It is one local folder, so this is quick; the journal, which can
-            // name files in many folders, is swept in the background.
+            // The private folder the bundled programs work in is swept before the PDF and media engines
+            // can use it, so the sweep never removes a copy a job of this run is working on; and only
+            // when no other copy of MetaForge is running, so never one of theirs either. This copy then
+            // holds its claim until it exits. It is one local folder, so this is quick; the journal,
+            // which can name files in many folders, is swept in the background.
             let sidecar_dir = data_dir.join("sidecar");
             let (claim, _) = safety::staging::claim_private_dirs(
                 &sidecar_dir.join("tmp.lock"),
@@ -66,6 +71,8 @@ pub fn run() -> tauri::Result<()> {
             app.manage(claim);
             let pdf = PdfService::from_app(app.handle(), &sidecar_dir);
             app.manage(Arc::new(pdf));
+            let media = MediaService::from_app(app.handle(), &sidecar_dir);
+            app.manage(Arc::new(media));
             tauri::async_runtime::spawn_blocking(move || {
                 let _ = journal.sweep();
             });

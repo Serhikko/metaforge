@@ -49,7 +49,9 @@ use crate::router::{RouteDecision, route_reader};
 use crate::safety::replace::{
     ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps, commit_staged_file,
 };
-use crate::safety::staging::{PrivateTempFile, StagedFile, StagingJournal, check_free_space};
+use crate::safety::staging::{
+    PrivateTempFile, StagedFile, StagingJournal, check_free_space, same_contents,
+};
 pub use edit::{PdfEditRequest, save_pdf_edit};
 use json::{JsonError, Node, PdfJson, PdfObject, is_reference, update_document};
 pub use qpdf::Qpdf;
@@ -1781,25 +1783,6 @@ fn find_all(file: &mut File, needle: &[u8]) -> io::Result<Vec<u64>> {
         window_start += drop_len as u64;
     }
     Ok(found)
-}
-
-/// Whether two files hold the same bytes.
-fn same_contents(a: &Path, b: &Path) -> io::Result<bool> {
-    let (mut a, mut b) = (File::open(a)?, File::open(b)?);
-    if a.metadata()?.len() != b.metadata()?.len() {
-        return Ok(false);
-    }
-    let (mut left, mut right) = (vec![0u8; 1024 * 1024], vec![0u8; 1024 * 1024]);
-    loop {
-        let read = a.read(&mut left)?;
-        if read == 0 {
-            return Ok(b.read(&mut right[..1])? == 0);
-        }
-        b.read_exact(&mut right[..read])?;
-        if left[..read] != right[..read] {
-            return Ok(false);
-        }
-    }
 }
 
 #[cfg(test)]
