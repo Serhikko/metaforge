@@ -47,6 +47,7 @@ Status values: `LOCKED` (confirmed by the project owner / Round 3 consensus) · 
 ## ADR-009: IPC Contract — Opaque `FileId`s & Capability-Gated Commands
 - **Status:** `LOCKED` (Round 3 consensus, 2026-12-02)
 - **Decision:** File paths never cross JS → Rust IPC. Rust ingests paths strictly from native `WindowEvent::DragDrop` and Rust-invoked dialog calls (`pick_files`/`save_file`), minting random 128-bit `FileId`s bound to `{ path, volume_serial, file_index, size, mtime }` and re-verifying file identity before every read/write. Register every app command via `tauri_build::AppManifest::commands`, allow explicitly in a single-window capability file (no `fs`, `shell`, `opener`, `http` plugins; `withGlobalTauri: false`; `incognito: true`; `on_navigation` app-origin guard) (`T4`, `W1`, `W8`).
+- **Note (M6, 2026-12-07):** tauri-runtime-wry 2.13 lets through any navigation whose URL `url::Url` cannot parse (`http://xn--a/` left the app), so the `on_navigation` guard never sees it. A second native `NavigationStarting` handler (`webview_guard.rs`), added after wry's, refuses those too and never clears a refusal; `scripts/check-webview.ps1` checks it on the release build (`7fe1eb7`).
 
 ## ADR-010: Windows In-Place File Replacement & Preservation Policy
 - **Status:** `LOCKED` (Round 3 consensus, 2026-12-02)
@@ -133,6 +134,12 @@ Status values: `LOCKED` (confirmed by the project owner / Round 3 consensus) · 
 - **Decision:** both installers (NSIS and MSI) delete `%LOCALAPPDATA%\org.metaforge.desktop` on uninstall. The folder holds WebView2's `EBWebView` profile, which WebView2 keeps even in incognito mode, and MetaForge's private working folder and crash journal.
 - **Why:** nothing in it is the person's own data, and after a crash it can still hold private copies of the files MetaForge worked on, or their paths in the journal.
 - **Rejected:** keeping it (those traces would stay after uninstalling); asking during the uninstall.
+
+## ADR-024: MetaForge Creates Its WebView2 Environment, With Crash Reports Kept on the Computer
+- **Status:** `LOCKED` (Decided by the project owner on 2026-12-07; open decision 12 of `docs/HANDOFF.md`; built in M7)
+- **Decision:** MetaForge creates the WebView2 environment of its window itself and hands it to Tauri (`WebviewWindowBuilder::with_environment`, Tauri 2.13), with `IsCustomCrashReportingEnabled` set, so WebView2 keeps its crash reports in the data folder instead of sending them to Microsoft (ADR-015's follow-up). Wry then does not create the environment, so MetaForge sets what wry would have set: the window's browser flags from `tauri.conf.json`, the language of Windows' interface, the scroll-bar style, browser extensions off, and the data folder Tauri gives the window. The network check (`scripts/check-network.ps1`) and the webview check run on the window created this way.
+- **Why:** it needs neither a change to wry nor a patched copy of it, and works with the pinned Tauri and WebView2 crates.
+- **Rejected:** proposing the option to wry and waiting for wry and Tauri releases (crash reports could be sent until then); carrying a patched wry (a copy to audit and patch again at every update); leaving it and saying so in the README.
 
 ---
 
