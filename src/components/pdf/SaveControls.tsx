@@ -1,18 +1,41 @@
 import { useId } from "react";
 import { CheckCircle2, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { formatBytes } from "@/lib/utils";
 import { visibleText } from "@/lib/visible-text";
 import { CONFIRMABLE, type Confirmations, type SaveStatus } from "@/hooks/usePdfSave";
-import type { SaveChoice } from "@/types/ipc";
+import type { NamedStream, SaveChoice } from "@/types/ipc";
 
 export type Destination = "copy" | "saveAs" | "overwrite";
 
-/** The choice sent to Rust. Overwrite carries the user's confirmation; the path of Save As never leaves Rust. */
-export function saveChoice(destination: Destination, overwriteConfirmed: boolean, confirmations: Confirmations): SaveChoice {
+/**
+ * The choice sent to Rust. Overwrite carries the user's confirmation and whether to remove the other named
+ * data streams; the path of Save As never leaves Rust.
+ */
+export function saveChoice(
+  destination: Destination,
+  overwriteConfirmed: boolean,
+  confirmations: Confirmations,
+  removeOtherStreams: boolean,
+): SaveChoice {
   if (destination === "overwrite") {
-    return { mode: "overwrite", confirmedIrreversible: overwriteConfirmed, allowReadonly: confirmations.readonly };
+    return { mode: "overwrite", confirmedIrreversible: overwriteConfirmed, allowReadonly: confirmations.readonly, removeOtherStreams };
   }
   return { mode: destination };
+}
+
+/** How many streams are named before "and N more". */
+const STREAMS_NAMED = 5;
+
+/** "2 named data streams: notes (20 B), Extra.Data (1 B)", the names made visible and shortened. */
+function describeStreams(streams: NamedStream[]): string {
+  const named = streams
+    .slice(0, STREAMS_NAMED)
+    .map((stream) => `${visibleText(stream.name, 80)} (${formatBytes(stream.size)})`)
+    .join(", ");
+  const more = streams.length > STREAMS_NAMED ? `, and ${streams.length - STREAMS_NAMED} more` : "";
+  const count = streams.length === 1 ? "1 named data stream" : `${streams.length} named data streams`;
+  return `${count}: ${named}${more}`;
 }
 
 const DESTINATIONS: { value: Destination; label: string; hint: string }[] = [
@@ -26,10 +49,23 @@ interface DestinationPickerProps {
   onDestination: (destination: Destination) => void;
   overwriteConfirmed: boolean;
   onOverwriteConfirmed: (confirmed: boolean) => void;
+  /** The original's named data streams other than the download mark, once read (ADR-021). */
+  otherStreams: NamedStream[] | null;
+  removeOtherStreams: boolean;
+  onRemoveOtherStreams: (remove: boolean) => void;
   disabled: boolean;
 }
 
-export function DestinationPicker({ destination, onDestination, overwriteConfirmed, onOverwriteConfirmed, disabled }: DestinationPickerProps) {
+export function DestinationPicker({
+  destination,
+  onDestination,
+  overwriteConfirmed,
+  onOverwriteConfirmed,
+  otherStreams,
+  removeOtherStreams,
+  onRemoveOtherStreams,
+  disabled,
+}: DestinationPickerProps) {
   const name = useId();
   return (
     <fieldset className="space-y-1.5" disabled={disabled}>
@@ -52,6 +88,16 @@ export function DestinationPicker({ destination, onDestination, overwriteConfirm
         <label className="ml-6 flex items-start gap-2 rounded-md border border-danger/30 bg-danger/10 p-2 text-sm">
           <input type="checkbox" className="mt-1" checked={overwriteConfirmed} onChange={(event) => onOverwriteConfirmed(event.target.checked)} />
           <span>I understand that the original file will be replaced and that this cannot be undone.</span>
+        </label>
+      ) : null}
+      {destination === "overwrite" && otherStreams && otherStreams.length > 0 ? (
+        <label className="ml-6 flex items-start gap-2 rounded-md border p-2 text-sm">
+          <input type="checkbox" className="mt-1" checked={removeOtherStreams} onChange={(event) => onRemoveOtherStreams(event.target.checked)} />
+          <span>
+            Also remove the other hidden data that Windows keeps with this file ({describeStreams(otherStreams)}). Programs can
+            attach such data; MetaForge does not read or clean it, and replacing the original keeps it unless this is ticked.
+            Windows&apos; mark that the file came from the internet is kept either way.
+          </span>
         </label>
       ) : null}
     </fieldset>

@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Serialize, Serializer};
 
 use crate::error::AppError;
-use crate::platform::{self, FileIdentity, ReplaceFailure, Snapshot, VolumeFs};
+use crate::platform::{self, AlternateStream, FileIdentity, ReplaceFailure, Snapshot, VolumeFs};
 use crate::registry::compare_snapshots;
 use crate::safety::staging::{StagedFile, VerifiedStagedFile, map_place_error};
 
@@ -133,6 +133,9 @@ pub enum SaveMode {
         confirmed_irreversible: bool,
         /// Must be `true` to temporarily clear & restore the Read-Only attribute on a read-only original (F1).
         allow_readonly: bool,
+        /// Remove the named data streams the saved file carries over from the original, other than the
+        /// download marker (decided by the project owner on 2026-12-07, ADR-021). Off unless asked for.
+        remove_other_streams: bool,
     },
 }
 
@@ -293,12 +296,19 @@ pub fn commit_staged_file(
             &destination,
             final_os_times,
         )?),
-        SaveMode::OverwriteInPlace { allow_readonly, .. } => commit_in_place_with(
+        SaveMode::OverwriteInPlace {
+            allow_readonly,
+            remove_other_streams,
+            ..
+        } => commit_in_place_with(
             &platform::replace_file_w,
             staged,
             original,
             expected_snapshot,
-            allow_readonly,
+            InPlaceOptions {
+                allow_readonly,
+                remove_other_streams,
+            },
             final_os_times,
         ),
     }
@@ -715,12 +725,19 @@ fn vouch_for_original(original: &Path, expected: Snapshot) -> Option<Snapshot> {
         .then_some(now)
 }
 
+/// What an in-place overwrite was allowed and asked to do (`SaveMode::OverwriteInPlace`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InPlaceOptions {
+    allow_readonly: bool,
+    remove_other_streams: bool,
+}
+
 fn commit_in_place_with(
     replace: ReplaceFn<'_>,
     staged: VerifiedStagedFile,
     original: &Path,
     expected: Snapshot,
-    allow_readonly: bool,
+    options: InPlaceOptions,
     final_os_times: TargetOsTimestamps,
 ) -> Result<ReplaceOutcome, SaveError> {
     let mut touched = false;
@@ -729,7 +746,7 @@ fn commit_in_place_with(
         staged,
         original,
         expected,
-        allow_readonly,
+        options,
         final_os_times,
         &mut touched,
     );
@@ -749,7 +766,7 @@ fn overwrite_in_place(
     staged: VerifiedStagedFile,
     original: &Path,
     expected: Snapshot,
-    allow_readonly: bool,
+    options: InPlaceOptions,
     final_os_times: TargetOsTimestamps,
     touched: &mut bool,
 ) -> Result<ReplaceOutcome, AppError> {
@@ -760,7 +777,7 @@ fn overwrite_in_place(
     let handle = platform::open_attributes_only(original)?;
     compare_snapshots(expected, platform::snapshot_handle(&handle)?)?;
     let attrs = platform::read_attributes_info(&handle)?;
-    if attrs.read_only && !allow_readonly {
+    if attrs.read_only && !options.allow_readonly {
         return Err(AppError::ReadOnlyFile);
     }
     let captured = CapturedOriginal {
@@ -884,6 +901,10 @@ fn overwrite_in_place(
         }
     }
 
+    if options.remove_other_streams {
+        remove_other_streams(original, &mut warnings);
+    }
+
     Ok(finish_outcome(
         original.to_path_buf(),
         used_fallback,
@@ -891,6 +912,59 @@ fn overwrite_in_place(
         final_os_times,
         warnings,
     ))
+}
+
+/// Removes the named data streams the file now at `path` carries besides the download marker (ADR-021),
+/// and says which were removed and how many could not be. Runs only after the new file is in place, so
+/// nothing here can fail the save; `finish_outcome` then names any stream the file still carries.
+fn remove_other_streams(path: &Path, warnings: &mut Vec<String>) {
+    let listed = platform::open_attributes_only(path).and_then(|handle| {
+        Ok((
+            platform::read_identity(&handle)?,
+            platform::list_alternate_streams(&handle)?,
+        ))
+    });
+    let Ok((identity, streams)) = listed else {
+        warnings.push(
+            "The other named data streams of the saved file could not be listed, so none was removed."
+                .to_owned(),
+        );
+        return;
+    };
+    let mut removed = Vec::new();
+    let mut failed = 0usize;
+    for stream in streams
+        .into_iter()
+        .filter(|stream| !stream.name.eq_ignore_ascii_case(ZONE_IDENTIFIER_STREAM))
+    {
+        match platform::delete_alternate_stream(path, &stream.name, identity) {
+            Ok(()) => removed.push(stream.name),
+            Err(_) => failed += 1,
+        }
+    }
+    if !removed.is_empty() {
+        warnings.push(format!(
+            "Removed {} other named data stream(s) carried over from the original ({}).",
+            removed.len(),
+            removed.join(", ")
+        ));
+    }
+    if failed > 0 {
+        warnings.push(format!(
+            "{failed} other named data stream(s) carried over from the original could not be removed."
+        ));
+    }
+}
+
+/// The named data streams of the file at `path` other than the download marker, if it is still the file
+/// `expected` describes (ADR-021): what an in-place overwrite carries over unless asked to remove them.
+pub fn other_streams(path: &Path, expected: Snapshot) -> Result<Vec<AlternateStream>, AppError> {
+    let handle = platform::open_attributes_only(path)?;
+    compare_snapshots(expected, platform::snapshot_handle(&handle)?)?;
+    Ok(platform::list_alternate_streams(&handle)?
+        .into_iter()
+        .filter(|stream| !stream.name.eq_ignore_ascii_case(ZONE_IDENTIFIER_STREAM))
+        .collect())
 }
 
 /// Re-applies what was captured from the original onto the file now under its name, and says truthfully
@@ -1259,7 +1333,10 @@ mod tests {
                     self.stage(),
                     &self.original,
                     self.snapshot,
-                    true,
+                    InPlaceOptions {
+                        allow_readonly: true,
+                        remove_other_streams: false,
+                    },
                     TargetOsTimestamps::default(),
                 )
                 .map_err(|failure| failure.error)
@@ -1375,7 +1452,10 @@ mod tests {
                 scene.stage(),
                 &scene.original,
                 snapshot,
-                true,
+                InPlaceOptions {
+                    allow_readonly: true,
+                    remove_other_streams: false,
+                },
                 TargetOsTimestamps::default(),
             )
             .unwrap();
@@ -1560,7 +1640,10 @@ mod tests {
                 scene.stage(),
                 &scene.original,
                 snapshot,
-                true,
+                InPlaceOptions {
+                    allow_readonly: true,
+                    remove_other_streams: false,
+                },
                 TargetOsTimestamps::default(),
             )
         }

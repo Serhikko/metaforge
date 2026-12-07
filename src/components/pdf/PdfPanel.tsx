@@ -5,6 +5,7 @@ import { EditForm, type EditChanges } from "@/components/pdf/EditForm";
 import { PdfReportView } from "@/components/pdf/PdfReportView";
 import { DestinationPicker, SaveStatusView, saveChoice, type Destination } from "@/components/pdf/SaveControls";
 import { StripForm } from "@/components/pdf/StripForm";
+import { useOtherStreams } from "@/hooks/useOtherStreams";
 import { usePdfInspection } from "@/hooks/usePdfInspection";
 import { usePdfSave, type SaveStatus } from "@/hooks/usePdfSave";
 import { ipc } from "@/lib/ipc";
@@ -46,8 +47,12 @@ export function PdfPanel({ file, onClose, onFileReplaced, onSavingChange }: PdfP
   // file is read again, it is asked for again.
   const [overwriteConfirmedFor, setOverwriteConfirmedFor] = useState<string | null>(null);
   const [signatureAcceptedFor, setSignatureAcceptedFor] = useState<string | null>(null);
+  const [removeStreamsFor, setRemoveStreamsFor] = useState<string | null>(null);
   const overwriteConfirmed = overwriteConfirmedFor === key;
   const signatureAccepted = signatureAcceptedFor === key;
+  const otherStreams = useOtherStreams(file.id, key, destination === "overwrite");
+  // Asked for only while the streams are listed, so a save never removes streams the user was not shown.
+  const removeOtherStreams = removeStreamsFor === key && (otherStreams?.length ?? 0) > 0;
   // Changes to the choices below, counted: see `context`.
   const [changes, setChanges] = useState(0);
   // Where the last save went: after a save in place, the report describes a file that is gone.
@@ -58,6 +63,7 @@ export function PdfPanel({ file, onClose, onFileReplaced, onSavingChange }: PdfP
       // Each confirmation covers one save.
       setOverwriteConfirmedFor(null);
       setSignatureAcceptedFor(null);
+      setRemoveStreamsFor(null);
       if (result.file) onFileReplaced(result.file);
       if (savingTo.current === "overwrite") refresh();
     },
@@ -74,6 +80,7 @@ export function PdfPanel({ file, onClose, onFileReplaced, onSavingChange }: PdfP
   const chooseDestination = (next: Destination) => {
     setDestination(next);
     setOverwriteConfirmedFor(null);
+    setRemoveStreamsFor(null);
   };
 
   // The save keeps the choices made when the button was pressed, so answering a refusal repeats that save.
@@ -81,10 +88,11 @@ export function PdfPanel({ file, onClose, onFileReplaced, onSavingChange }: PdfP
     const chosen = destination;
     const confirmed = overwriteConfirmed;
     const accepted = signatureAccepted;
+    const removeStreams = removeOtherStreams;
     savingTo.current = chosen;
     save(
       (confirmations) =>
-        send(accepted || confirmations.breakSignature, saveChoice(chosen, confirmed, confirmations), confirmations.cloudRecall),
+        send(accepted || confirmations.breakSignature, saveChoice(chosen, confirmed, confirmations, removeStreams), confirmations.cloudRecall),
       context,
     );
   };
@@ -130,6 +138,9 @@ export function PdfPanel({ file, onClose, onFileReplaced, onSavingChange }: PdfP
             onDestination={chooseDestination}
             overwriteConfirmed={overwriteConfirmed}
             onOverwriteConfirmed={(confirmed) => setOverwriteConfirmedFor(confirmed ? key : null)}
+            otherStreams={otherStreams}
+            removeOtherStreams={removeOtherStreams}
+            onRemoveOtherStreams={(remove) => setRemoveStreamsFor(remove ? key : null)}
             disabled={saving}
           />
           {done.report.isSigned ? (

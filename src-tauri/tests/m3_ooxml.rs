@@ -1337,6 +1337,7 @@ fn save_ooxml_edit_works_end_to_end_through_m2_pipeline_for_copy_overwrite_and_c
         SaveMode::OverwriteInPlace {
             confirmed_irreversible: true,
             allow_readonly: false,
+            remove_other_streams: false,
         },
         TargetOsTimestamps::default(),
         false,
@@ -1359,6 +1360,7 @@ fn save_ooxml_edit_works_end_to_end_through_m2_pipeline_for_copy_overwrite_and_c
         SaveMode::OverwriteInPlace {
             confirmed_irreversible: true,
             allow_readonly: false,
+            remove_other_streams: false,
         },
         TargetOsTimestamps::default(),
         false,
@@ -1404,6 +1406,7 @@ fn save_ooxml_edit_works_end_to_end_through_m2_pipeline_for_copy_overwrite_and_c
         SaveMode::OverwriteInPlace {
             confirmed_irreversible: true,
             allow_readonly: false,
+            remove_other_streams: false,
         },
         TargetOsTimestamps::default(),
         false,

@@ -39,6 +39,7 @@ pub fn run() -> tauri::Result<()> {
             commands::inspect_pdf,
             commands::strip_pdf,
             commands::edit_pdf,
+            commands::list_other_streams,
         ])
         .setup(|app| {
             window::create_main_window(app)?;

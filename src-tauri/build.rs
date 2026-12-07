@@ -10,6 +10,7 @@ const COMMANDS: &[&str] = &[
     "inspect_pdf",
     "strip_pdf",
     "edit_pdf",
+    "list_other_streams",
 ];
 
 fn main() {

@@ -153,6 +153,15 @@ pub fn list_alternate_streams(_file: &File) -> io::Result<Vec<AlternateStream>> 
     Ok(Vec::new())
 }
 
+/// There are no named data streams to delete here: none is ever listed.
+pub fn delete_alternate_stream(
+    _path: &Path,
+    _name: &str,
+    _identity: FileIdentity,
+) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
 pub fn read_dacl_descriptor(_path: &Path) -> io::Result<Vec<u8>> {
     Ok(Vec::new())
 }

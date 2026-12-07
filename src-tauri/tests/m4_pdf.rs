@@ -531,6 +531,7 @@ fn strip_in_place_keeps_the_file_usable() {
         SaveMode::OverwriteInPlace {
             confirmed_irreversible: true,
             allow_readonly: false,
+            remove_other_streams: false,
         },
         TargetOsTimestamps::default(),
         false,
@@ -2067,6 +2068,7 @@ fn edit_in_place_can_replace_the_identifier_and_drop_other_entries() {
         SaveMode::OverwriteInPlace {
             confirmed_irreversible: true,
             allow_readonly: false,
+            remove_other_streams: false,
         },
         TargetOsTimestamps::default(),
         false,

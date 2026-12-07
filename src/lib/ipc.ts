@@ -8,6 +8,7 @@ import type {
   FileCheckStatus,
   FileId,
   FileSummary,
+  NamedStream,
   PdfEditRequest,
   PdfReport,
   PdfStripRequest,
@@ -23,6 +24,8 @@ export const ipc = {
   forgetFile: (id: FileId) => invoke<null>("forget_file", { id }),
   checkFile: (id: FileId) => invoke<FileCheckStatus>("check_file", { id }),
   exiftoolStatus: () => invoke<ExifToolStatus>("exiftool_status"),
+  /** The named data streams a file carries besides its content and Windows' download mark. */
+  listOtherStreams: (id: FileId) => invoke<NamedStream[]>("list_other_streams", { id }),
   /** allowCloudRecall: the user agreed that an online-only file may be downloaded to read it. */
   inspectPdf: (id: FileId, allowCloudRecall: boolean) => invoke<PdfReport>("inspect_pdf", { id, allowCloudRecall }),
   /** null when the user cancelled the Save As dialog. */

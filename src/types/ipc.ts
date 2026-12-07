@@ -141,7 +141,19 @@ export interface PdfEditRequest {
 export type SaveChoice =
   | { mode: "copy" }
   | { mode: "saveAs" }
-  | { mode: "overwrite"; confirmedIrreversible: boolean; allowReadonly: boolean };
+  | {
+      mode: "overwrite";
+      confirmedIrreversible: boolean;
+      allowReadonly: boolean;
+      /** Also remove the named data streams the original carried, other than Windows' download mark. */
+      removeOtherStreams: boolean;
+    };
+
+/** A named data stream a file carries besides its content (AlternateStream). The name may hold any character: render it via visibleText(). */
+export interface NamedStream {
+  name: string;
+  size: number;
+}
 
 /** A finished save (ReplaceOutcome). `warnings` are sentences for the user: render via visibleText(). */
 export interface SaveOutcome {

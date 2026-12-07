@@ -33,7 +33,7 @@ use metaforge_lib::platform::{self, Snapshot, VolumeFs};
 use metaforge_lib::registry::{FileCheckStatus, FileId, FileRegistry, Registration};
 use metaforge_lib::safety::replace::{
     DEFAULT_COPY_SUFFIX, MarkOfTheWeb, ReplaceOutcome, SaveMode, TargetOsTimestamps,
-    commit_staged_file, derive_copy_path,
+    commit_staged_file, derive_copy_path, other_streams,
 };
 use metaforge_lib::safety::staging::{
     StagedFile, StagingJournal, SweepReport, VerifiedStagedFile, sweep_private_dirs,
@@ -166,6 +166,7 @@ fn in_place(allow_readonly: bool) -> SaveMode {
     SaveMode::OverwriteInPlace {
         confirmed_irreversible: true,
         allow_readonly,
+        remove_other_streams: false,
     }
 }
 
@@ -414,6 +415,118 @@ fn in_place_overwrite_reports_the_named_streams_it_carries_over() {
     );
 }
 
+/// A named stream is deleted only from the file it was listed on, and only a named stream is.
+#[test]
+fn deleting_a_named_stream_checks_the_file_it_belongs_to() {
+    let dir = IsolatedDir::new("delete-stream");
+    let first = dir.write_file("first.pdf", b"FIRST");
+    let second = dir.write_file("second.pdf", b"SECOND");
+    fs::write(stream_path(&first, "notes"), b"a").expect("write named stream");
+    let identity_of = |path: &Path| {
+        platform::read_identity(&platform::open_attributes_only(path).expect("open"))
+            .expect("identity")
+    };
+    for name in ["", "notes:$DATA", "a\0b"] {
+        assert!(
+            platform::delete_alternate_stream(&first, name, identity_of(&first)).is_err(),
+            "{name:?}"
+        );
+    }
+    // Listed on another file: nothing is deleted.
+    assert!(platform::delete_alternate_stream(&first, "notes", identity_of(&second)).is_err());
+    assert_eq!(fs::read(stream_path(&first, "notes")).expect("read"), b"a");
+    platform::delete_alternate_stream(&first, "notes", identity_of(&first)).expect("delete");
+    assert!(fs::metadata(stream_path(&first, "notes")).is_err());
+    assert_eq!(fs::read(&first).expect("read"), b"FIRST");
+    assert_eq!(dir.names(), ["first.pdf", "second.pdf"]);
+}
+
+/// Decided by the project owner on 2026-12-07 (ADR-021): an overwrite can remove the named streams the
+/// original carried, other than the download marker, which stays byte for byte.
+#[test]
+fn in_place_overwrite_can_remove_the_other_named_streams_and_keeps_the_marker() {
+    let dir = IsolatedDir::new("remove-streams");
+    let target = dir.write_file("report.docx", b"ORIGINAL");
+    for (name, bytes) in [
+        ("author-notes", b"left by another tool".as_slice()),
+        ("Extra.Data", b"x".as_slice()),
+    ] {
+        fs::write(stream_path(&target, name), bytes).expect("write named stream");
+    }
+    platform::write_zone_identifier(&target, MARKER.as_bytes()).expect("write marker");
+
+    let registry = FileRegistry::default();
+    let (id, snapshot) = registered(&registry, &target);
+    // Listed before the save, without the marker.
+    let (path, recorded) = registry.lookup(id).expect("lookup");
+    let mut listed: Vec<(String, u64)> = other_streams(&path, recorded)
+        .expect("list streams")
+        .into_iter()
+        .map(|stream| (stream.name, stream.size))
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            ("Extra.Data".to_owned(), 1),
+            ("author-notes".to_owned(), 20)
+        ]
+    );
+
+    let outcome = save(
+        dir.stage("report", b"CLEANED"),
+        &target,
+        snapshot,
+        SaveMode::OverwriteInPlace {
+            confirmed_irreversible: true,
+            allow_readonly: false,
+            remove_other_streams: true,
+        },
+    )
+    .expect("in-place save");
+    assert_eq!(outcome.carried_streams, ["Zone.Identifier"]);
+    assert!(outcome.carried_mark_of_the_web);
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("Removed 2 other named data stream(s)")
+                && w.contains("author-notes")
+                && w.contains("Extra.Data")),
+        "{:?}",
+        outcome.warnings
+    );
+    assert!(
+        !outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains("does not examine")),
+        "{:?}",
+        outcome.warnings
+    );
+    assert_eq!(fs::read(&target).expect("read"), b"CLEANED");
+    assert_eq!(
+        platform::read_zone_identifier(&target).expect("read marker"),
+        Some(MARKER.as_bytes().to_vec())
+    );
+    assert!(fs::metadata(stream_path(&target, "author-notes")).is_err());
+    assert_eq!(dir.names(), ["report.docx"]);
+    assert_eq!(dir.journal_entry_count(), 0);
+
+    // The saved file, as the registry holds it after the save, carries no other stream; after an outside
+    // edit nothing is listed, as it is no longer the file the registry holds.
+    registry
+        .refresh_after_save(id, outcome.placed.expect("read back"))
+        .expect("refresh");
+    let (path, recorded) = registry.lookup(id).expect("lookup");
+    assert_eq!(other_streams(&path, recorded).expect("list"), []);
+    fs::write(&target, b"EDITED ELSEWHERE").expect("edit");
+    assert!(matches!(
+        other_streams(&path, recorded),
+        Err(AppError::FileChanged | AppError::FileReplaced)
+    ));
+}
+
 #[test]
 fn overwrite_requires_confirmation_and_an_abandoned_save_leaves_nothing_behind() {
     let dir = IsolatedDir::new("confirm-guard");
@@ -433,6 +546,7 @@ fn overwrite_requires_confirmation_and_an_abandoned_save_leaves_nothing_behind()
         SaveMode::OverwriteInPlace {
             confirmed_irreversible: false,
             allow_readonly: false,
+            remove_other_streams: false,
         },
     );
     assert_eq!(result, Err(AppError::OverwriteNotConfirmed));

@@ -26,13 +26,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_SYSTEM,
-    FILE_ATTRIBUTE_UNPINNED, FILE_BASIC_INFO, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
-    FileIdInfo, FileStreamInfo, GetDiskFreeSpaceExW, GetFileAttributesW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetShortPathNameW,
-    GetVolumeInformationW, GetVolumePathNameW, INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACEFILE_WRITE_THROUGH, ReplaceFileW,
-    SetFileAttributesW, SetFileInformationByHandle, SetFileTime,
+    FILE_ATTRIBUTE_UNPINNED, FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_ID_INFO,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo, FileIdInfo, FileStreamInfo,
+    GetDiskFreeSpaceExW, GetFileAttributesW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetShortPathNameW, GetVolumeInformationW, GetVolumePathNameW,
+    INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    REPLACEFILE_WRITE_THROUGH, ReplaceFileW, SetFileAttributesW, SetFileInformationByHandle,
+    SetFileTime,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::JobObjects::{
@@ -544,6 +545,49 @@ pub fn list_alternate_streams(file: &File) -> io::Result<Vec<AlternateStream>> {
             ) => return Ok(Vec::new()),
             _ => return Err(error),
         }
+    }
+}
+
+/// Deletes the named data stream `name` of the file at `path`, only if that file is `identity`: the stream
+/// is opened by its full name (`path:name:$DATA`) with delete access, its file's identity is read on that
+/// handle, and only then is the stream marked for deletion through the same handle, so a file put in
+/// `path`'s place in the meantime keeps its streams. A name that is empty (the file's own content) or that
+/// holds a colon or a NUL is refused.
+pub fn delete_alternate_stream(path: &Path, name: &str, identity: FileIdentity) -> io::Result<()> {
+    if name.is_empty() || name.contains([':', '\0']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not the name of a named data stream",
+        ));
+    }
+    let mut full = path.as_os_str().to_os_string();
+    full.push(":");
+    full.push(name);
+    full.push(":$DATA");
+    let stream = OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(SHARE_ALL)
+        .open(PathBuf::from(full))?;
+    if read_identity(&stream)? != identity {
+        return Err(io::Error::other(
+            "another file has taken this name since it was saved",
+        ));
+    }
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: valid handle owned by `stream`, opened with DELETE access; the pointer and size describe
+    // `info` exactly. Marking a named stream's handle deletes that stream only, when the handle closes.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            stream.as_raw_handle() as HANDLE,
+            FileDispositionInfo,
+            (&raw const info).cast::<c_void>(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 

@@ -13,11 +13,11 @@ use crate::engines::pdf::service::PdfService;
 use crate::engines::pdf::{self, PdfEditRequest, PdfReport, PdfStripRequest};
 use crate::error::{AppError, guard};
 use crate::ingest::{AddFilesResult, RejectedFile, ingest_paths};
-use crate::platform;
+use crate::platform::{self, AlternateStream};
 use crate::registry::{FileCheckStatus, FileId, FileRegistry, FileSummary};
 use crate::safety::replace::{
-    DEFAULT_COPY_SUFFIX, ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps, derive_copy_path,
-    is_the_original,
+    self, DEFAULT_COPY_SUFFIX, ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps,
+    derive_copy_path, is_the_original,
 };
 use crate::safety::staging::StagingJournal;
 
@@ -33,6 +33,7 @@ pub const COMMAND_NAMES: &[&str] = &[
     "inspect_pdf",
     "strip_pdf",
     "edit_pdf",
+    "list_other_streams",
 ];
 
 /// Added to the entry of a file a save replaced when MetaForge could not read it back afterwards.
@@ -107,6 +108,22 @@ pub async fn check_file(
 ) -> Result<FileCheckStatus, AppError> {
     let registry = Arc::clone(&registry);
     run_blocking(move || registry.check(FileId::parse(&id)?)).await
+}
+
+/// The named data streams a file carries besides its content and the Windows download marker: what
+/// replacing it keeps unless the user asks to remove them (ADR-021). Their names come from the file system
+/// and are shown through visibleText().
+#[tauri::command]
+pub async fn list_other_streams(
+    id: String,
+    registry: State<'_, Arc<FileRegistry>>,
+) -> Result<Vec<AlternateStream>, AppError> {
+    let registry = Arc::clone(&registry);
+    run_blocking(move || {
+        let (path, recorded) = registry.lookup(FileId::parse(&id)?)?;
+        replace::other_streams(&path, recorded)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -232,6 +249,10 @@ pub enum SaveChoice {
         confirmed_irreversible: bool,
         /// Must be `true` to save over a read-only original (the attribute is cleared and put back).
         allow_readonly: bool,
+        /// Also remove the named data streams the original carried, other than the download marker
+        /// (ADR-021). Off unless the request says otherwise.
+        #[serde(default)]
+        remove_other_streams: bool,
     },
 }
 
@@ -259,9 +280,11 @@ fn save_mode(
         SaveChoice::Overwrite {
             confirmed_irreversible,
             allow_readonly,
+            remove_other_streams,
         } => SaveMode::OverwriteInPlace {
             confirmed_irreversible,
             allow_readonly,
+            remove_other_streams,
         },
         SaveChoice::SaveAs => {
             let (original, _) = registry.lookup(id)?;
@@ -390,7 +413,19 @@ mod tests {
                 .unwrap(),
             SaveChoice::Overwrite {
                 confirmed_irreversible: true,
-                allow_readonly: false
+                allow_readonly: false,
+                remove_other_streams: false
+            }
+        );
+        assert_eq!(
+            parse(
+                r#"{"mode":"overwrite","confirmedIrreversible":true,"allowReadonly":true,"removeOtherStreams":true}"#
+            )
+            .unwrap(),
+            SaveChoice::Overwrite {
+                confirmed_irreversible: true,
+                allow_readonly: true,
+                remove_other_streams: true
             }
         );
         // An overwrite must say both things; a path is not a choice.
@@ -500,6 +535,7 @@ mod tests {
         SaveChoice::Overwrite {
             confirmed_irreversible,
             allow_readonly,
+            remove_other_streams: false,
         }
     }
 

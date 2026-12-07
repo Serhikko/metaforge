@@ -13,6 +13,7 @@
     "allow-exiftool-status",
     "allow-inspect-pdf",
     "allow-strip-pdf",
-    "allow-edit-pdf"
+    "allow-edit-pdf",
+    "allow-list-other-streams"
   ]
 }
