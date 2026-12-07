@@ -87,7 +87,7 @@ The window is drawn by Microsoft Edge WebView2, a Windows component that many ap
 
 If WebView2 crashes, its crash report stays on your computer. MetaForge starts WebView2 with its `IsCustomCrashReportingEnabled` option, which stops WebView2 from sending crash reports to Microsoft; the reports are kept in MetaForge's data folder, under `%LOCALAPPDATA%\org.metaforge.desktop\EBWebView\Crashpad`. A crash of MetaForge's own process is handled by Windows Error Reporting, as for any other program, following your Windows settings.
 
-`scripts/check-network.ps1` checks this on a built app: it fails if anything other than that one WebView2 diagnostic connection leaves the app. `scripts/check-webview-environment.ps1` checks that WebView2 runs with its crash-report uploads turned off.
+`scripts/check-network.ps1` checks this on a built app: it fails if anything other than that one WebView2 diagnostic connection leaves the app. `scripts/check-webview-environment.ps1` checks that WebView2 runs with its crash-report uploads turned off. MetaForge also works with no network at all: with MetaForge, its bundled programs and WebView2 blocked in Windows Firewall, its end-to-end check (222 checks with PDF, Office, picture, video and audio files) passed.
 
 ## Security design
 

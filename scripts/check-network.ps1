@@ -20,7 +20,8 @@
   - It samples; a connection that opens and closes between two samples can be missed.
   - DNS lookups are made by the Windows DNS Client service on the app's behalf and are not attributed.
   - Traffic made outside the app's process tree (for example by Edge Update) is not covered.
-  A test with all of the app's traffic blocked by Windows Firewall (needs admin) is planned for M7.
+  A test with all of the app's traffic blocked by Windows Firewall (needs admin) was run in M7: see ADR-015 in
+  docs/DECISIONS.md.
 
 .PARAMETER Exe
   The MetaForge executable to run. Default: the release build from `npm run tauri build -- --no-bundle`.
