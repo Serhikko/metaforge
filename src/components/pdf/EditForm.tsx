@@ -1,6 +1,4 @@
-import { useId, useState } from "react";
-import { Save } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { useEffect, useId, useMemo, useState } from "react";
 import { hasHiddenCharacters } from "@/lib/visible-text";
 import type { FieldEdit, PdfEditRequest, PdfReport, TypedTime } from "@/types/ipc";
 
@@ -151,15 +149,14 @@ function FieldRow({ label, state, onChange, disabled, kind }: FieldRowProps) {
 
 interface EditFormProps {
   report: PdfReport;
-  /** A save is running: nothing can be changed. */
+  /** A change is being prepared or saved: nothing can be changed. */
   busy: boolean;
-  /** The destination and any confirmations allow a save. */
-  canSave: boolean;
-  onEdit: (changes: EditChanges) => void;
+  /** The changes the form holds, or null when there is nothing (valid) to change. */
+  onRequest: (changes: EditChanges | null) => void;
 }
 
 /** Edit (PLAN §5.2). Mount it anew for each reading of the file (key it by the reading's key), so it starts from the report. */
-export function EditForm({ report, busy, canSave, onEdit }: EditFormProps) {
+export function EditForm({ report, busy, onRequest }: EditFormProps) {
   const [fields, setFields] = useState<Fields>(() => initialFields(report));
   const [removeOtherEntries, setRemoveOtherEntries] = useState(false);
   const [newDocumentId, setNewDocumentId] = useState(false);
@@ -170,25 +167,31 @@ export function EditForm({ report, busy, canSave, onEdit }: EditFormProps) {
   const dateMissing = datesSet.some((state) => state.value === "");
   const dateOutOfRange = datesSet.some((state) => state.value !== "" && !dateInRange(state.value));
   const tooLong = TEXT_FIELDS.filter(({ field }) => fields[field].op === "set" && characterCount(fields[field].value) > MAX_VALUE_CHARS);
+  const valid = changesSomething && !dateMissing && !dateOutOfRange && tooLong.length === 0;
 
-  const submit = () =>
-    onEdit({
-      title: textEdit(fields.title),
-      author: textEdit(fields.author),
-      subject: textEdit(fields.subject),
-      keywords: textEdit(fields.keywords),
-      creator: textEdit(fields.creator),
-      producer: textEdit(fields.producer),
-      created: dateEdit(fields.created),
-      modified: dateEdit(fields.modified),
-      removeOtherEntries,
-      newDocumentId,
-    });
+  const changes = useMemo<EditChanges | null>(
+    () =>
+      valid
+        ? {
+            title: textEdit(fields.title),
+            author: textEdit(fields.author),
+            subject: textEdit(fields.subject),
+            keywords: textEdit(fields.keywords),
+            creator: textEdit(fields.creator),
+            producer: textEdit(fields.producer),
+            created: dateEdit(fields.created),
+            modified: dateEdit(fields.modified),
+            removeOtherEntries,
+            newDocumentId,
+          }
+        : null,
+    [valid, fields, removeOtherEntries, newDocumentId],
+  );
+  useEffect(() => onRequest(changes), [changes, onRequest]);
 
   return (
-    <section className="space-y-3 rounded-md border p-3">
+    <section className="space-y-3">
       <div className="space-y-1">
-        <h3 className="text-sm font-semibold">Edit document information</h3>
         <p className="text-sm text-muted-foreground">
           Changes the fields below. A field set to an empty value is removed. Dates are saved without a time zone.
         </p>
@@ -231,12 +234,6 @@ export function EditForm({ report, busy, canSave, onEdit }: EditFormProps) {
           {label} is too long: it may have at most 4,096 characters.
         </p>
       ))}
-      <Button
-        onClick={submit}
-        disabled={busy || !canSave || !changesSomething || dateMissing || dateOutOfRange || tooLong.length > 0}
-      >
-        <Save /> Save the changes
-      </Button>
     </section>
   );
 }

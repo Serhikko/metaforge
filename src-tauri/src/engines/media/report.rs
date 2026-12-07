@@ -6,6 +6,8 @@ use serde::Serialize;
 use crate::engines::exiftool::capability::{Capability, MediaKind};
 use crate::engines::exiftool::catalog::{FIELDS, MediaField, shown_tag};
 use crate::engines::exiftool::tags::{FileTags, Tag};
+use crate::engines::timestamps::rules::InternalTimestampEntry;
+use crate::engines::timestamps::typed_time::TypedTime;
 
 /// Most tags a report lists; a deep scan of a long video can read many thousands.
 pub const MAX_TAGS: usize = 20_000;
@@ -372,10 +374,242 @@ pub fn build(
     }
 }
 
+/// The file's own dates, for the timestamp report (layer 1), from the tags of the file itself: EXIF's,
+/// with the time zone EXIF keeps beside each when it does; XMP's; a video's QuickTime header dates and a
+/// PNG's last-changed date, which those formats store in UTC; and the creation date Apple's videos keep
+/// with its zone. Those an Edit of the date taken writes are marked writable when the file can be edited.
+pub fn internal_timestamps(report: &MediaReport) -> Vec<InternalTimestampEntry> {
+    use crate::engines::timestamps::precision::TimestampProducer::{Exif, QuickTime, Unknown};
+    use crate::engines::timestamps::rules::TimestampKind::{
+        Created, Digitized, MetadataModified, Modified,
+    };
+
+    let main: Vec<&TagRow> = report
+        .tags
+        .iter()
+        .filter(|tag| tag.document == "Main")
+        .collect();
+    let exif_value = |name: &str| {
+        main.iter()
+            .find(|tag| tag.group == "EXIF" && tag.name == name)
+            .map(|tag| tag.value.trim())
+    };
+    let mut entries = Vec::new();
+    for tag in &main {
+        let (kind, producer, zone, utc) =
+            match (tag.group.as_str(), tag.location.as_str(), tag.name.as_str()) {
+                ("EXIF", _, "DateTimeOriginal") => {
+                    (Created, Exif, Some("OffsetTimeOriginal"), false)
+                }
+                ("EXIF", _, "CreateDate") => (Digitized, Exif, Some("OffsetTimeDigitized"), false),
+                ("EXIF", _, "ModifyDate") => (Modified, Exif, Some("OffsetTime"), false),
+                ("XMP", "XMP-exif", "DateTimeOriginal")
+                | ("XMP", "XMP-photoshop", "DateCreated")
+                | ("XMP", "XMP-xmp", "CreateDate") => (Created, Unknown, None, false),
+                ("XMP", "XMP-xmp", "ModifyDate") => (Modified, Unknown, None, false),
+                ("XMP", "XMP-xmp", "MetadataDate") => (MetadataModified, Unknown, None, false),
+                ("QuickTime", "QuickTime", "CreateDate") => (Created, QuickTime, None, true),
+                ("QuickTime", "QuickTime", "ModifyDate") => (Modified, QuickTime, None, true),
+                ("QuickTime", "Keys" | "UserData" | "ItemList", "CreationDate") => {
+                    (Created, QuickTime, None, false)
+                }
+                ("PNG", _, "ModifyDate") => (Modified, Unknown, None, true),
+                _ => continue,
+            };
+        let mut text = tag.value.trim().to_owned();
+        if let Some(zone) = zone.and_then(exif_value)
+            && text.len() == 19
+        {
+            text.push_str(zone);
+        }
+        let Some(mut value) = exiftool_date(&text) else {
+            continue;
+        };
+        if utc && let TypedTime::Local { nanos, .. } = value {
+            let Some(secs) = value.civil_as_utc_secs() else {
+                continue;
+            };
+            value = TypedTime::Instant { secs, nanos };
+        }
+        let writable = report.capability.can_edit
+            && matches!(
+                (tag.group.as_str(), tag.location.as_str(), tag.name.as_str()),
+                ("EXIF", _, "DateTimeOriginal") | ("XMP", "XMP-photoshop", "DateCreated")
+            );
+        let group = if tag.location.is_empty() || tag.location == tag.group {
+            tag.group.clone()
+        } else {
+            format!("{} ({})", tag.group, tag.location)
+        };
+        entries.push(InternalTimestampEntry {
+            group,
+            tag: tag.name.clone(),
+            kind,
+            producer,
+            value,
+            writable,
+        });
+    }
+    entries
+}
+
+/// A date as ExifTool shows it (`2024:05:31 14:30:00`, with fractions of a second and a zone when the file
+/// has them). Dates without a time, and the all-zero date files use for none, are `None`.
+fn exiftool_date(text: &str) -> Option<TypedTime> {
+    let bytes = text.as_bytes();
+    if !text.is_ascii() || bytes.len() < 19 || bytes[4] != b':' || bytes[7] != b':' {
+        return None;
+    }
+    let mut iso = text.to_owned();
+    iso.replace_range(4..5, "-");
+    iso.replace_range(7..8, "-");
+    TypedTime::parse_iso(&iso).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engines::exiftool::tags::Value;
+
+    #[test]
+    fn the_files_own_dates_are_read_from_its_tags() {
+        use crate::engines::exiftool::capability::Capability;
+        use crate::engines::timestamps::rules::TimestampKind;
+
+        let row = |group: &str, location: &str, document: &str, name: &str, value: &str| TagRow {
+            group: group.into(),
+            location: location.into(),
+            category: "Time".into(),
+            document: document.into(),
+            name: name.into(),
+            description: String::new(),
+            value: value.into(),
+            number: None,
+            value_truncated: false,
+        };
+        let report = |tags: Vec<TagRow>, can_edit: bool| MediaReport {
+            file_type: "JPEG".into(),
+            mime_type: "image/jpeg".into(),
+            capability: Capability {
+                kind: MediaKind::Image,
+                can_edit,
+                can_strip: true,
+                reason: None,
+            },
+            findings: Vec::new(),
+            fields: Vec::new(),
+            tags,
+            tags_truncated: false,
+            warnings: Vec::new(),
+            deep_scan: false,
+        };
+        let picture = report(
+            vec![
+                row(
+                    "EXIF",
+                    "ExifIFD",
+                    "Main",
+                    "DateTimeOriginal",
+                    "2024:05:31 14:30:00",
+                ),
+                row("EXIF", "ExifIFD", "Main", "OffsetTimeOriginal", "+02:00"),
+                row("EXIF", "IFD0", "Main", "ModifyDate", "2024:06:01 09:00:00"),
+                row(
+                    "EXIF",
+                    "ExifIFD",
+                    "Main",
+                    "CreateDate",
+                    "0000:00:00 00:00:00",
+                ),
+                row("XMP", "XMP-photoshop", "Main", "DateCreated", "2024:05:31"),
+                row(
+                    "XMP",
+                    "XMP-xmp",
+                    "Main",
+                    "MetadataDate",
+                    "2024:06:01 09:00:00.5Z",
+                ),
+                row(
+                    "EXIF",
+                    "ExifIFD",
+                    "Doc1",
+                    "DateTimeOriginal",
+                    "2020:01:01 00:00:00",
+                ),
+                row("EXIF", "IFD0", "Main", "Make", "2024:05:31 14:30:00"),
+            ],
+            true,
+        );
+        let times = internal_timestamps(&picture);
+        let shown: Vec<(TimestampKind, &str, String, bool)> = times
+            .iter()
+            .map(|entry| {
+                (
+                    entry.kind,
+                    entry.group.as_str(),
+                    entry.value.to_iso_string(),
+                    entry.writable,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    TimestampKind::Created,
+                    "EXIF (ExifIFD)",
+                    "2024-05-31T14:30:00+02:00".to_owned(),
+                    true
+                ),
+                (
+                    TimestampKind::Modified,
+                    "EXIF (IFD0)",
+                    "2024-06-01T09:00:00".to_owned(),
+                    false
+                ),
+                (
+                    TimestampKind::MetadataModified,
+                    "XMP (XMP-xmp)",
+                    "2024-06-01T09:00:00.5000000Z".to_owned(),
+                    false
+                ),
+            ]
+        );
+        assert!(!internal_timestamps(&report(picture.tags.clone(), false))[0].writable);
+
+        // A video's header dates are UTC; Apple's creation date keeps its zone.
+        let video = report(
+            vec![
+                row(
+                    "QuickTime",
+                    "QuickTime",
+                    "Main",
+                    "CreateDate",
+                    "2024:05:31 12:30:00",
+                ),
+                row(
+                    "QuickTime",
+                    "Track1",
+                    "Main",
+                    "TrackCreateDate",
+                    "2024:05:31 12:30:00",
+                ),
+                row(
+                    "QuickTime",
+                    "Keys",
+                    "Main",
+                    "CreationDate",
+                    "2024:05:31 14:30:00+02:00",
+                ),
+            ],
+            false,
+        );
+        let times: Vec<String> = internal_timestamps(&video)
+            .iter()
+            .map(|entry| entry.value.to_iso_string())
+            .collect();
+        assert_eq!(times, ["2024-05-31T12:30:00Z", "2024-05-31T14:30:00+02:00"]);
+    }
 
     fn tag(family0: &str, family1: &str, family2: &str, name: &str, value: Value) -> Tag {
         Tag {

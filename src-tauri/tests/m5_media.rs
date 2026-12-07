@@ -31,9 +31,11 @@ use metaforge_lib::engines::exiftool::launch_spec;
 use metaforge_lib::engines::exiftool::sidecar::run_once;
 use metaforge_lib::engines::media::report::FindingKind;
 use metaforge_lib::engines::media::{
-    MediaReport, MediaService, MediaStripRequest, inspect_media, save_media_edit, save_media_strip,
+    MediaReport, MediaService, MediaStripRequest, inspect_media, prepare_media_strip,
+    save_media_edit, save_media_strip,
 };
 use metaforge_lib::error::AppError;
+use metaforge_lib::prepared::commit_checked;
 use metaforge_lib::registry::{FileId, FileRegistry, Registration};
 use metaforge_lib::safety::replace::{ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps};
 use metaforge_lib::safety::staging::StagingJournal;
@@ -926,6 +928,83 @@ fn strip_removes_what_pictures_reveal_and_keeps_their_pixels_orientation_and_col
         // Nothing to report: ExifTool's warning about the profile it copied back is not passed on.
         assert_eq!(outcome.warnings, Vec::<String>::new(), "{}", case.name);
     }
+    scratch.assert_nothing_left_behind(&[&scratch.docs()]);
+}
+
+/// Two-phase saves (PLAN M6): a prepared Strip waits in the private folder with the tags it changes, and
+/// the commit saves exactly the file that was checked.
+#[test]
+fn a_prepared_strip_lists_the_tags_it_changes_and_saves_exactly_that() {
+    let Some(scratch) = Scratch::new("prepared") else {
+        return;
+    };
+    let path = scratch.write("photo.jpg", &encode(ImageFormat::Jpeg));
+    scratch.plant(&path, &[&EXIF[..], &XMP[..]].concat());
+    let before = fs::read(&path).unwrap();
+    let id = scratch.add(&path);
+
+    let change = prepare_media_strip(
+        &scratch.service,
+        &scratch.registry,
+        id,
+        &MediaStripRequest::default(),
+        false,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    // Nothing is written beside the original before the commit.
+    assert_eq!(names_in(&scratch.docs()), ["photo.jpg"]);
+    assert!(
+        change
+            .output
+            .path()
+            .starts_with(scratch.root.join("sidecar").join("tmp"))
+    );
+
+    let row = |section: &str, name: &str| {
+        change
+            .diff
+            .rows
+            .iter()
+            .find(|row| row.section == section && row.name == name)
+            .map(|row| (row.before.clone(), row.after.clone()))
+    };
+    assert_eq!(
+        row("EXIF (IFD0)", "Artist"),
+        Some((Some("Alex Mercer".to_owned()), None))
+    );
+    assert_eq!(
+        row("EXIF (IFD0)", "Make"),
+        Some((Some("SynthCam".to_owned()), None))
+    );
+    let (creator, after) = row("XMP (XMP-dc)", "Creator").unwrap();
+    assert!(creator.unwrap().contains("Alex Mercer"));
+    assert_eq!(after, None);
+    // How the picture is shown is kept: not listed.
+    assert!(
+        change.diff.rows.iter().all(|row| row.name != "Orientation"),
+        "{:#?}",
+        change.diff.rows
+    );
+    assert!(change.diff.unchanged >= 1);
+
+    let checked = fs::read(change.output.path()).unwrap();
+    let outcome = saved(commit_checked(
+        &change,
+        &scratch.journal,
+        &scratch.registry,
+        copy_mode("_clean"),
+        TargetOsTimestamps::default(),
+        &AtomicBool::new(false),
+    ));
+    assert_eq!(fs::read(&outcome.output_path).unwrap(), checked);
+    assert_eq!(
+        planted_left(&scratch.tags(&outcome.output_path)),
+        Vec::<String>::new()
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    // The prepared file goes with the change.
+    drop(change);
     scratch.assert_nothing_left_behind(&[&scratch.docs()]);
 }
 

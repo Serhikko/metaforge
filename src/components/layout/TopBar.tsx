@@ -14,7 +14,12 @@ function ExifToolBadge({ status }: { status: ExifToolStatus }) {
         </Badge>
       );
     case "ready":
-      return (
+      // A warning says something on this computer can change how ExifTool runs (Perl settings in the registry).
+      return status.warning ? (
+        <Badge tone="warning" title={visibleText(status.warning, 600)}>
+          <AlertTriangle /> ExifTool {visibleText(status.version, 32)}: see warning
+        </Badge>
+      ) : (
         <Badge tone="success" title="Bundled ExifTool answered the startup check">
           <CheckCircle2 /> ExifTool {visibleText(status.version, 32)}
         </Badge>
@@ -40,7 +45,7 @@ export function TopBar({ theme, onToggleTheme, exiftool }: { theme: Theme; onTog
       <div className="flex items-center gap-2">
         <span className="grid size-6 place-items-center rounded-md bg-primary text-xs font-semibold text-primary-foreground">M</span>
         <span className="text-sm font-semibold tracking-tight">MetaForge</span>
-        <span className="text-xs text-muted-foreground">M4 preview</span>
+        <span className="text-xs text-muted-foreground">Preview</span>
       </div>
       <div className="flex items-center gap-2">
         <ExifToolBadge status={exiftool} />

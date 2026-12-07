@@ -385,23 +385,40 @@ pub fn set_os_timestamps(
     if created.is_none() && modified.is_none() {
         return Ok(read_basic_times(&open_attributes_only(path)?)?);
     }
-    let mut times = FileTimes::new();
-    if let Some(created) = created {
-        times = times.set_created(created);
-    }
-    if let Some(modified) = modified {
-        times = times.set_modified(modified);
-    }
+    set_os_timestamps_checked(path, |_| Ok(()), created, modified).map(|(times, _)| times)
+}
+
+/// As [`set_os_timestamps`], but nothing is set unless `check` accepts the handle the times are set
+/// through (that it is still the file the caller means: a path can lead to another file by then). Also
+/// returns the file's snapshot through that handle afterwards, so the caller can tell its own change from
+/// a later one by another program.
+pub fn set_os_timestamps_checked(
+    path: &Path,
+    check: impl FnOnce(&File) -> Result<(), AppError>,
+    created: Option<SystemTime>,
+    modified: Option<SystemTime>,
+) -> Result<(RawOsTimes, super::Snapshot), AppError> {
+    validate_os_timestamps(created, modified)?;
     let file = open_for_attribute_update(path)?;
-    file.set_times(times).map_err(|error| {
-        // The file system rejected the value itself (FAT stores only 1980 to 2107).
-        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-            AppError::InvalidTimestamp
-        } else {
-            AppError::from(error)
+    check(&file)?;
+    if created.is_some() || modified.is_some() {
+        let mut times = FileTimes::new();
+        if let Some(created) = created {
+            times = times.set_created(created);
         }
-    })?;
-    Ok(read_basic_times(&file)?)
+        if let Some(modified) = modified {
+            times = times.set_modified(modified);
+        }
+        file.set_times(times).map_err(|error| {
+            // The file system rejected the value itself (FAT stores only 1980 to 2107).
+            if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                AppError::InvalidTimestamp
+            } else {
+                AppError::from(error)
+            }
+        })?;
+    }
+    Ok((read_basic_times(&file)?, super::snapshot_handle(&file)?))
 }
 
 /// Replaces `target` with `replacement` via `ReplaceFileW`, which keeps the target's Created time,

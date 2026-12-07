@@ -21,12 +21,13 @@ use super::residue::{self, Edited, Policy};
 use super::xmp::{self, Field, OldPacket};
 use super::{
     Checked, INEXACT_TEXT, Qpdf, Verified, crosscheck, holds_text, is_info_dict, is_xmp_stream,
-    json_error, judge, min_version_arg, pointer_counts, random_id, reachable, read_changeable,
-    save_checked, typed_as_other_part, unpack, verify_written, write_update,
+    json_error, judge, min_version_arg, pointer_counts, prepare_checked, random_id, reachable,
+    read_changeable, save_checked, typed_as_other_part, unpack, verify_written, write_update,
 };
 use crate::engines::FieldEdit;
 use crate::engines::timestamps::typed_time::TypedTime;
 use crate::error::AppError;
+use crate::prepared::CheckedChange;
 use crate::registry::{FileId, FileRegistry};
 use crate::safety::replace::{ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps};
 use crate::safety::staging::{PrivateTempFile, StagingJournal};
@@ -98,6 +99,26 @@ pub fn save_pdf_edit(
         mode,
         final_os_times,
         allow_cloud_recall,
+        |qpdf, input| edit_private(qpdf, input, request, &changes),
+    )
+}
+
+/// Edit's work and checks, as [`save_pdf_edit`] does them, without saving: the checked copy stays in the
+/// private folder, with the values it changes, until it is committed (two-phase saves, PLAN M6).
+pub fn prepare_pdf_edit(
+    qpdf: &Qpdf,
+    registry: &FileRegistry,
+    id: FileId,
+    request: &PdfEditRequest,
+    allow_cloud_recall: bool,
+) -> Result<CheckedChange, AppError> {
+    let changes = changes(request)?;
+    prepare_checked(
+        qpdf,
+        registry,
+        id,
+        allow_cloud_recall,
+        true,
         |qpdf, input| edit_private(qpdf, input, request, &changes),
     )
 }

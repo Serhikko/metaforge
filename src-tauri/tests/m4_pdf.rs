@@ -9,16 +9,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use metaforge_lib::engines::FieldEdit;
 use metaforge_lib::engines::exiftool::launch_spec;
 use metaforge_lib::engines::pdf::xmp::{self, Field, PdfaId};
 use metaforge_lib::engines::pdf::{
     InfoValue, MAX_PDF_BYTES, PdfEditRequest, PdfReport, PdfStripRequest, Qpdf, SharedInfo,
-    inspect_pdf, inspect_pdf_reader, save_pdf_edit, save_pdf_strip,
+    inspect_pdf, inspect_pdf_reader, prepare_pdf_strip, save_pdf_edit, save_pdf_strip,
 };
 use metaforge_lib::engines::timestamps::typed_time::TypedTime;
 use metaforge_lib::error::AppError;
+use metaforge_lib::prepared::commit_checked;
 use metaforge_lib::registry::{FileId, FileRegistry, Registration};
 use metaforge_lib::safety::replace::{ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps};
 use metaforge_lib::safety::staging::StagingJournal;
@@ -512,6 +514,96 @@ fn strip_removes_metadata_and_keeps_content_exactly() {
     let (first_again, second_again) = ids(&fs::read(&again.output_path).unwrap());
     assert_ne!(first_again, first);
     assert_ne!(second_again, second);
+    scratch.assert_private_folder_empty();
+}
+
+/// Two-phase saves (PLAN M6): a prepared Strip waits in the private folder with the values it changes, and
+/// the commit saves exactly the file that was checked.
+#[test]
+fn a_prepared_strip_lists_what_it_changes_and_saves_exactly_that() {
+    let Some(scratch) = Scratch::new("prepared") else {
+        return;
+    };
+    let original = rich_pdf();
+    let path = scratch.write("report.pdf", &original);
+    let id = scratch.add(&path);
+
+    let change = prepare_pdf_strip(
+        &scratch.qpdf,
+        &scratch.registry,
+        id,
+        &PdfStripRequest::default(),
+        false,
+    )
+    .unwrap();
+    // Nothing is written beside the original before the commit.
+    assert_eq!(scratch.docs_entries(), ["report.pdf"]);
+    assert!(
+        change
+            .output
+            .path()
+            .starts_with(scratch.root.join("private"))
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+
+    let row = |section: &str, name: &str| {
+        change
+            .diff
+            .rows
+            .iter()
+            .find(|row| row.section == section && row.name == name)
+            .map(|row| (row.before.clone(), row.after.clone()))
+    };
+    let removed = |text: &str| Some((Some(text.to_owned()), None));
+    assert_eq!(
+        row("Document information", "Author"),
+        removed("Jane Example")
+    );
+    assert_eq!(
+        row("Document information", "Title"),
+        removed("\u{0422}\u{0435}\u{0441}\u{0442}")
+    );
+    assert_eq!(
+        row("Document information", "Producer"),
+        removed("Fictional Writer 1.0")
+    );
+    assert_eq!(
+        row("Other metadata", "Application data (PieceInfo)"),
+        removed("2")
+    );
+    assert_eq!(row("Other metadata", "Page thumbnails"), removed("1"));
+    // Both identifiers are new.
+    for name in ["Identifier, first string", "Identifier, second string"] {
+        let (before, after) = row("File", name).unwrap();
+        assert_eq!(before.as_deref(), Some(ORIGINAL_ID), "{name}");
+        let after = after.unwrap();
+        assert_ne!(after, ORIGINAL_ID, "{name}");
+        assert_eq!(after.len(), 32, "{name}");
+    }
+    // Strip keeps the comments' authors: not listed.
+    assert_eq!(
+        row("Other metadata", "Comments that carry an author's name"),
+        None
+    );
+    assert!(change.diff.unchanged >= 1);
+
+    let checked = fs::read(change.output.path()).unwrap();
+    let outcome = commit_checked(
+        &change,
+        &scratch.journal,
+        &scratch.registry,
+        SaveMode::Copy {
+            suffix: "_clean".to_owned(),
+        },
+        TargetOsTimestamps::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(fs::read(&outcome.output_path).unwrap(), checked);
+    assert!(has_warning(&outcome, "PDF/A"));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    // The prepared file goes with the change.
+    drop(change);
     scratch.assert_private_folder_empty();
 }
 

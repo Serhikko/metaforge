@@ -9,8 +9,11 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
+use serde::Serialize;
+
 use crate::error::AppError;
-use crate::platform;
+use crate::platform::{self, RawOsTimes, Snapshot};
+use crate::registry::compare_snapshots;
 use precision::TimestampProducer;
 use rules::{
     ArchiveTimestampSummary, CloudEvidence, CloudSyncInfo, InternalTimestampEntry,
@@ -67,7 +70,8 @@ pub fn build_timestamp_report(
 }
 
 /// What [`apply_os_timestamps`] left on disk.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppliedOsTimestamps {
     /// The Created and Modified times as stored afterwards, read back from the file. On a drive with
     /// coarse timestamps (FAT: 2 seconds) these differ from the request; show these, not the request.
@@ -87,6 +91,39 @@ pub fn apply_os_timestamps(
     path: &Path,
     created: Option<TypedTime>,
     modified: Option<TypedTime>,
+) -> Result<AppliedOsTimestamps, AppError> {
+    apply(created, modified, |created, modified| {
+        platform::set_os_timestamps(path, created, modified)
+    })
+}
+
+/// As [`apply_os_timestamps`] for a file the user added: nothing is set unless the file at `path` still
+/// matches `expected` on the very handle the times are set through. Also returns the file's snapshot
+/// through that handle afterwards, which is the file as this change left it.
+pub fn apply_os_timestamps_to(
+    path: &Path,
+    expected: Snapshot,
+    created: Option<TypedTime>,
+    modified: Option<TypedTime>,
+) -> Result<(AppliedOsTimestamps, Snapshot), AppError> {
+    let mut after = None;
+    let applied = apply(created, modified, |created, modified| {
+        let (times, snapshot) = platform::set_os_timestamps_checked(
+            path,
+            |file| compare_snapshots(expected, platform::snapshot_handle(file)?),
+            created,
+            modified,
+        )?;
+        after = Some(snapshot);
+        Ok(times)
+    })?;
+    Ok((applied, after.ok_or(AppError::Internal)?))
+}
+
+fn apply(
+    created: Option<TypedTime>,
+    modified: Option<TypedTime>,
+    set: impl FnOnce(Option<SystemTime>, Option<SystemTime>) -> Result<RawOsTimes, AppError>,
 ) -> Result<AppliedOsTimestamps, AppError> {
     let mut notes = Vec::new();
     let mut resolve = |label: &str, value: Option<TypedTime>| {
@@ -108,7 +145,7 @@ pub fn apply_os_timestamps(
     };
     let created_wanted = resolve("Created", created)?;
     let modified_wanted = resolve("Modified", modified)?;
-    let stored = platform::set_os_timestamps(path, created_wanted, modified_wanted)?;
+    let stored = set(created_wanted, modified_wanted)?;
     let differs =
         |wanted: Option<SystemTime>, got: Option<SystemTime>| wanted.is_some() && wanted != got;
     if differs(created_wanted, stored.created) || differs(modified_wanted, stored.modified) {

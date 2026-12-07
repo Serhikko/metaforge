@@ -11,13 +11,22 @@
     "allow-forget-file",
     "allow-check-file",
     "allow-exiftool-status",
-    "allow-inspect-pdf",
-    "allow-strip-pdf",
-    "allow-edit-pdf",
     "allow-list-other-streams",
+    "allow-identify-file",
+    "allow-inspect-pdf",
     "allow-inspect-media",
-    "allow-strip-media",
-    "allow-edit-media",
-    "allow-cancel-media-save"
+    "allow-inspect-office",
+    "allow-inspect-timestamps",
+    "allow-set-os-timestamps",
+    "allow-prepare-strip-pdf",
+    "allow-prepare-edit-pdf",
+    "allow-prepare-strip-media",
+    "allow-prepare-edit-media",
+    "allow-prepare-office-save",
+    "allow-cancel-media-save",
+    "allow-commit-prepared",
+    "allow-discard-prepared",
+    "allow-get-preferences",
+    "allow-set-theme"
   ]
 }

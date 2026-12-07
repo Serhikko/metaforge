@@ -156,6 +156,11 @@ pub enum AppError {
         "MetaForge could not use its own working folder ({0}). Your original file was not modified."
     )]
     PrivateFolder(String),
+    /// The change a commit names is no longer held: it was saved, discarded, or replaced by a newer one.
+    #[error(
+        "This change is no longer prepared, so nothing was saved. Prepare it again. Your original file was not modified."
+    )]
+    PreparedChangeGone,
     #[error("Something went wrong inside MetaForge. Please report this.")]
     Internal,
 }
@@ -206,6 +211,7 @@ impl AppError {
             Self::MediaTooMuchMetadata => "media_too_much_metadata",
             Self::SaveCancelled => "save_cancelled",
             Self::PrivateFolder(_) => "private_folder",
+            Self::PreparedChangeGone => "prepared_change_gone",
             Self::Internal => "internal",
         }
     }

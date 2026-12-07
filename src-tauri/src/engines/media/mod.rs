@@ -28,10 +28,10 @@ mod structure;
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -48,14 +48,13 @@ use crate::engines::exiftool::reader::OUTPUT_CAP;
 use crate::engines::exiftool::sidecar::{Stopped, Watch, run_once_until, run_watched};
 use crate::engines::exiftool::tags::{FileTags, Tag, Value, parse};
 use crate::error::AppError;
+use crate::prepared::{
+    CheckedChange, DiffValue, SaveDiff, commit_checked, copy_unless_cancelled, stop_if_cancelled,
+};
 use crate::registry::{FileId, FileRegistry};
 use crate::router::{RouteDecision, route_reader};
-use crate::safety::replace::{
-    ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps, commit_staged_file,
-};
-use crate::safety::staging::{
-    PrivateTempFile, STAGING_MARKER, StagedFile, StagingJournal, check_free_space, same_contents,
-};
+use crate::safety::replace::{ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps};
+use crate::safety::staging::{PrivateTempFile, STAGING_MARKER, StagingJournal, check_free_space};
 pub use report::MediaReport;
 use report::kinds_of;
 pub use service::MediaService;
@@ -277,17 +276,23 @@ pub fn save_media_strip(
     allow_cloud_recall: bool,
     cancel: &AtomicBool,
 ) -> Result<ReplaceOutcome, SaveError> {
-    save_checked(
-        service,
-        journal,
-        registry,
-        id,
-        mode,
-        final_os_times,
-        allow_cloud_recall,
-        cancel,
-        |job| strip_private(job, request),
-    )
+    let change = prepare_media_strip(service, registry, id, request, allow_cloud_recall, cancel)?;
+    commit_checked(&change, journal, registry, mode, final_os_times, cancel)
+}
+
+/// Strip's work and checks, as [`save_media_strip`] does them, without saving: the checked copy stays in
+/// the private folder, with the values it changes, until it is committed (two-phase saves, PLAN M6).
+pub fn prepare_media_strip(
+    service: &MediaService,
+    registry: &FileRegistry,
+    id: FileId,
+    request: &MediaStripRequest,
+    allow_cloud_recall: bool,
+    cancel: &AtomicBool,
+) -> Result<CheckedChange, AppError> {
+    prepare_checked(service, registry, id, allow_cloud_recall, cancel, |job| {
+        strip_private(job, request)
+    })
 }
 
 /// Edit (PLAN §5.3): writes the requested fields of an image and saves it through the safe-replace
@@ -304,19 +309,25 @@ pub fn save_media_edit(
     allow_cloud_recall: bool,
     cancel: &AtomicBool,
 ) -> Result<ReplaceOutcome, SaveError> {
+    let change = prepare_media_edit(service, registry, id, request, allow_cloud_recall, cancel)?;
+    commit_checked(&change, journal, registry, mode, final_os_times, cancel)
+}
+
+/// Edit's work and checks, as [`save_media_edit`] does them, without saving (see
+/// [`prepare_media_strip`]).
+pub fn prepare_media_edit(
+    service: &MediaService,
+    registry: &FileRegistry,
+    id: FileId,
+    request: &MediaEditRequest,
+    allow_cloud_recall: bool,
+    cancel: &AtomicBool,
+) -> Result<CheckedChange, AppError> {
     check_request(request)?;
     let request = request.normalized();
-    save_checked(
-        service,
-        journal,
-        registry,
-        id,
-        mode,
-        final_os_times,
-        allow_cloud_recall,
-        cancel,
-        |job| edit_private(job, &request),
-    )
+    prepare_checked(service, registry, id, allow_cloud_recall, cancel, |job| {
+        edit_private(job, &request)
+    })
 }
 
 /// One save's private copy and what it needs to work on it.
@@ -330,41 +341,28 @@ struct Job<'a> {
     cancel: &'a AtomicBool,
 }
 
-/// A checked output in the private folder, and what to tell the user about it.
+/// A checked output in the private folder, what to tell the user about it, and the values it changes.
 struct Checked {
     output: PrivateTempFile,
     notes: Vec<String>,
+    diff: SaveDiff,
 }
 
-/// The save every media change shares (as the PDF engine's): the verified original is copied into a
-/// private file, `work` turns it into a checked output, and the output is copied into a staged file beside
-/// the original, compared byte for byte and committed. The outcome's warnings end with `work`'s notes.
-#[allow(clippy::too_many_arguments)]
-fn save_checked(
+/// The work every media change shares before it is saved (as the PDF engine's): the verified original is
+/// copied into a private file and `work` turns that copy into a checked output. Saving it is
+/// [`commit_checked`]'s, which copies the output into a staged file beside the original, compares it byte
+/// for byte and commits it.
+fn prepare_checked(
     service: &MediaService,
-    journal: &Arc<StagingJournal>,
     registry: &FileRegistry,
     id: FileId,
-    mode: SaveMode,
-    final_os_times: TargetOsTimestamps,
     allow_cloud_recall: bool,
     cancel: &AtomicBool,
     work: impl FnOnce(&Job) -> Result<Checked, AppError>,
-) -> Result<ReplaceOutcome, SaveError> {
+) -> Result<CheckedChange, AppError> {
     let tools = service.tools()?;
     let writable = service.writable()?;
     let mut verified_input = registry.open_verified(id, allow_cloud_recall)?;
-    let parent = verified_input
-        .path
-        .parent()
-        .ok_or(AppError::Internal)?
-        .to_path_buf();
-    let hint = verified_input
-        .path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("media")
-        .to_owned();
     let extension = extension_of(&verified_input.path);
     let size = verified_input.snapshot.size;
     // The copy, ExifTool's output and a copy of the input when nothing was removed may all exist at once.
@@ -388,54 +386,47 @@ fn save_checked(
     let checked = work(&job)?;
     drop(input);
     stop_if_cancelled(cancel)?;
+    Ok(CheckedChange {
+        id,
+        original: verified_input.path,
+        snapshot: verified_input.snapshot,
+        output: checked.output,
+        notes: checked.notes,
+        diff: checked.diff,
+    })
+}
 
-    let output_len = std::fs::metadata(checked.output.path())
-        .map_err(AppError::private)?
-        .len();
-    let mut staged = StagedFile::create_in(journal, &parent, &hint, output_len)?;
-    {
-        let writer = staged.writer()?;
-        let mut source = File::open(checked.output.path()).map_err(AppError::private)?;
-        copy_unless_cancelled(
-            &mut source,
-            writer,
-            cancel,
-            AppError::private,
-            AppError::from,
-        )?;
-    }
-    let reference = checked.output.path().to_path_buf();
-    let verified_staged =
-        staged.verify_with(|staged_path| match same_contents(staged_path, &reference) {
-            Ok(true) => Ok(()),
-            _ => Err(()),
-        })?;
-    drop(checked.output);
+/// The values a media change alters: every tag of both readings but ExifTool's own, the file system's
+/// and the composite tags (which ExifTool works out from others), by group and name.
+fn tag_diff(before: &FileTags, after: &FileTags) -> SaveDiff {
+    let values = |tags: &FileTags| -> Vec<DiffValue> {
+        tags.tags
+            .iter()
+            .filter(|tag| {
+                !matches!(
+                    tag.family0.as_str(),
+                    "File" | "System" | "ExifTool" | "Composite"
+                )
+            })
+            .map(|tag| DiffValue::new(diff_section(tag), &tag.name, tag.text()))
+            .collect()
+    };
+    SaveDiff::compare(&values(before), &values(after))
+}
 
-    // The last moment a cancel can stop the save: from here on it is committed or rolled back.
-    stop_if_cancelled(cancel)?;
-    let is_in_place = matches!(mode, SaveMode::OverwriteInPlace { .. });
-    match commit_staged_file(
-        verified_staged,
-        &verified_input.path,
-        verified_input.snapshot,
-        mode,
-        final_os_times,
-    ) {
-        Ok(mut outcome) => {
-            if is_in_place && let Some(placed) = outcome.placed {
-                let _ = registry.refresh_after_save(id, placed);
-            }
-            outcome.warnings.extend(checked.notes);
-            Ok(outcome)
-        }
-        Err(failure) => {
-            if let Some(original_after) = failure.original_after {
-                let _ = registry.refresh_after_save(id, original_after);
-            }
-            Err(failure)
-        }
+/// Where a tag is kept, as a diff shows it: `EXIF (IFD0)`, `XMP (XMP-dc)`, `QuickTime (Track1)`, and the
+/// embedded document it is in, if not the file itself.
+fn diff_section(tag: &Tag) -> String {
+    let mut section = if tag.family1.is_empty() || tag.family1 == tag.family0 {
+        tag.family0.clone()
+    } else {
+        format!("{} ({})", tag.family0, tag.family1)
+    };
+    if !tag.document.is_empty() && tag.document != "Main" {
+        section.push_str(", ");
+        section.push_str(&tag.document);
     }
+    section
 }
 
 fn strip_private(job: &Job, request: &MediaStripRequest) -> Result<Checked, AppError> {
@@ -514,7 +505,12 @@ fn strip_private(job: &Job, request: &MediaStripRequest) -> Result<Checked, AppE
     if video {
         notes.extend(timed_residue(job, &output));
     }
-    Ok(Checked { output, notes })
+    let diff = tag_diff(&before, &after);
+    Ok(Checked {
+        output,
+        notes,
+        diff,
+    })
 }
 
 /// For a TIFF Strip, `-EXIF:Name=` for every tag of the file's image directories that is not one of
@@ -647,7 +643,12 @@ fn edit_private(job: &Job, request: &MediaEditRequest) -> Result<Checked, AppErr
         notes.extend(iptc_cut(&after, change));
     }
     notes.extend(old_values_left(&before, &after, request));
-    Ok(Checked { output, notes })
+    let diff = tag_diff(&before, &after);
+    Ok(Checked {
+        output,
+        notes,
+        diff,
+    })
 }
 
 /// Whether the file's IPTC must be switched to UTF-8 to hold the new values: ExifTool writes IPTC in the
@@ -1428,40 +1429,6 @@ fn timed_residue(job: &Job, output: &PrivateTempFile) -> Vec<String> {
         "{label} They still hold timed metadata that MetaForge cannot remove: {} values in {samples} samples, {locations} of them locations.",
         timed.len()
     )]
-}
-
-/// Ends the save when the user has asked to cancel it.
-fn stop_if_cancelled(cancel: &AtomicBool) -> Result<(), AppError> {
-    if cancel.load(Ordering::Relaxed) {
-        Err(AppError::SaveCancelled)
-    } else {
-        Ok(())
-    }
-}
-
-/// Copies what `reader` yields into `writer`, as `io::copy` does, and returns how many bytes that was.
-/// Stopped with [`AppError::SaveCancelled`] as soon as `cancel` is set; a failure to read or to write is
-/// told by `read_error` or `write_error`, as the file it happened on calls for.
-fn copy_unless_cancelled(
-    reader: &mut impl Read,
-    writer: &mut impl Write,
-    cancel: &AtomicBool,
-    read_error: fn(io::Error) -> AppError,
-    write_error: fn(io::Error) -> AppError,
-) -> Result<u64, AppError> {
-    let mut buffer = vec![0u8; 1024 * 1024];
-    let mut copied = 0u64;
-    loop {
-        stop_if_cancelled(cancel)?;
-        let read = match reader.read(&mut buffer) {
-            Ok(0) => return Ok(copied),
-            Ok(read) => read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(read_error(error)),
-        };
-        writer.write_all(&buffer[..read]).map_err(write_error)?;
-        copied += read as u64;
-    }
 }
 
 fn refusal(capability: &Capability) -> AppError {

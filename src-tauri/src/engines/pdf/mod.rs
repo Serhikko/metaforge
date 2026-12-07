@@ -40,19 +40,20 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 
+use crate::engines::timestamps::precision::TimestampProducer;
+use crate::engines::timestamps::rules::{InternalTimestampEntry, TimestampKind};
+use crate::engines::timestamps::typed_time::TypedTime;
 use crate::error::AppError;
+use crate::prepared::{CheckedChange, DiffValue, SaveDiff, commit_checked};
 use crate::registry::{FileId, FileRegistry};
 use crate::router::{RouteDecision, route_reader};
-use crate::safety::replace::{
-    ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps, commit_staged_file,
-};
-use crate::safety::staging::{
-    PrivateTempFile, StagedFile, StagingJournal, check_free_space, same_contents,
-};
-pub use edit::{PdfEditRequest, save_pdf_edit};
+use crate::safety::replace::{ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps};
+use crate::safety::staging::{PrivateTempFile, StagingJournal, check_free_space};
+pub use edit::{PdfEditRequest, prepare_pdf_edit, save_pdf_edit};
 use json::{JsonError, Node, PdfJson, PdfObject, is_reference, update_document};
 pub use qpdf::Qpdf;
 use qpdf::{Judgement, judge, only_inherited_warnings};
@@ -133,7 +134,7 @@ const INEXACT_TEXT: &str =
 const INCONSISTENT_VERSION: &str = "This PDF's version details contradict each other in a way MetaForge cannot keep exactly, so it was not changed.";
 
 /// What a PDF carries, for display and for deciding how Strip may proceed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PdfReport {
     pub pdf_version: String,
@@ -196,6 +197,74 @@ pub enum InfoValue {
     Binary { bytes: usize },
     /// Anything else (a name, number or date in an unusual form), as qpdf wrote it.
     Other { raw: String },
+}
+
+/// The PDF's own dates, for the timestamp report (layer 1): the document information's creation and
+/// modification dates, when they are dates.
+pub fn internal_timestamps(report: &PdfReport) -> Vec<InternalTimestampEntry> {
+    report
+        .info
+        .iter()
+        .filter_map(|entry| {
+            let kind = match entry.key.as_str() {
+                "CreationDate" => TimestampKind::Created,
+                "ModDate" => TimestampKind::Modified,
+                _ => return None,
+            };
+            let InfoValue::Text { text, .. } = &entry.value else {
+                return None;
+            };
+            Some(InternalTimestampEntry {
+                group: "Document information".to_owned(),
+                tag: entry.key.clone(),
+                kind,
+                producer: TimestampProducer::Pdf,
+                value: parse_pdf_date(text)?,
+                writable: true,
+            })
+        })
+        .collect()
+}
+
+/// A PDF date (ISO 32000-1, 7.9.4): `D:YYYYMMDDHHmmSSOHH'mm'`, where the time and the zone may be left
+/// out. A date without its day, or that is not a date at all, is `None`. Without a zone it is a time of
+/// no zone; `Z` (whatever follows it) is UTC.
+pub fn parse_pdf_date(text: &str) -> Option<TypedTime> {
+    let text = text.trim();
+    let body = text.strip_prefix("D:").unwrap_or(text);
+    let digits_end = body
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(body.len());
+    let digits = &body[..digits_end];
+    if !(8..=14).contains(&digits.len()) || !digits.len().is_multiple_of(2) {
+        return None;
+    }
+    let part = |start: usize| digits.get(start..start + 2).unwrap_or("00");
+    let mut iso = format!(
+        "{}-{}-{}T{}:{}:{}",
+        &digits[0..4],
+        part(4),
+        part(6),
+        part(8),
+        part(10),
+        part(12)
+    );
+    let zone = &body[digits_end..];
+    if zone.starts_with('Z') {
+        iso.push('Z');
+    } else if let Some(sign) = zone.chars().next().filter(|c| matches!(c, '+' | '-')) {
+        let rest = zone[1..].trim_end_matches('\'');
+        let (hours, minutes) = rest.split_once('\'').unwrap_or((rest, "00"));
+        let two_digits = |s: &str| s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit());
+        if !two_digits(hours) || !two_digits(minutes) {
+            return None;
+        }
+        iso.push_str(&format!("{sign}{hours}:{minutes}"));
+    } else if !zone.is_empty() {
+        return None;
+    }
+    TypedTime::parse_iso(&iso).ok()
 }
 
 /// Options for [`save_pdf_strip`]. The first two are off, and document information that another part of
@@ -277,11 +346,62 @@ pub fn save_pdf_strip(
     )
 }
 
-/// The save every PDF change shares: the verified original is copied into a private file, `work` turns
-/// that copy into a checked output (with a qpdf runner whose deadlines fit the file's size,
-/// [`Qpdf::for_file_of`]), and the output is copied into a staged file beside the original, compared byte
-/// for byte and committed by the safe-replace pipeline. The outcome's warnings end with the notes `work`
-/// returned.
+/// Strip's work and checks, as [`save_pdf_strip`] does them, without saving: the checked copy stays in
+/// the private folder, with the values it changes, until it is committed (two-phase saves, PLAN M6).
+pub fn prepare_pdf_strip(
+    qpdf: &Qpdf,
+    registry: &FileRegistry,
+    id: FileId,
+    request: &PdfStripRequest,
+    allow_cloud_recall: bool,
+) -> Result<CheckedChange, AppError> {
+    prepare_checked(
+        qpdf,
+        registry,
+        id,
+        allow_cloud_recall,
+        true,
+        |qpdf, input| strip_private(qpdf, input, request),
+    )
+}
+
+/// The work every PDF change shares before it is saved: the verified original is copied into a private
+/// file and `work` turns that copy into a checked output (with a qpdf runner whose deadlines fit the
+/// file's size, [`Qpdf::for_file_of`]). With `diff`, the values the change alters are read from both
+/// files ([`pdf_diff`]).
+fn prepare_checked(
+    qpdf: &Qpdf,
+    registry: &FileRegistry,
+    id: FileId,
+    allow_cloud_recall: bool,
+    diff: bool,
+    work: impl FnOnce(&Qpdf, &PrivateTempFile) -> Result<Checked, AppError>,
+) -> Result<CheckedChange, AppError> {
+    // Every copy is read back by ExifTool before it is saved ([`crosscheck`]): without it, nothing is done.
+    qpdf.exiftool().ok_or(AppError::PdfToolUnavailable)?;
+    let mut verified_input = registry.open_verified(id, allow_cloud_recall)?;
+    let size = verified_input.snapshot.size;
+    let input = copy_to_private(qpdf, &mut verified_input.file, size)?;
+    let runner = qpdf.for_file_of(size);
+    let checked = work(&runner, &input)?;
+    let diff = if diff {
+        pdf_diff(&runner, &input, &checked.output)?
+    } else {
+        SaveDiff::default()
+    };
+    Ok(CheckedChange {
+        id,
+        original: verified_input.path,
+        snapshot: verified_input.snapshot,
+        output: checked.output,
+        notes: checked.notes,
+        diff,
+    })
+}
+
+/// The save every PDF change shares: [`prepare_checked`], then [`commit_checked`], which copies the
+/// output into a staged file beside the original, compares it byte for byte and commits it. The outcome's
+/// warnings end with the notes `work` returned.
 #[allow(clippy::too_many_arguments)]
 fn save_checked(
     qpdf: &Qpdf,
@@ -293,65 +413,132 @@ fn save_checked(
     allow_cloud_recall: bool,
     work: impl FnOnce(&Qpdf, &PrivateTempFile) -> Result<Checked, AppError>,
 ) -> Result<ReplaceOutcome, SaveError> {
-    // Every copy is read back by ExifTool before it is saved ([`crosscheck`]): without it, nothing is done.
-    qpdf.exiftool().ok_or(AppError::PdfToolUnavailable)?;
-    let mut verified_input = registry.open_verified(id, allow_cloud_recall)?;
-    let parent = verified_input
-        .path
-        .parent()
-        .ok_or(AppError::Internal)?
-        .to_path_buf();
-    let hint = verified_input
-        .path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("pdf")
-        .to_owned();
-
-    let size = verified_input.snapshot.size;
-    let input = copy_to_private(qpdf, &mut verified_input.file, size)?;
-    let checked = work(&qpdf.for_file_of(size), &input)?;
-    drop(input);
-
-    let output_len = std::fs::metadata(checked.output.path())
-        .map_err(AppError::from)?
-        .len();
-    let mut staged = StagedFile::create_in(journal, &parent, &hint, output_len)?;
-    {
-        let writer = staged.writer()?;
-        let mut source = File::open(checked.output.path()).map_err(AppError::from)?;
-        io::copy(&mut source, writer).map_err(AppError::from)?;
-    }
-    let reference = checked.output.path().to_path_buf();
-    let verified_staged =
-        staged.verify_with(|staged_path| match same_contents(staged_path, &reference) {
-            Ok(true) => Ok(()),
-            _ => Err(()),
-        })?;
-    drop(checked.output);
-
-    let is_in_place = matches!(mode, SaveMode::OverwriteInPlace { .. });
-    match commit_staged_file(
-        verified_staged,
-        &verified_input.path,
-        verified_input.snapshot,
+    let change = prepare_checked(qpdf, registry, id, allow_cloud_recall, false, work)?;
+    commit_checked(
+        &change,
+        journal,
+        registry,
         mode,
         final_os_times,
-    ) {
-        Ok(mut outcome) => {
-            if is_in_place && let Some(placed) = outcome.placed {
-                let _ = registry.refresh_after_save(id, placed);
+        &AtomicBool::new(false),
+    )
+}
+
+/// Sections of a PDF change's diff.
+const DIFF_INFO: &str = "Document information";
+const DIFF_XMP: &str = "XMP (document)";
+const DIFF_FILE: &str = "File";
+const DIFF_OTHER: &str = "Other metadata";
+
+/// The values a PDF change alters, read from the private copy of the original and from the checked
+/// output as inspection reads them: the document information, the fields of the document's XMP packet, the
+/// file identifier, and how many of each other kind of metadata the file holds.
+fn pdf_diff(
+    qpdf: &Qpdf,
+    input: &PrivateTempFile,
+    output: &PrivateTempFile,
+) -> Result<SaveDiff, AppError> {
+    Ok(SaveDiff::compare(
+        &pdf_values(qpdf, input)?,
+        &pdf_values(qpdf, output)?,
+    ))
+}
+
+fn pdf_values(qpdf: &Qpdf, file: &PrivateTempFile) -> Result<Vec<DiffValue>, AppError> {
+    let (doc, judgement) = read_json(qpdf, file)?;
+    let findings = scan(&doc).map_err(json_error)?;
+    let report = report(&doc, &findings, judgement).map_err(json_error)?;
+    let mut values: Vec<DiffValue> = report
+        .info
+        .iter()
+        .map(|entry| {
+            let text = match &entry.value {
+                InfoValue::Text {
+                    text,
+                    truncated: false,
+                } => text.clone(),
+                InfoValue::Text {
+                    text,
+                    truncated: true,
+                } => format!("{text}..."),
+                InfoValue::Binary { bytes } => format!("({bytes} bytes that are not text)"),
+                InfoValue::Other { raw } => raw.clone(),
+            };
+            DiffValue::new(DIFF_INFO, entry.key.as_str(), text)
+        })
+        .collect();
+    if report.info_omitted > 0 {
+        values.push(DiffValue::new(
+            DIFF_INFO,
+            "Entries not listed",
+            report.info_omitted.to_string(),
+        ));
+    }
+    if let Some(reference) = document_packet_reference(&doc).map_err(json_error)? {
+        match edit::show_stream(qpdf, file, &reference)?.and_then(|bytes| xmp::read_packet(&bytes))
+        {
+            Some(packet) => {
+                for (field, texts) in &packet.fields {
+                    for text in texts {
+                        values.push(DiffValue::new(DIFF_XMP, field.info_key(), text.as_str()));
+                    }
+                }
+                if let Some(pdfa) = &packet.pdfa {
+                    let mut text = format!("part {}", pdfa.part);
+                    if let Some(conformance) = &pdfa.conformance {
+                        text.push_str(&format!(", conformance {conformance}"));
+                    }
+                    values.push(DiffValue::new(DIFF_XMP, "PDF/A identification", text));
+                }
+                if packet.pdfua {
+                    values.push(DiffValue::new(DIFF_XMP, "PDF/UA identification", "present"));
+                }
             }
-            outcome.warnings.extend(checked.notes);
-            Ok(outcome)
-        }
-        Err(failure) => {
-            if let Some(original_after) = failure.original_after {
-                let _ = registry.refresh_after_save(id, original_after);
-            }
-            Err(failure)
+            None => values.push(DiffValue::new(
+                DIFF_XMP,
+                "Packet",
+                "present, but MetaForge cannot read it",
+            )),
         }
     }
+    let trailer = doc.trailer().map_err(json_error)?;
+    if let Some(ids) = trailer
+        .dict()
+        .and_then(|t| t.get("/ID"))
+        .and_then(Node::as_array)
+    {
+        for (index, id) in ids.iter().enumerate() {
+            let name = match index {
+                0 => "Identifier, first string",
+                _ => "Identifier, second string",
+            };
+            // qpdf gives bytes as `b:` and hex digits, text as `u:` and the text.
+            let text = id.as_text().map(|text| match text.strip_prefix("b:") {
+                Some(hex) => hex.to_owned(),
+                None => text.strip_prefix("u:").unwrap_or(&text).to_owned(),
+            });
+            values.push(DiffValue::new(DIFF_FILE, name, text.unwrap_or_default()));
+        }
+    }
+    for (name, count) in [
+        ("XMP packets of other parts", report.object_metadata_count),
+        ("Application data (PieceInfo)", report.piece_info_count),
+        ("Page thumbnails", report.thumbnail_count),
+        (
+            "Producers' details outside the document information",
+            report.producer_info_count,
+        ),
+        (
+            "Comments that carry an author's name",
+            report.annotation_author_count,
+        ),
+        ("Objects nothing uses", report.unused_object_count),
+    ] {
+        if count > 0 {
+            values.push(DiffValue::new(DIFF_OTHER, name, count.to_string()));
+        }
+    }
+    Ok(values)
 }
 
 /// A checked output in the private folder, and what to tell the user about it.
@@ -1789,6 +1976,73 @@ fn find_all(file: &mut File, needle: &[u8]) -> io::Result<Vec<u64>> {
 mod tests {
     use super::*;
     use serde_json::value::RawValue;
+
+    #[test]
+    fn pdf_dates_are_read_with_their_zone_or_without_one() {
+        let iso = |text: &str| parse_pdf_date(text).map(TypedTime::to_iso_string);
+        assert_eq!(
+            iso("D:20200630081530Z"),
+            Some("2020-06-30T08:15:30Z".to_owned())
+        );
+        assert_eq!(
+            iso("D:20200630081530Z00'00'"),
+            Some("2020-06-30T08:15:30Z".to_owned())
+        );
+        assert_eq!(
+            iso("D:20200630081530-05'30'"),
+            Some("2020-06-30T08:15:30-05:30".to_owned())
+        );
+        assert_eq!(
+            iso("D:20200630081530+02'00"),
+            Some("2020-06-30T08:15:30+02:00".to_owned())
+        );
+        assert_eq!(
+            iso("D:20200630081530+02"),
+            Some("2020-06-30T08:15:30+02:00".to_owned())
+        );
+        assert_eq!(
+            iso("D:20200630081530"),
+            Some("2020-06-30T08:15:30".to_owned())
+        );
+        assert_eq!(iso("20200630"), Some("2020-06-30T00:00:00".to_owned()));
+        assert_eq!(iso("D:2020063008"), Some("2020-06-30T08:00:00".to_owned()));
+        // Without a day, with an odd number of digits, impossible or not a date at all.
+        for text in [
+            "D:202006",
+            "D:2020063",
+            "D:20201332",
+            "D:20200630081530X",
+            "D:20200630081530+5'00'",
+            "yesterday",
+            "",
+        ] {
+            assert_eq!(parse_pdf_date(text), None, "{text}");
+        }
+
+        let entry = |key: &str, text: &str| InfoEntry {
+            key: key.to_owned(),
+            value: InfoValue::Text {
+                text: text.to_owned(),
+                truncated: false,
+            },
+        };
+        let mut report = PdfReport {
+            info: vec![
+                entry("Title", "D:20200630081530Z"),
+                entry("CreationDate", "D:20200630081530Z"),
+                entry("ModDate", "not a date"),
+            ],
+            ..PdfReport::default()
+        };
+        let times = internal_timestamps(&report);
+        assert_eq!(times.len(), 1);
+        assert_eq!(times[0].tag, "CreationDate");
+        assert_eq!(times[0].kind, TimestampKind::Created);
+        report
+            .info
+            .push(entry("ModDate", "D:20210101000000+01'00'"));
+        assert_eq!(internal_timestamps(&report).len(), 2);
+    }
 
     fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
         let path =

@@ -8,6 +8,8 @@ mod events;
 mod ingest;
 mod navigation;
 pub mod platform;
+mod preferences;
+pub mod prepared;
 pub mod registry;
 pub mod router;
 pub mod safety;
@@ -21,6 +23,8 @@ use std::sync::Arc;
 use engines::exiftool::ExifToolService;
 use engines::media::MediaService;
 use engines::pdf::service::PdfService;
+use preferences::PreferencesStore;
+use prepared::{PreparedSaves, PrivateFolder};
 use registry::FileRegistry;
 use safety::staging::StagingJournal;
 use tauri::Manager;
@@ -31,20 +35,30 @@ pub fn run() -> tauri::Result<()> {
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(FileRegistry::default()))
         .manage(Arc::new(ExifToolService::default()))
+        .manage(Arc::new(PreparedSaves::default()))
         .invoke_handler(tauri::generate_handler![
             commands::pick_files,
             commands::list_files,
             commands::forget_file,
             commands::check_file,
             commands::exiftool_status,
-            commands::inspect_pdf,
-            commands::strip_pdf,
-            commands::edit_pdf,
             commands::list_other_streams,
+            commands::identify_file,
+            commands::inspect_pdf,
             commands::inspect_media,
-            commands::strip_media,
-            commands::edit_media,
+            commands::inspect_office,
+            commands::inspect_timestamps,
+            commands::set_os_timestamps,
+            commands::prepare_strip_pdf,
+            commands::prepare_edit_pdf,
+            commands::prepare_strip_media,
+            commands::prepare_edit_media,
+            commands::prepare_office_save,
             commands::cancel_media_save,
+            commands::commit_prepared,
+            commands::discard_prepared,
+            commands::get_preferences,
+            commands::set_theme,
         ])
         .setup(|app| {
             window::create_main_window(app)?;
@@ -58,6 +72,9 @@ pub fn run() -> tauri::Result<()> {
                 .unwrap_or_else(|_| std::env::temp_dir().join("metaforge"));
             let journal = Arc::new(StagingJournal::open(data_dir.join("staging-journal")));
             app.manage(Arc::clone(&journal));
+            app.manage(Arc::new(PreferencesStore::new(
+                data_dir.join("preferences.json"),
+            )));
             // The private folder the bundled programs work in is swept before the PDF and media engines
             // can use it, so the sweep never removes a copy a job of this run is working on; and only
             // when no other copy of MetaForge is running, so never one of theirs either. This copy then
@@ -73,6 +90,8 @@ pub fn run() -> tauri::Result<()> {
             app.manage(Arc::new(pdf));
             let media = MediaService::from_app(app.handle(), &sidecar_dir);
             app.manage(Arc::new(media));
+            // The Office engine prepares its changes in the same private folder, after the sweep.
+            app.manage(Arc::new(PrivateFolder(sidecar_dir.join("tmp"))));
             tauri::async_runtime::spawn_blocking(move || {
                 let _ = journal.sweep();
             });

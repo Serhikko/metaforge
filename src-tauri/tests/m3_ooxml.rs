@@ -7,7 +7,8 @@ use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use metaforge_lib::engines::ooxml::container::{
     InflationBudget, read_entry_bounded, validate_zip_container,
@@ -15,16 +16,19 @@ use metaforge_lib::engines::ooxml::container::{
 use metaforge_lib::engines::ooxml::detect::{FindingAction, OoxmlFinding, coverage_matrix_for};
 use metaforge_lib::engines::ooxml::ole2::Ole2Kind;
 use metaforge_lib::engines::ooxml::parts::{OoxmlKind, OoxmlSupport};
-use metaforge_lib::engines::ooxml::presets::{FieldEdit, OoxmlEditRequest};
+use metaforge_lib::engines::ooxml::presets::{
+    FieldEdit, OfficeEdit, OfficeSaveRequest, OoxmlEditRequest,
+};
 use metaforge_lib::engines::ooxml::w3cdtf::{OoxmlDate, W3cdtfPrecision};
 use metaforge_lib::engines::ooxml::{
-    OoxmlInspectReport, inspect_ooxml_path, inspect_ooxml_reader, rewrite_ooxml_stream,
-    save_ooxml_edit, verify_ooxml_staged,
+    OoxmlInspectReport, inspect_ooxml_path, inspect_ooxml_reader, prepare_ooxml_save,
+    rewrite_ooxml_stream, save_ooxml_edit, verify_ooxml_staged,
 };
 use metaforge_lib::engines::timestamps::precision::TimestampProducer;
 use metaforge_lib::engines::timestamps::read_os_timestamps;
 use metaforge_lib::engines::timestamps::typed_time::TypedTime;
 use metaforge_lib::error::AppError;
+use metaforge_lib::prepared::commit_checked;
 use metaforge_lib::registry::{FileId, FileRegistry, Registration};
 use metaforge_lib::router::{RouteDecision, route_file, route_reader};
 use metaforge_lib::safety::replace::{SaveMode, TargetOsTimestamps};
@@ -1417,6 +1421,183 @@ fn save_ooxml_edit_works_end_to_end_through_m2_pipeline_for_copy_overwrite_and_c
     // Journal folder must contain zero leftover journal entries.
     let leftover = fs::read_dir(&journal_dir).map(|rd| rd.count()).unwrap_or(0);
     assert_eq!(leftover, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn entries_of(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .map(|entries| {
+            entries
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Two-phase saves (PLAN M6): a prepared Office change waits in the private folder with the values it
+/// changes, and the commit saves exactly the file that was checked.
+#[test]
+fn a_prepared_office_change_lists_what_it_changes_and_saves_exactly_that() {
+    let dir = temp_dir("prepared");
+    let docs = dir.join("docs");
+    let private = dir.join("private");
+    fs::create_dir_all(&docs).unwrap();
+    let original = docs.join("report.docx");
+    fs::copy(fixture_path("word_sample.docx"), &original).unwrap();
+    let original_bytes = fs::read(&original).unwrap();
+    let author = inspect_ooxml_path(&original)
+        .unwrap()
+        .core
+        .unwrap()
+        .creator
+        .expect("the fixture names an author");
+    let registry = FileRegistry::default();
+    let Registration::Added(summary) = registry.register(&original).unwrap() else {
+        panic!("expected Added");
+    };
+    let id = FileId::parse(&summary.id).unwrap();
+    let clean = OfficeSaveRequest::CorporateClean {
+        anonymise_tracked_changes: false,
+    };
+
+    let change =
+        prepare_ooxml_save(&registry, &private, id, &clean, false, SystemTime::now()).unwrap();
+    // Nothing is written beside the original before the commit.
+    assert_eq!(entries_of(&docs), ["report.docx"]);
+    assert!(change.output.path().starts_with(&private));
+    assert_eq!(
+        change.output.path().extension().and_then(|e| e.to_str()),
+        Some("docx")
+    );
+    let row = |section: &str, name: &str| {
+        change
+            .diff
+            .rows
+            .iter()
+            .find(|row| row.section == section && row.name == name)
+            .map(|row| (row.before.clone(), row.after.clone()))
+    };
+    assert_eq!(row("Core properties", "Author"), Some((Some(author), None)));
+    assert_eq!(
+        row("Files in the package", "word/comments.xml"),
+        Some((Some("present".to_owned()), None))
+    );
+    assert_eq!(
+        row("Files in the package", "docProps/custom.xml"),
+        Some((Some("present".to_owned()), None))
+    );
+    // The document's text is kept: not listed.
+    assert_eq!(row("Files in the package", "word/document.xml"), None);
+    assert!(change.diff.unchanged >= 1);
+
+    let checked = fs::read(change.output.path()).unwrap();
+    let journal = Arc::new(StagingJournal::open(dir.join("journal")));
+    let outcome = commit_checked(
+        &change,
+        &journal,
+        &registry,
+        SaveMode::Copy {
+            suffix: "_clean".to_owned(),
+        },
+        TargetOsTimestamps::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(outcome.output_path, docs.join("report_clean.docx"));
+    assert_eq!(fs::read(&outcome.output_path).unwrap(), checked);
+    assert_eq!(
+        inspect_ooxml_path(&outcome.output_path)
+            .unwrap()
+            .core
+            .unwrap()
+            .creator,
+        None
+    );
+    assert_eq!(fs::read(&original).unwrap(), original_bytes);
+    // The prepared file goes with the change.
+    drop(change);
+    assert_eq!(entries_of(&private), Vec::<String>::new());
+
+    // A change made from a file that changed since is not saved.
+    let change =
+        prepare_ooxml_save(&registry, &private, id, &clean, false, SystemTime::now()).unwrap();
+    fs::write(&original, b"edited elsewhere").unwrap();
+    let refused = commit_checked(
+        &change,
+        &journal,
+        &registry,
+        SaveMode::Copy {
+            suffix: "_clean".to_owned(),
+        },
+        TargetOsTimestamps::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert_eq!(refused.error, AppError::FileChanged);
+    assert_eq!(entries_of(&docs), ["report.docx", "report_clean.docx"]);
+    drop(change);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// What an Office preparation refuses leaves nothing in the private folder.
+#[test]
+fn office_preparations_refuse_what_they_cannot_do_and_leave_nothing() {
+    let dir = temp_dir("prepare-refused");
+    let private = dir.join("private");
+    let tracked = dir.join("tracked.docx");
+    fs::copy(fixture_path("word_tracked.docx"), &tracked).unwrap();
+    let registry = FileRegistry::default();
+    let Registration::Added(summary) = registry.register(&tracked).unwrap() else {
+        panic!("expected Added");
+    };
+    let id = FileId::parse(&summary.id).unwrap();
+    let prepare = |request: &OfficeSaveRequest| {
+        prepare_ooxml_save(&registry, &private, id, request, false, SystemTime::now())
+    };
+
+    // Nothing chosen.
+    let nothing = OfficeSaveRequest::Custom {
+        edit: Box::default(),
+    };
+    assert!(matches!(
+        prepare(&nothing),
+        Err(AppError::InvalidProperty(message)) if message.contains("Nothing to change")
+    ));
+    // Tracked changes need the user's answer.
+    assert!(matches!(
+        prepare(&OfficeSaveRequest::CorporateClean {
+            anonymise_tracked_changes: false
+        }),
+        Err(AppError::TrackedChangesPresent { .. })
+    ));
+    assert_eq!(entries_of(&private), Vec::<String>::new());
+    // A title Office cannot hold.
+    let control = OfficeSaveRequest::Custom {
+        edit: Box::new(OfficeEdit {
+            title: FieldEdit::Set {
+                value: "Report\u{7}".to_owned(),
+            },
+            ..OfficeEdit::default()
+        }),
+    };
+    assert!(matches!(
+        prepare(&control),
+        Err(AppError::InvalidProperty(message)) if message.contains("control characters")
+    ));
+    assert_eq!(entries_of(&private), Vec::<String>::new());
+
+    // With the answer, the tracked changes are kept with their authors anonymised.
+    let change = prepare(&OfficeSaveRequest::CorporateClean {
+        anonymise_tracked_changes: true,
+    })
+    .unwrap();
+    assert_eq!(entries_of(&private).len(), 1);
+    drop(change);
+    assert_eq!(entries_of(&private), Vec::<String>::new());
 
     let _ = fs::remove_dir_all(&dir);
 }

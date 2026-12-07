@@ -16,6 +16,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use serde::Serialize;
 use zip::ZipArchive;
@@ -27,11 +28,12 @@ use crate::engines::timestamps::rules::{
 use crate::engines::timestamps::{build_timestamp_report, read_os_timestamps};
 use crate::error::AppError;
 use crate::platform;
+use crate::prepared::{CheckedChange, DiffValue, SaveDiff};
 use crate::registry::{FileId, FileRegistry};
 use crate::safety::replace::{
     ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps, commit_staged_file,
 };
-use crate::safety::staging::{StagedFile, StagingJournal};
+use crate::safety::staging::{PrivateTempFile, StagedFile, StagingJournal, check_free_space};
 
 use container::{
     InflationBudget, MAX_XML_PART_BYTES, ValidatedContainer, open_validated_archive,
@@ -57,7 +59,7 @@ use parts::{
     is_comment_or_author_rel, is_core_properties_rel, rels_path_for, resolve_target,
     resolve_target_raw,
 };
-use presets::{FieldEdit, OoxmlEditRequest};
+use presets::{FieldEdit, OfficeSaveRequest, OoxmlEditRequest};
 use props::{AppProperties, ContentTypes, CoreProperties, CustomProperties, Relationships};
 use story::{
     CustomXmlClass, TransformOutcome, VmlStripOutcome, WordPartOptions, classify_custom_xml,
@@ -273,6 +275,41 @@ pub fn inspect_ooxml_reader<R: Read + Seek>(
     reader: &mut R,
     os_times: OsTimestampReport,
 ) -> Result<OoxmlInspectReport, AppError> {
+    let package = read_package(reader)?;
+    let internal_times = build_internal_timestamp_entries(package.graph.kind, &package.core);
+    let timestamps = build_timestamp_report(
+        os_times,
+        internal_times,
+        Some(package.validated.archive_timestamps.clone()),
+    );
+
+    Ok(OoxmlInspectReport {
+        kind: package.graph.kind,
+        support: package.graph.support.clone(),
+        main_part: package.graph.main_part.clone(),
+        core: package.core,
+        app: package.app,
+        custom: package.custom,
+        timestamps,
+        tracked_changes: package.tracked_changes,
+        findings: package.findings,
+        unknown_relationship_types: package.graph.unknown_rel_types,
+        coverage: coverage_matrix_for(package.graph.kind),
+    })
+}
+
+/// What an inspection reads from a package, before the file system's dates are added.
+struct Package {
+    validated: ValidatedContainer,
+    graph: DiscoveredGraph,
+    core: Option<CoreProperties>,
+    app: Option<AppProperties>,
+    custom: Option<CustomProperties>,
+    tracked_changes: TrackedChangesSummary,
+    findings: Vec<OoxmlFinding>,
+}
+
+fn read_package<R: Read + Seek>(reader: &mut R) -> Result<Package, AppError> {
     reject_zip_pdf_polyglot(reader)?;
     let validated = validate_zip_container(reader)?;
     let mut archive = open_validated_archive(reader, &validated)?;
@@ -313,26 +350,16 @@ pub fn inspect_ooxml_reader<R: Read + Seek>(
         &mut tracked_changes,
         &mut findings,
     )?;
+    drop(archive);
 
-    let internal_times = build_internal_timestamp_entries(graph.kind, &core);
-    let timestamps = build_timestamp_report(
-        os_times,
-        internal_times,
-        Some(validated.archive_timestamps.clone()),
-    );
-
-    Ok(OoxmlInspectReport {
-        kind: graph.kind,
-        support: graph.support.clone(),
-        main_part: graph.main_part.clone(),
+    Ok(Package {
+        validated,
+        graph,
         core,
         app,
         custom,
-        timestamps,
         tracked_changes,
         findings,
-        unknown_relationship_types: graph.unknown_rel_types,
-        coverage: coverage_matrix_for(graph.kind),
     })
 }
 
@@ -1123,6 +1150,168 @@ pub fn save_ooxml_edit(
             Err(failure)
         }
     }
+}
+
+/// An Office save's work and checks without saving (two-phase saves, PLAN M6): the package is rebuilt into
+/// a private file in `private_dir`, never beside the original (where a sync program could upload it while
+/// the user looks at the changes), checked as a staged file is ([`verify_ooxml_staged`], F2), and read
+/// again for the values it changes. `now` dates a Fresh Document.
+pub fn prepare_ooxml_save(
+    registry: &FileRegistry,
+    private_dir: &Path,
+    id: FileId,
+    request: &OfficeSaveRequest,
+    allow_cloud_recall: bool,
+    now: SystemTime,
+) -> Result<CheckedChange, AppError> {
+    let mut verified = registry.open_verified(id, allow_cloud_recall)?;
+    let before = read_package(&mut verified.file)?;
+    if let OoxmlSupport::InspectOnly { reason } = &before.graph.support {
+        return Err(AppError::UnsupportedFormat(reason.clone()));
+    }
+    let edit = request.to_edit_request(before.graph.kind, now)?;
+    if edit.is_noop() {
+        return Err(AppError::InvalidProperty(
+            "Nothing to change: choose at least one field or clean-up.".to_owned(),
+        ));
+    }
+
+    std::fs::create_dir_all(private_dir).map_err(AppError::private)?;
+    check_free_space(private_dir, verified.snapshot.size.saturating_mul(2))?;
+    let extension = verified
+        .path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .filter(|extension| {
+            (1..=8).contains(&extension.len())
+                && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .map(str::to_ascii_lowercase);
+    let (output, writer) =
+        PrivateTempFile::create_with_extension(private_dir, "office-output", extension.as_deref())?;
+    verified.file.seek(SeekFrom::Start(0))?;
+    let invariants = {
+        let (mut writer, invariants) = rewrite_ooxml_stream(&mut verified.file, writer, &edit)?;
+        writer.flush().map_err(AppError::private)?;
+        invariants
+    };
+    verify_ooxml_staged(output.path(), &invariants)?;
+    let after = read_package(&mut File::open(output.path()).map_err(AppError::private)?)?;
+
+    let mut notes = Vec::new();
+    if edit.remove_custom_properties
+        && after
+            .custom
+            .as_ref()
+            .is_some_and(CustomProperties::has_sensitivity_labels)
+    {
+        notes.push(
+            "The custom properties were kept: they hold a sensitivity label, which MetaForge never removes."
+                .to_owned(),
+        );
+    }
+    let diff = SaveDiff::compare(&package_values(&before), &package_values(&after));
+    Ok(CheckedChange {
+        id,
+        original: verified.path,
+        snapshot: verified.snapshot,
+        output,
+        notes,
+        diff,
+    })
+}
+
+/// Sections of an Office change's diff.
+const DIFF_CORE: &str = "Core properties";
+const DIFF_APP: &str = "Extended properties";
+const DIFF_CUSTOM: &str = "Custom properties";
+const DIFF_FINDINGS: &str = "Privacy findings";
+const DIFF_PARTS: &str = "Files in the package";
+const DIFF_ARCHIVE: &str = "ZIP archive";
+
+/// The values an Office change can alter, as a diff compares them: the document's properties, what
+/// inspection finds, the files in the package and the archive's dates.
+fn package_values(package: &Package) -> Vec<DiffValue> {
+    let mut values = Vec::new();
+    let mut text = |section: &str, name: &str, value: Option<String>| {
+        if let Some(value) = value {
+            values.push(DiffValue::new(section, name, value));
+        }
+    };
+    if let Some(core) = &package.core {
+        let date =
+            |date: &Option<w3cdtf::OoxmlDate>| date.as_ref().map(|d| d.raw.trim().to_owned());
+        text(DIFF_CORE, "Title", core.title.clone());
+        text(DIFF_CORE, "Subject", core.subject.clone());
+        text(DIFF_CORE, "Author", core.creator.clone());
+        text(DIFF_CORE, "Keywords", core.keywords.clone());
+        text(DIFF_CORE, "Comments", core.description.clone());
+        text(DIFF_CORE, "Last saved by", core.last_modified_by.clone());
+        text(DIFF_CORE, "Revision", core.revision.map(|r| r.to_string()));
+        text(DIFF_CORE, "Created", date(&core.created));
+        text(DIFF_CORE, "Modified", date(&core.modified));
+        text(DIFF_CORE, "Last printed", date(&core.last_printed));
+        text(DIFF_CORE, "Category", core.category.clone());
+        text(DIFF_CORE, "Status", core.content_status.clone());
+        text(DIFF_CORE, "Identifier", core.identifier.clone());
+        text(DIFF_CORE, "Language", core.language.clone());
+        text(DIFF_CORE, "Version", core.version.clone());
+    }
+    if let Some(app) = &package.app {
+        text(DIFF_APP, "Company", app.company.clone());
+        text(DIFF_APP, "Manager", app.manager.clone());
+        text(
+            DIFF_APP,
+            "Editing time (minutes)",
+            app.total_time.map(|t| t.to_string()),
+        );
+        text(DIFF_APP, "Application", app.application.clone());
+        text(DIFF_APP, "Application version", app.app_version.clone());
+        text(DIFF_APP, "Template", app.template.clone());
+        text(DIFF_APP, "Hyperlink base", app.hyperlink_base.clone());
+    }
+    if let Some(custom) = &package.custom {
+        for property in &custom.properties {
+            text(DIFF_CUSTOM, &property.name, Some(property.value.clone()));
+        }
+    }
+    for finding in &package.findings {
+        text(
+            DIFF_FINDINGS,
+            &finding.title,
+            Some(finding.location.clone()),
+        );
+    }
+    for entry in &package.validated.entries {
+        text(DIFF_PARTS, &entry.name, Some("present".to_owned()));
+    }
+    let archive = &package.validated.archive_timestamps;
+    let dates = if archive.all_office_1980 {
+        "all 1980-01-01 00:00:00, as Office stores them".to_owned()
+    } else {
+        match (archive.min, archive.max) {
+            (Some(min), Some(max)) if min == max => min.to_iso_string(),
+            (Some(min), Some(max)) => {
+                format!("from {} to {}", min.to_iso_string(), max.to_iso_string())
+            }
+            _ => "none".to_owned(),
+        }
+    };
+    text(DIFF_ARCHIVE, "Dates of the files", Some(dates));
+    let extras = package
+        .validated
+        .entries
+        .iter()
+        .filter(|entry| !entry.extra_field_ids.is_empty() || entry.has_comment)
+        .count();
+    if extras > 0 {
+        text(
+            DIFF_ARCHIVE,
+            "Files with extra fields or comments",
+            Some(extras.to_string()),
+        );
+    }
+    values
 }
 
 // =================================================================================================

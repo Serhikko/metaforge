@@ -119,6 +119,20 @@ pub fn set_os_timestamps(
     Ok(read_basic_times(&File::open(path)?)?)
 }
 
+pub fn set_os_timestamps_checked(
+    path: &Path,
+    check: impl FnOnce(&File) -> Result<(), AppError>,
+    _created: Option<SystemTime>,
+    modified: Option<SystemTime>,
+) -> Result<(RawOsTimes, super::Snapshot), AppError> {
+    let file = File::options().write(true).open(path)?;
+    check(&file)?;
+    if let Some(modified) = modified {
+        file.set_times(FileTimes::new().set_modified(modified))?;
+    }
+    Ok((read_basic_times(&file)?, super::snapshot_handle(&file)?))
+}
+
 pub fn replace_file_w(target: &Path, replacement: &Path) -> io::Result<()> {
     std::fs::rename(replacement, target)
 }

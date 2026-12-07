@@ -23,10 +23,10 @@ pub use windows::{
     local_to_utc_historical, move_file_ex_replace, move_file_no_replace, open_attributes_only,
     open_for_attribute_update, open_read_no_atime, perl_registry_settings, read_attributes_info,
     read_basic_times, read_change_time, read_dacl_descriptor, read_file_attributes, read_identity,
-    read_zone_identifier, replace_file_w, set_os_timestamps, utc_to_local_historical,
-    validate_os_timestamps, volume_filesystem, volume_label, without_read_only,
-    write_dacl_descriptor, write_file_attributes, write_file_attributes_by_handle,
-    write_zone_identifier,
+    read_zone_identifier, replace_file_w, set_os_timestamps, set_os_timestamps_checked,
+    utc_to_local_historical, validate_os_timestamps, volume_filesystem, volume_label,
+    without_read_only, write_dacl_descriptor, write_file_attributes,
+    write_file_attributes_by_handle, write_zone_identifier,
 };
 
 #[cfg(unix)]
@@ -40,8 +40,8 @@ pub use unix::{
     open_attributes_only, open_for_attribute_update, open_read_no_atime, perl_registry_settings,
     read_attributes_info, read_basic_times, read_change_time, read_dacl_descriptor,
     read_file_attributes, read_identity, read_zone_identifier, replace_file_w, set_os_timestamps,
-    utc_to_local_historical, validate_os_timestamps, volume_filesystem, volume_label,
-    without_read_only, write_dacl_descriptor, write_file_attributes,
+    set_os_timestamps_checked, utc_to_local_historical, validate_os_timestamps, volume_filesystem,
+    volume_label, without_read_only, write_dacl_descriptor, write_file_attributes,
     write_file_attributes_by_handle, write_zone_identifier,
 };
 

@@ -1,34 +1,47 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ipc } from "@/lib/ipc";
 
 export type Theme = "dark" | "light";
-const STORAGE_KEY = "metaforge-theme";
-
-// Dark is the default (ADR-006). The preference is a per-machine convenience, so storage failures are ignored.
-export function readStoredTheme(): Theme {
-  try {
-    return window.localStorage.getItem(STORAGE_KEY) === "light" ? "light" : "dark";
-  } catch {
-    return "dark";
-  }
-}
 
 export function applyTheme(theme: Theme): void {
   document.documentElement.classList.toggle("dark", theme === "dark");
   document.documentElement.style.colorScheme = theme;
 }
 
+/** The theme on screen: main.tsx applies the saved one before the first render when it arrives in time. */
+function shownTheme(): Theme {
+  return document.documentElement.classList.contains("dark") ? "dark" : "light";
+}
+
+/**
+ * Dark is the default (ADR-006). Rust keeps the choice, because the incognito webview forgets localStorage
+ * on every launch. A choice that cannot be saved still applies until the app closes.
+ */
 export function useTheme(): { theme: Theme; toggle: () => void } {
-  const [theme, setTheme] = useState<Theme>(readStoredTheme);
+  const [theme, setTheme] = useState<Theme>(shownTheme);
+  // A choice made before the saved theme arrived wins over it.
+  const chosen = useRef(false);
 
   useEffect(() => {
-    applyTheme(theme);
-    try {
-      window.localStorage.setItem(STORAGE_KEY, theme);
-    } catch {
-      // Private storage unavailable: the theme still applies for this session.
-    }
-  }, [theme]);
+    let disposed = false;
+    ipc
+      .getPreferences()
+      .then((preferences) => {
+        if (!disposed && !chosen.current) setTheme(preferences.theme);
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+    };
+  }, []);
 
-  const toggle = useCallback(() => setTheme((current) => (current === "dark" ? "light" : "dark")), []);
+  useEffect(() => applyTheme(theme), [theme]);
+
+  const toggle = useCallback(() => {
+    chosen.current = true;
+    const next: Theme = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    void ipc.setTheme(next).catch(() => undefined);
+  }, [theme]);
   return { theme, toggle };
 }

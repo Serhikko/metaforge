@@ -146,3 +146,151 @@ impl OoxmlEditRequest {
         })
     }
 }
+
+/// Most characters an Office text property MetaForge writes may have.
+pub const MAX_OFFICE_TEXT_CHARS: usize = 4096;
+
+/// What the user asked to do to an Office file, as the frontend sends it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(
+    tag = "preset",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum OfficeSaveRequest {
+    /// [`OoxmlEditRequest::corporate_clean`].
+    CorporateClean { anonymise_tracked_changes: bool },
+    /// [`OoxmlEditRequest::fresh_document`], dated when the change is prepared.
+    FreshDocument {
+        clear_authors: bool,
+        remove_rsids_and_doc_ids: bool,
+    },
+    /// The fields and clean-ups the user chose one by one.
+    Custom { edit: Box<OfficeEdit> },
+}
+
+/// A custom Office edit. Dates come as the user gave them and are written as the file's own program
+/// writes them ([`OoxmlDate::from_typed_for_producer`]: Word to the minute, in UTC).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OfficeEdit {
+    pub title: FieldEdit<String>,
+    pub subject: FieldEdit<String>,
+    pub creator: FieldEdit<String>,
+    pub keywords: FieldEdit<String>,
+    pub description: FieldEdit<String>,
+    pub last_modified_by: FieldEdit<String>,
+    pub company: FieldEdit<String>,
+    pub manager: FieldEdit<String>,
+    pub created: FieldEdit<TypedTime>,
+    pub modified: FieldEdit<TypedTime>,
+    pub remove_comments_and_authors: bool,
+    pub remove_custom_properties: bool,
+    pub remove_thumbnail: bool,
+    pub remove_rsids_and_doc_ids: bool,
+    pub remove_excel_abs_path: bool,
+    pub remove_sharepoint_custom_xml: bool,
+    pub remove_unreferenced_parts: bool,
+    pub anonymise_tracked_changes: bool,
+    pub normalise_zip_timestamps_1980: bool,
+}
+
+impl OfficeSaveRequest {
+    /// The engine's request for a file of `kind`; `now` dates a Fresh Document.
+    pub fn to_edit_request(
+        &self,
+        kind: OoxmlKind,
+        now: SystemTime,
+    ) -> Result<OoxmlEditRequest, AppError> {
+        match self {
+            Self::CorporateClean {
+                anonymise_tracked_changes,
+            } => Ok(OoxmlEditRequest::corporate_clean(
+                *anonymise_tracked_changes,
+            )),
+            Self::FreshDocument {
+                clear_authors,
+                remove_rsids_and_doc_ids,
+            } => OoxmlEditRequest::fresh_document(
+                kind,
+                now,
+                *clear_authors,
+                *remove_rsids_and_doc_ids,
+            ),
+            Self::Custom { edit } => edit.to_edit_request(kind),
+        }
+    }
+}
+
+impl OfficeEdit {
+    fn to_edit_request(&self, kind: OoxmlKind) -> Result<OoxmlEditRequest, AppError> {
+        let producer = producer_of(kind);
+        let date = |edit: &FieldEdit<TypedTime>| -> Result<FieldEdit<OoxmlDate>, AppError> {
+            Ok(match edit {
+                FieldEdit::Leave => FieldEdit::Leave,
+                FieldEdit::Clear => FieldEdit::Clear,
+                FieldEdit::Set { value } => FieldEdit::Set {
+                    value: OoxmlDate::from_typed_for_producer(*value, producer)?,
+                },
+            })
+        };
+        Ok(OoxmlEditRequest {
+            title: office_text("title", &self.title)?,
+            subject: office_text("subject", &self.subject)?,
+            creator: office_text("author", &self.creator)?,
+            keywords: office_text("keywords", &self.keywords)?,
+            description: office_text("comments", &self.description)?,
+            last_modified_by: office_text("\"last saved by\" name", &self.last_modified_by)?,
+            company: office_text("company", &self.company)?,
+            manager: office_text("manager", &self.manager)?,
+            created: date(&self.created)?,
+            modified: date(&self.modified)?,
+            remove_comments_and_authors: self.remove_comments_and_authors,
+            remove_custom_properties: self.remove_custom_properties,
+            remove_thumbnail: self.remove_thumbnail,
+            remove_rsids_and_doc_ids: self.remove_rsids_and_doc_ids,
+            remove_excel_abs_path: self.remove_excel_abs_path,
+            remove_sharepoint_custom_xml: self.remove_sharepoint_custom_xml,
+            remove_unreferenced_parts: self.remove_unreferenced_parts,
+            anonymise_tracked_changes_override: self.anonymise_tracked_changes,
+            normalise_zip_timestamps_1980: self.normalise_zip_timestamps_1980,
+            ..OoxmlEditRequest::default()
+        })
+    }
+}
+
+/// The program whose way of writing dates an Office file of `kind` follows.
+pub fn producer_of(kind: OoxmlKind) -> TimestampProducer {
+    match kind {
+        OoxmlKind::Docx | OoxmlKind::MacroEnabledDoc => TimestampProducer::Word,
+        OoxmlKind::Xlsx | OoxmlKind::MacroEnabledSheet => TimestampProducer::Excel,
+        OoxmlKind::Pptx | OoxmlKind::MacroEnabledDeck => TimestampProducer::PowerPoint,
+        _ => TimestampProducer::Unknown,
+    }
+}
+
+/// A text value to write: an empty one clears the field; one too long, or holding characters XML cannot
+/// hold, is refused before anything is written.
+fn office_text(label: &str, edit: &FieldEdit<String>) -> Result<FieldEdit<String>, AppError> {
+    let FieldEdit::Set { value } = edit else {
+        return Ok(edit.clone());
+    };
+    if value.is_empty() {
+        return Ok(FieldEdit::Clear);
+    }
+    if value.chars().count() > MAX_OFFICE_TEXT_CHARS {
+        return Err(AppError::InvalidProperty(format!(
+            "The {label} is too long: it may have at most 4,096 characters."
+        )));
+    }
+    let xml_char = |c: char| {
+        matches!(c, '\t' | '\n' | '\r') || (c >= ' ' && c != '\u{FFFE}' && c != '\u{FFFF}')
+    };
+    if !value.chars().all(xml_char) {
+        return Err(AppError::InvalidProperty(format!(
+            "The {label} contains control characters that Office documents cannot hold."
+        )));
+    }
+    Ok(edit.clone())
+}

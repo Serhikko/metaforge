@@ -1,8 +1,5 @@
-import { Loader2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { visibleText } from "@/lib/visible-text";
-import type { Inspection } from "@/hooks/usePdfInspection";
 import type { InfoValue, PdfReport } from "@/types/ipc";
 
 function infoValueText(value: InfoValue): string {
@@ -88,50 +85,18 @@ function InfoTable({ report }: { report: PdfReport }) {
   );
 }
 
-interface PdfReportViewProps {
-  inspection: Inspection;
-  onAllowDownload: () => void;
-  onRetry: () => void;
-}
-
 /** What the PDF carries, as the engine read it. Every value from the file goes through visibleText(). */
-export function PdfReportView({ inspection, onAllowDownload, onRetry }: PdfReportViewProps) {
-  switch (inspection.state) {
-    case "loading":
-      return (
-        <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
-          <Loader2 className="size-4 animate-spin" /> Reading the PDF…
-        </p>
-      );
-    case "failed":
-      return (
-        <div className="space-y-2 rounded-md border border-warning/30 bg-warning/10 p-3 text-sm" role="alert">
-          <p>{visibleText(inspection.message, 500)}</p>
-          {inspection.code === "cloud_placeholder" ? (
-            <Button size="sm" variant="outline" onClick={onAllowDownload}>
-              Download the file and read it
-            </Button>
-          ) : (
-            <Button size="sm" variant="outline" onClick={onRetry}>
-              Try again
-            </Button>
-          )}
-        </div>
-      );
-    case "done": {
-      const { report } = inspection;
-      return (
-        <div className="space-y-3">
-          <p className="text-sm">
-            PDF {visibleText(report.pdfVersion, 16)} · {report.pageCount} {report.pageCount === 1 ? "page" : "pages"}
-          </p>
-          <Flags report={report} />
-          <div className="grid gap-4 md:grid-cols-2">
-            <InfoTable report={report} />
-            <Findings report={report} />
-          </div>
-        </div>
-      );
-    }
-  }
+export function PdfReportView({ report }: { report: PdfReport }) {
+  return (
+    <div className="space-y-3">
+      <p className="text-sm">
+        PDF {visibleText(report.pdfVersion, 16)} · {report.pageCount} {report.pageCount === 1 ? "page" : "pages"}
+      </p>
+      <Flags report={report} />
+      <div className="grid gap-4 md:grid-cols-2">
+        <InfoTable report={report} />
+        <Findings report={report} />
+      </div>
+    </div>
+  );
 }
