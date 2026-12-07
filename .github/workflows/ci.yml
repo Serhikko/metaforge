@@ -49,6 +49,9 @@ jobs:
       - name: Typecheck and build the frontend
         run: npm run build
 
+      - name: Frontend unit tests (Vitest)
+        run: npm test
+
       - name: Cache the pinned ExifTool package
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
