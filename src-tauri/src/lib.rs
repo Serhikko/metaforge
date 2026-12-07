@@ -16,6 +16,8 @@ pub mod safety;
 #[cfg(test)]
 mod security_audit;
 mod time_fmt;
+#[cfg(windows)]
+mod webview_guard;
 mod window;
 
 use std::sync::Arc;

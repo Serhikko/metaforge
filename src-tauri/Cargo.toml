@@ -40,6 +40,10 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Time",
   "Win32_UI_Shell",
 ] }
+# The fail-closed navigation handler (webview_guard.rs) is added to the webview Tauri creates, so these are
+# the versions tauri-runtime-wry and wry use (Cargo.lock), pinned with them.
+webview2-com = "=0.39.1"
+windows-core = "=0.62.2"
 
 # Tests and examples only. lopdf: the M4 corpus spike (`examples/pdf_corpus_spike.rs`); it is not a
 # dependency of the app until the spike decides between lopdf and the qpdf fallback (ADR-008). image: the

@@ -1,11 +1,18 @@
 //! Navigation guard for the main webview (ADR-009): the window may only show MetaForge's own pages.
 //! A link in metadata, a dropped file or injected script must not be able to load another origin.
 //!
-//! Known gap (M1 review): tauri-runtime-wry 2.13 calls this guard only for URLs that `url::Url` can parse and
-//! allows the rest. The CSP blocks inline and eval'd script, which any such navigation would first need;
-//! a fail-closed native WebView2 handler is planned for M6 hardening.
+//! tauri-runtime-wry 2.13 calls the builder's guard ([`is_app_origin`]) only for URLs that `url::Url` can
+//! parse, and allows the rest. On Windows a second, native handler ([`crate::webview_guard`]) applies
+//! [`may_navigate`], which also refuses those.
 
 use tauri::Url;
+
+/// Whether the main webview may navigate to `uri`, as WebView2 gives it: only to MetaForge's own origin
+/// ([`is_app_origin`]), and never to a URL that cannot be parsed.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn may_navigate(uri: &str, app_scheme: &str, dev_url: Option<&Url>) -> bool {
+    Url::parse(uri).is_ok_and(|url| is_app_origin(&url, app_scheme, dev_url))
+}
 
 /// True for the bundled app origin and, in debug builds only, the Vite dev server.
 ///
@@ -116,5 +123,33 @@ mod tests {
                 "{blocked} must be blocked"
             );
         }
+    }
+
+    /// The URLs tauri-runtime-wry lets through because `url::Url` cannot parse them are refused.
+    #[test]
+    fn urls_that_cannot_be_parsed_are_refused() {
+        let dev = url("http://localhost:1420");
+        for unparseable in [
+            "",
+            "tauri.localhost",
+            "http://[::1/",
+            "http://tauri.localhost:99999/",
+            "http://exa mple.com/",
+            "http://%zz/",
+            "\\\\server\\share\\file.html",
+        ] {
+            assert!(Url::parse(unparseable).is_err(), "{unparseable:?} parses");
+            assert!(
+                !may_navigate(unparseable, "http", Some(&dev)),
+                "{unparseable:?} must be refused"
+            );
+        }
+        assert!(may_navigate("http://tauri.localhost/", "http", None));
+        assert!(may_navigate(
+            "http://localhost:1420/src/main.tsx",
+            "http",
+            Some(&dev)
+        ));
+        assert!(!may_navigate("https://example.com/", "http", Some(&dev)));
     }
 }

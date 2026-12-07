@@ -36,6 +36,8 @@ pub fn create_main_window(app: &App) -> Result<(), Box<dyn Error>> {
         "http"
     };
 
+    #[cfg(windows)]
+    let guard_dev_url = dev_url.clone();
     let window = WebviewWindowBuilder::from_config(app.handle(), &config)?
         .on_navigation(move |url| is_app_origin(url, app_scheme, dev_url.as_ref()))
         .on_new_window(|_url, _features| NewWindowResponse::Deny)
@@ -43,6 +45,9 @@ pub fn create_main_window(app: &App) -> Result<(), Box<dyn Error>> {
         // folder; MetaForge never downloads anything, so every download is cancelled.
         .on_download(|_webview, _event| false)
         .build()?;
+    // The builder's guard does not see URLs that cannot be parsed: a native handler refuses them too.
+    #[cfg(windows)]
+    crate::webview_guard::add_navigation_guard(&window, app_scheme, guard_dev_url)?;
 
     let handle = app.handle().clone();
     window.on_window_event(move |event| {

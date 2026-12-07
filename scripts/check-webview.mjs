@@ -96,6 +96,13 @@ for (const [command, args] of [
 }
 const navigation = await evaluate(`new Promise(r => { location.href = 'https://example.com/'; setTimeout(() => r(location.origin), 1500); })`);
 check("navigation to another origin is blocked", navigation === "http://tauri.localhost", navigation);
+// WebView2 accepts this host (an invalid punycode label) but Rust's URL parser does not, and
+// tauri-runtime-wry 2.13 allows every URL it cannot parse: only the native handler (webview_guard.rs)
+// stops it. Where the page is is read from the debugging port, which an error page cannot answer for.
+await evaluate(`(() => { location.href = 'http://xn--a/'; return true; })()`);
+await sleep(2500);
+const pageNow = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((target) => target.id === page.id);
+check("navigation to a URL Rust cannot parse is blocked", pageNow?.url?.startsWith("http://tauri.localhost"), pageNow?.url);
 
 if (screenshotPath) {
   const shot = await send("Page.captureScreenshot", { format: "png" });
