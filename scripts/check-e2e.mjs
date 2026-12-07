@@ -1116,7 +1116,9 @@ async function pictureReplace(app, fixture) {
   const state = entry
     ? await app.waitFor("the replaced file to be read again", async () => {
         const inspector = await app.call("inspector");
-        return inspector && !inspector.reading && inspector.info.includes(entry.modifiedUtc) ? inspector : null;
+        // The header shows the time as the app shows every time: "2026-01-02 03:04:05.1234567 UTC".
+        const shown = `${entry.modifiedUtc.replace("T", " ").replace(/Z$/, "")} UTC`;
+        return inspector && !inspector.reading && inspector.info.includes(shown) ? inspector : null;
       }, 60000).catch(() => null)
     : null;
   check("JPEG replace: the app's entry and header show the new size and date", entry !== null && state !== null, { entry, info: state?.info });
@@ -1169,7 +1171,7 @@ async function setModifiedDate(app, fixture) {
   const actual = statSync(fixture.path).mtime;
   check("Timestamps: the file's modified time is the chosen local time", Math.abs(actual.getTime() - chosen.getTime()) < 1000, { chosen: utc, actual: actual.toISOString() });
   check(`Timestamps: the tab then shows the new Modified time (${shownUtc} UTC)`, outcome.state !== undefined, outcome.error);
-  check("Timestamps: the header shows the new modified time", outcome.state?.info.includes(utc.slice(0, 19)), outcome.state?.info ?? outcome.error);
+  check("Timestamps: the header shows the new modified time", outcome.state?.info.includes(`modified ${shownUtc}.`), outcome.state?.info ?? outcome.error);
   const stays = await app.call("dateMessage");
   const kept = Boolean(stays?.ok && stays.text.startsWith(confirmation));
   const flashed = kept ? true : await app.call("wasShown", confirmation);

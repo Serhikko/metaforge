@@ -9,6 +9,7 @@ import { PdfInspector } from "@/components/pdf/PdfInspector";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { RouteState } from "@/hooks/useRoutes";
+import { formatTypedTime } from "@/lib/time";
 import { cn, formatBytes } from "@/lib/utils";
 import { hasHiddenCharacters, visibleText } from "@/lib/visible-text";
 import type { FileCheckStatus } from "@/types/ipc";
@@ -52,7 +53,7 @@ export function Inspector({ route, check, onCheck, onIdentify, ...props }: Inspe
             {visibleText(file.name, 300)}
           </h1>
           <p className="selectable truncate text-xs text-muted-foreground" title={visibleText(file.location)}>
-            {formatBytes(file.sizeBytes)} · modified {file.modifiedUtc} UTC · {visibleText(file.location, 300)}
+            {formatBytes(file.sizeBytes)} · modified {formatTypedTime({ kind: "instant", iso: file.modifiedUtc })} · {visibleText(file.location, 300)}
           </p>
         </div>
         {check ? <Badge tone={CHECK_LABELS[check].tone}>{CHECK_LABELS[check].text}</Badge> : null}

@@ -12,6 +12,8 @@ Add files with the Open button or by dropping them on the window. For each file 
 - **Timestamps**: the file's dates in three layers, with plain-English notes on why they differ: the dates inside the file (such as Word's created and modified), the dates of the entries in an Office file's ZIP archive, and the dates Windows keeps (created, modified, accessed and changed). You can set Created and Modified, and sync the dates inside a file with them.
 - **All tags**: every tag ExifTool reads, read-only, searchable and copyable.
 
+![MetaForge showing what a photo reveals: its location, the people it names, the camera, its titles and the programs that edited it](docs/images/photo-overview.png)
+
 What it can change:
 
 | Files | Changes |
@@ -23,6 +25,10 @@ What it can change:
 | Audio, Matroska and WebM, camera raw | Inspection only in this version, and Windows' Created and Modified dates. |
 
 Every change is written to a staged copy first, which MetaForge reads back and checks; a review shows what will change before anything is saved. By default the result is saved as a copy beside the original, with `_clean` added to its name, and the original is not touched. You can pick another name and folder, or overwrite the original after confirming that this cannot be undone; overwriting keeps the file's permissions, its Created date and its "downloaded from the internet" mark.
+
+![The review before a PDF is saved: each value Strip metadata removes, with its old value, and the size of the checked file](docs/images/pdf-review.png)
+
+The pictures show MetaForge with synthetic files and fictional names.
 
 ## Coverage Matrix
 
