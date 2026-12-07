@@ -44,7 +44,10 @@
       "resources/qpdf/bin/msvcp140.dll": "qpdf/msvcp140.dll",
       "resources/qpdf/bin/vcruntime140.dll": "qpdf/vcruntime140.dll",
       "resources/qpdf/bin/vcruntime140_1.dll": "qpdf/vcruntime140_1.dll",
-      "resources/qpdf/licences/": "qpdf/licences/"
+      "resources/qpdf/licences/": "qpdf/licences/",
+      "../LICENSE": "LICENSE.txt",
+      "../THIRD-PARTY-NOTICES": "THIRD-PARTY-NOTICES.txt",
+      "../THIRD-PARTY-LICENSES.txt": "THIRD-PARTY-LICENSES.txt"
     },
     "publisher": "MetaForge Contributors",
     "copyright": "MetaForge Contributors",
@@ -54,7 +57,16 @@
     "longDescription": "MetaForge inspects, edits and removes metadata from Office documents, PDFs and media files on your computer.",
     "windows": {
       "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
-      "nsis": { "installMode": "currentUser" }
+      "wix": {
+        "fragmentPaths": ["./windows/data-folder.wxs"],
+        "componentRefs": ["MetaForgeDataFolder"]
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "./windows/installer-hooks.nsh",
+        "languages": ["English"],
+        "customLanguageFiles": { "English": "./windows/English.nsh" }
+      }
     }
   }
 }

@@ -440,20 +440,19 @@ function toolEnvironment() {
   return Object.fromEntries(Object.entries(process.env).filter(([name]) => !perl.includes(name.toUpperCase())));
 }
 
-/** Runs the bundled ExifTool with `-config ""` first; `args` go through an argument file, one per line. */
+/**
+ * Runs the bundled ExifTool with `-config ""` first; `args` reach it on standard input (`-@ -`), one per
+ * line, as the app sends them. An argument file would not do: ExifTool cannot open one whose path has
+ * characters outside the ANSI code page, as the temp folder of a user profile with such a name has.
+ */
 export function exiftool(args, workDir) {
-  const argFile = join(workDir, `exiftool-args-${process.pid}-${Date.now()}.txt`);
-  writeFileSync(argFile, `${args.join("\n")}\n`, "utf8");
-  try {
-    return execFileSync(EXIFTOOL, ["-config", "", "-charset", "filename=utf8", "-@", argFile], {
-      cwd: workDir,
-      env: toolEnvironment(),
-      maxBuffer: 64 * 1024 * 1024,
-      windowsHide: true,
-    }).toString("utf8");
-  } finally {
-    rmSync(argFile, { force: true });
-  }
+  return execFileSync(EXIFTOOL, ["-config", "", "-charset", "filename=utf8", "-@", "-"], {
+    cwd: workDir,
+    env: toolEnvironment(),
+    input: `${args.join("\n")}\n`,
+    maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true,
+  }).toString("utf8");
 }
 
 /** Copies a file to a plain ASCII name in the work folder, so no tool has to open a name it may not read. */

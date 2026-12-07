@@ -11,8 +11,8 @@
       and email addresses (other than reserved example domains, localhost and GitHub noreply).
   Matches are printed shortened (first and last 4 characters), never in full.
 
-  Third-party licence texts (THIRD-PARTY-NOTICES, licenses/) may name their authors' email addresses,
-  so the email check skips them; every other check still applies there.
+  Third-party licence texts (THIRD-PARTY-NOTICES, THIRD-PARTY-LICENSES.txt, licenses/) may name their
+  authors' email addresses, so the email check skips them; every other check still applies there.
 
   The identity check reads the author and committer of HEAD, and git's configured user.email when one
   is set: each must be a GitHub noreply address.
@@ -52,7 +52,7 @@ $personalPatterns = [ordered]@{
 }
 $emailPattern = '[A-Za-z0-9._%+\-]+@([A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,})'
 $allowedEmailDomains = '(?i)^(?:example\.(?:com|org|net|invalid)|[a-z0-9.\-]*\.?(?:localhost|invalid|test|example)|users\.noreply\.github\.com|noreply\.github\.com|github\.com)$'
-$licencePaths = '^(?:THIRD-PARTY-NOTICES|licenses/)'
+$licencePaths = '^(?:THIRD-PARTY-NOTICES|THIRD-PARTY-LICENSES\.txt|licenses/)'
 # File names such as 128x128@2x.png look like addresses.
 $fileExtensions = '(?i)\.(?:png|jpe?g|gif|svg|ico|icns|webp|bmp|tiff?)$'
 

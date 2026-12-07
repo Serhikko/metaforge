@@ -281,9 +281,21 @@ fn the_config_keeps_the_security_settings() {
         resources["resources/qpdf/licences/"], "qpdf/licences/",
         "qpdf's licence texts must be bundled with it"
     );
+    // MetaForge's licence, the notices for the bundled programs and fonts, and the generated licence list
+    // of the compiled-in crates and packages (scripts/gen-licences.mjs).
+    for (source, target) in [
+        ("../LICENSE", "LICENSE.txt"),
+        ("../THIRD-PARTY-NOTICES", "THIRD-PARTY-NOTICES.txt"),
+        ("../THIRD-PARTY-LICENSES.txt", "THIRD-PARTY-LICENSES.txt"),
+    ] {
+        assert_eq!(
+            resources[source], target,
+            "{source} must be installed as {target}"
+        );
+    }
     assert_eq!(
         resources.as_object().map(serde_json::Map::len),
-        Some(7),
+        Some(10),
         "nothing else may be bundled"
     );
     let targets: Vec<&str> = bundle["targets"]
@@ -342,4 +354,50 @@ fn the_main_window_keeps_crash_reports_on_the_computer() {
     let environment = include_str!("webview_env.rs");
     assert!(environment.contains("options.set_is_custom_crash_reporting_enabled(true);"));
     assert!(environment.contains("options.set_are_browser_extensions_enabled(false);"));
+}
+
+#[test]
+fn both_installers_delete_the_data_folder_on_uninstall() {
+    // ADR-023: the NSIS uninstaller (a hook) and the MSI (a WiX fragment) delete
+    // %LOCALAPPDATA%\org.metaforge.desktop, and the NSIS uninstaller's confirm page says so.
+    let config = json(CONFIG);
+    let windows = &config["bundle"]["windows"];
+    assert_eq!(
+        config["identifier"], "org.metaforge.desktop",
+        "the hook and the fragment name the data folder after the identifier"
+    );
+
+    let nsis = &windows["nsis"];
+    assert_eq!(nsis["installMode"], "currentUser");
+    assert_eq!(nsis["installerHooks"], "./windows/installer-hooks.nsh");
+    assert_eq!(
+        nsis["customLanguageFiles"]["English"],
+        "./windows/English.nsh"
+    );
+    let hooks = include_str!("../windows/installer-hooks.nsh");
+    assert!(hooks.contains("!macro NSIS_HOOK_POSTUNINSTALL"));
+    assert!(hooks.contains(r#"RMDir /r "$LOCALAPPDATA\${BUNDLEID}""#));
+    assert!(hooks.contains(r#"!define MUI_UNCONFIRMPAGE_TEXT_TOP "$(metaforgeUninstallConfirm)""#));
+    let english = include_str!("../windows/English.nsh");
+    assert!(english.contains(r"LangString metaforgeUninstallConfirm ${LANG_ENGLISH}"));
+    assert!(english.contains(r"%LOCALAPPDATA%\${BUNDLEID}, is deleted too"));
+
+    let wix = &windows["wix"];
+    assert_eq!(
+        wix["fragmentPaths"],
+        serde_json::json!(["./windows/data-folder.wxs"])
+    );
+    assert_eq!(
+        wix["componentRefs"],
+        serde_json::json!(["MetaForgeDataFolder"])
+    );
+    let fragment = include_str!("../windows/data-folder.wxs");
+    assert!(fragment.contains(
+        r#"<SetProperty Id="METAFORGEDATAFOLDER" Value="[LocalAppDataFolder]org.metaforge.desktop""#
+    ));
+    assert!(fragment.contains(r#"<Component Id="MetaForgeDataFolder""#));
+    assert!(
+        fragment
+            .contains(r#"<util:RemoveFolderEx On="uninstall" Property="METAFORGEDATAFOLDER" />"#)
+    );
 }

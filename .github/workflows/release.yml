@@ -1,0 +1,130 @@
+name: Release
+
+# Builds the Windows installers on a GitHub-hosted runner, for a version tag (v*) or by hand, in three jobs:
+#   build    runs the build, which runs third-party code (npm packages, crates and their build scripts),
+#            with read-only access, and uploads the installers and SHA256SUMS.txt as an artifact;
+#   attest   checks the installers against SHA256SUMS.txt and signs build provenance for them (Sigstore,
+#            through GitHub's OIDC token) in a job that runs no build code;
+#   release  for a tag, creates a draft GitHub release with the installers and SHA256SUMS.txt. Publishing
+#            the draft is left to the project owner.
+# Third-party actions are pinned to full commit SHAs (tag in the comment). No caches: a release is built
+# from scratch.
+# GitHub keeps artifact attestations for public repositories only (private ones need GitHub Enterprise
+# Cloud). While this repository is private, the attest job fails and no release is drafted; the build
+# job's artifact still holds the installers and SHA256SUMS.txt.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build the Windows installers
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches the app's version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          if ($env:TAG -cne "v$version") { throw "The tag $env:TAG does not match the version in tauri.conf.json ($version)." }
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Install npm dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Fetch ExifTool (pinned version, SHA-256 verified)
+        run: ./scripts/fetch-exiftool.ps1
+
+      - name: Fetch qpdf and its licence texts (pinned, SHA-256 verified)
+        run: ./scripts/fetch-qpdf.ps1
+
+      - name: Check that THIRD-PARTY-LICENSES.txt lists every crate and package the app ships
+        run: node scripts/gen-licences.mjs --check
+
+      - name: Build the installers, check the program for local folder names, write SHA256SUMS.txt
+        run: ./scripts/build-release.ps1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: metaforge-windows
+          path: |
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  attest:
+    name: Attest build provenance
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: metaforge-windows
+          path: installers
+
+      - name: Check the installers against SHA256SUMS.txt
+        run: |
+          mkdir flat
+          cp installers/nsis/*-setup.exe installers/msi/*.msi installers/SHA256SUMS.txt flat/
+          (cd flat && sha256sum --check --strict SHA256SUMS.txt)
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            installers/nsis/*-setup.exe
+            installers/msi/*.msi
+
+  release:
+    name: Create a draft release
+    needs: attest
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: metaforge-windows
+          path: installers
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          notes="Windows installers built by the Release workflow from $TAG. Check a download against SHA256SUMS.txt, and its build provenance with: gh attestation verify <file> --repo $GH_REPO"
+          gh release create "$TAG" --draft --verify-tag --title "MetaForge $TAG" --notes "$notes" \
+            installers/nsis/*-setup.exe installers/msi/*.msi installers/SHA256SUMS.txt

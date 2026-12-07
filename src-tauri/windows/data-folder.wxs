@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ADR-023: uninstalling MetaForge deletes the data folder of the person who uninstalls it,
+  %LOCALAPPDATA%\org.metaforge.desktop, with WebView2's data, MetaForge's working files and its crash
+  journal. The NSIS installer does the same in installer-hooks.nsh. bundle.windows.wix in tauri.conf.json
+  adds this fragment to the MSI and its component to the main feature.
+
+  util:RemoveFolderEx deletes the folder and everything in it whenever the component below is removed:
+  when MetaForge is uninstalled, and when a newer MSI removes this version before installing itself, as
+  the NSIS installer's default choice, "Uninstall before installing", does too. Nothing in the folder is
+  the person's own data.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi" xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+  <Fragment>
+    <SetProperty Id="METAFORGEDATAFOLDER" Value="[LocalAppDataFolder]org.metaforge.desktop" Before="WixRemoveFoldersEx" Sequence="execute" />
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="MetaForgeDataFolder" Guid="d2124da7-6894-4670-b79c-547962dc97c4" KeyPath="yes">
+        <CreateFolder />
+        <util:RemoveFolderEx On="uninstall" Property="METAFORGEDATAFOLDER" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>
