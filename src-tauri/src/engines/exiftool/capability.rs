@@ -203,6 +203,22 @@ pub fn raw_in_tiff() -> Capability {
     }
 }
 
+/// For an AVIF file that holds an image sequence (an animation): ExifTool reads it as AVIF but gives no
+/// picture data hash for its frames, so, as for an animated PNG, MetaForge cannot check that a change
+/// keeps them.
+pub fn avif_sequence() -> Capability {
+    Capability {
+        kind: MediaKind::Image,
+        can_edit: false,
+        can_strip: false,
+        reason: Some(
+            "MetaForge cannot yet check that a change keeps every frame of an animated AVIF, so it only \
+             shows what the file carries."
+                .to_owned(),
+        ),
+    }
+}
+
 /// Whether `head` (the start of a file) is a bare JPEG XL codestream rather than one in its container.
 pub fn is_bare_jxl(head: &[u8]) -> bool {
     head.starts_with(&[0xFF, 0x0A])

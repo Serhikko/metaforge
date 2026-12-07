@@ -945,9 +945,8 @@ pub fn controlled_folder_access() -> FolderProtection {
 }
 
 /// The values under `HKCU\SOFTWARE\Perl` and `HKLM\SOFTWARE\Perl` that a Windows Perl reads whatever its
-/// environment: `lib`, `sitelib` and `vendorlib` (folders it loads modules from) and any name starting
-/// with `PERL` (read as the environment variable of that name when the variable is not set). Each is given
-/// as `HKCU\name` or `HKLM\name`; none when the keys are absent.
+/// environment ([`is_perl_setting`]). Each is given as `HKCU\name` or `HKLM\name`; none when the keys are
+/// absent.
 pub fn perl_registry_settings() -> Vec<String> {
     let subkey: Vec<u16> = r"SOFTWARE\Perl".encode_utf16().chain(Some(0)).collect();
     let mut found = Vec::new();
@@ -980,10 +979,7 @@ pub fn perl_registry_settings() -> Vec<String> {
                 break;
             }
             let value = String::from_utf16_lossy(&name[..length as usize]);
-            let lower = value.to_ascii_lowercase();
-            if matches!(lower.as_str(), "lib" | "sitelib" | "vendorlib")
-                || lower.starts_with("perl")
-            {
+            if is_perl_setting(&value) {
                 found.push(format!(r"{label}\{value}"));
             }
         }
@@ -991,6 +987,20 @@ pub fn perl_registry_settings() -> Vec<String> {
         unsafe { RegCloseKey(key) };
     }
     found
+}
+
+/// Whether a Windows Perl reads the registry value `name` (in any case): `lib`, `sitelib` and
+/// `vendorlib`, which name folders it loads modules from, also with a version after a hyphen (such as
+/// `sitelib-5.32.1`, read before the plain name), and any name starting with `PERL` (read as the
+/// environment variable of that name when the variable is not set).
+fn is_perl_setting(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let folder = |base: &str| {
+        lower
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    };
+    folder("lib") || folder("sitelib") || folder("vendorlib") || lower.starts_with("perl")
 }
 
 /// Encodes a path for the staging journal without losing any character (UTF-16 little-endian).
@@ -1269,9 +1279,11 @@ impl KillOnCloseJob {
         Ok(Self(job))
     }
 
-    /// Puts `child` in the job. A process the child started before this call is not covered: ExifTool
-    /// starts none (its process tree was checked in M5), and it reads no file before it is given one, which
-    /// happens after this call.
+    /// Puts `child` in the job. The child runs from its start, so the job does not cover the moment before
+    /// this call: a process started then would be outside it, but ExifTool starts none (its process tree
+    /// was checked in M5). A one-shot run's file names are already on its command line, yet the call comes
+    /// microseconds after the start, while ExifTool is still loading Perl (some 150 ms), before it opens
+    /// any file.
     pub fn assign(&self, child: &Child) -> io::Result<()> {
         // SAFETY: both handles are valid and owned for the duration of the call.
         let ok = unsafe {
@@ -1291,6 +1303,28 @@ impl KillOnCloseJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perl_reads_library_folders_with_or_without_its_version() {
+        for read in [
+            "lib",
+            "SiteLib",
+            "vendorlib",
+            "lib-5.32.1",
+            "sitelib-5.32.1",
+            "VENDORLIB-5.32",
+            "PERL5LIB",
+            "perl5opt",
+            "PerlLib",
+        ] {
+            assert!(is_perl_setting(read), "{read}");
+        }
+        for ignored in [
+            "library", "sitelibs", "mylib", "lib5.32", "vendor", "", "-lib",
+        ] {
+            assert!(!is_perl_setting(ignored), "{ignored}");
+        }
+    }
 
     /// The UK zone ("GMT Standard Time"): GMT (+0) in winter, BST (+60 min) in summer. Building it here
     /// keeps the tests independent of the machine's own time zone (N11). Populating TimeZoneKeyName makes

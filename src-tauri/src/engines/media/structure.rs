@@ -1,5 +1,6 @@
 //! MetaForge's own checks that a write left a file's picture or media data alone, for the formats whose
-//! data ExifTool does not hash (GIF, PSD) and for video, where all media data is compared (E13).
+//! data ExifTool does not hash (GIF, PSD) and for video, where all media data is compared (E13), and its
+//! list of the parts of a PNG file that ExifTool does not read.
 //!
 //! Each check lists, for both files, the byte ranges that hold that data, and compares their contents in
 //! order. A file whose structure cannot be followed fails the check.
@@ -20,9 +21,9 @@ pub fn same_video_data(a: &Path, b: &Path) -> io::Result<bool> {
     compare(a, b, mdat_ranges)
 }
 
-/// Whether two GIF files show the same pictures: the header and screen, colour tables, image blocks,
-/// graphic controls, plain text and the animation loop setting. Comments and other application data
-/// (XMP, colour profiles) are left out.
+/// Whether two GIF files show the same pictures: the logical screen, colour tables, image blocks, graphic
+/// controls, plain text and the animation loop setting. Comments and other application data (XMP, colour
+/// profiles) are left out.
 pub fn same_gif_data(a: &Path, b: &Path) -> io::Result<bool> {
     compare(a, b, gif_ranges)
 }
@@ -155,13 +156,15 @@ fn mdat_ranges(file: &mut File, len: u64) -> io::Result<Vec<Range>> {
     Err(malformed())
 }
 
-/// The parts of a GIF file that decide how it looks.
+/// The parts of a GIF file that decide how it looks. The version in the signature is not one of them:
+/// ExifTool makes a GIF87a file GIF89a when it adds an extension block (XMP) to it.
 fn gif_ranges(file: &mut File, len: u64) -> io::Result<Vec<Range>> {
     let header: [u8; 13] = read_at(file, 0)?;
     if !(header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a")) {
         return Err(malformed());
     }
-    let mut ranges = vec![(0, 13)];
+    // The logical screen: its size, colour table flags and background colour.
+    let mut ranges = vec![(6, 7)];
     let mut offset = 13u64;
     if header[10] & 0x80 != 0 {
         let table = 3u64 << ((header[10] & 0x07) + 1);
@@ -223,6 +226,58 @@ fn sub_blocks_end(file: &mut File, mut offset: u64, len: u64) -> io::Result<u64>
         offset += 1 + u64::from(size);
         if size == 0 {
             return Ok(offset);
+        }
+    }
+    Err(malformed())
+}
+
+/// PNG chunks that hold the picture or say how to show it, and those whose contents ExifTool lists as tags
+/// (text, EXIF, time).
+const PNG_READ_CHUNKS: [&[u8; 4]; 30] = [
+    b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"iCCP", b"sBIT",
+    b"bKGD", b"hIST", b"pHYs", b"sPLT", b"cICP", b"mDCV", b"cLLI", b"acTL", b"fcTL", b"fdAT",
+    b"eXIf", b"tEXt", b"zTXt", b"iTXt", b"tIME", b"oFFs", b"pCAL", b"sCAL", b"sTER", b"iDOT",
+];
+
+/// The chunks of a PNG file that are not [`PNG_READ_CHUNKS`], by type (`prVt`, or its number when it is
+/// not four letters), each once and in order; bytes after the last chunk are listed as data after the
+/// picture's end.
+pub fn png_unread_chunks(path: &Path) -> io::Result<Vec<String>> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let signature: [u8; 8] = read_at(&mut file, 0)?;
+    if &signature != b"\x89PNG\r\n\x1a\n" {
+        return Err(malformed());
+    }
+    let mut unread: Vec<String> = Vec::new();
+    let mut offset = 8u64;
+    for _ in 0..MAX_PARTS {
+        // Length, type, data, checksum.
+        if len - offset < 12 {
+            return Err(malformed());
+        }
+        let head: [u8; 8] = read_at(&mut file, offset)?;
+        let size = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
+        let kind = [head[4], head[5], head[6], head[7]];
+        if size > len - offset - 12 {
+            return Err(malformed());
+        }
+        offset += 12 + size;
+        if !PNG_READ_CHUNKS.contains(&&kind) {
+            let name = if kind.iter().all(u8::is_ascii_alphabetic) {
+                kind.iter().map(|&b| char::from(b)).collect()
+            } else {
+                format!("0x{:08x}", u32::from_be_bytes(kind))
+            };
+            if !unread.contains(&name) {
+                unread.push(name);
+            }
+        }
+        if &kind == b"IEND" {
+            if offset < len {
+                unread.push("data after the picture's end".to_owned());
+            }
+            return Ok(unread);
         }
     }
     Err(malformed())
@@ -335,7 +390,93 @@ mod tests {
         assert!(!same_gif_data(&b, &c).unwrap());
         let broken = write("d.gif", b"GIF89a\x01\x00");
         assert!(!same_gif_data(&broken, &broken).unwrap());
-        for path in [a, b, c, broken] {
+        // ExifTool makes a GIF87a file GIF89a when it adds XMP; the picture is the same.
+        let mut old = gif(None, 0x01);
+        old[..6].copy_from_slice(b"GIF87a");
+        let old = write("e.gif", &old);
+        assert!(same_gif_data(&old, &a).unwrap());
+        let mut other = gif(None, 0x01);
+        other[..6].copy_from_slice(b"GIF90a");
+        let other = write("f.gif", &other);
+        assert!(!same_gif_data(&other, &a).unwrap());
+        // The logical screen is still compared.
+        let mut wider = gif(None, 0x01);
+        wider[6] = 2;
+        let wider = write("g.gif", &wider);
+        assert!(!same_gif_data(&wider, &b).unwrap());
+        for path in [a, b, c, broken, old, other, wider] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = (data.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0; 4]); // the checksum, which is not read
+        out
+    }
+
+    #[test]
+    fn png_parts_exiftool_does_not_read_are_listed() {
+        let png = |chunks: &[Vec<u8>], trailer: &[u8]| {
+            let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+            for one in chunks {
+                out.extend_from_slice(one);
+            }
+            out.extend_from_slice(trailer);
+            out
+        };
+        let picture = [
+            chunk(b"IHDR", &[0; 13]),
+            chunk(b"gAMA", &[0; 4]),
+            chunk(b"IDAT", b"pixels"),
+        ];
+        let plain = write(
+            "a.png",
+            &png(&[&picture[..], &[chunk(b"IEND", b"")]].concat(), b""),
+        );
+        assert!(png_unread_chunks(&plain).unwrap().is_empty());
+        let private = write(
+            "b.png",
+            &png(
+                &[
+                    &picture[..],
+                    &[
+                        chunk(b"prVt", b"owner=Alex Mercer"),
+                        chunk(b"tEXt", b"Title\0x"),
+                        chunk(b"prVt", b"again"),
+                        chunk(b"\x00\x01\x02\x03", b""),
+                        chunk(b"IEND", b""),
+                    ],
+                ]
+                .concat(),
+                b"more",
+            ),
+        );
+        assert_eq!(
+            png_unread_chunks(&private).unwrap(),
+            ["prVt", "0x00010203", "data after the picture's end"]
+        );
+        // A chunk longer than the file, a chunk cut short, no end, or no PNG at all.
+        let mut long_chunk = chunk(b"tEXt", b"abc");
+        long_chunk[..4].copy_from_slice(&1000u32.to_be_bytes());
+        let long = write(
+            "c.png",
+            &png(
+                &[&picture[..], &[long_chunk, chunk(b"IEND", b"")]].concat(),
+                b"",
+            ),
+        );
+        let mut cut = png(&picture, b"");
+        cut.extend_from_slice(&chunk(b"IEND", b"")[..8]);
+        let cut = write("d.png", &cut);
+        let open = write("e.png", &png(&picture, b""));
+        let other = write("f.png", b"GIF89a");
+        for bad in [&long, &cut, &open, &other] {
+            assert!(png_unread_chunks(bad).is_err(), "{}", bad.display());
+        }
+        for path in [plain, private, long, cut, open, other] {
             let _ = std::fs::remove_file(path);
         }
     }

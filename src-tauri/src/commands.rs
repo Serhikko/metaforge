@@ -272,7 +272,7 @@ pub async fn inspect_media(
 
 /// Strip (PLAN §5.3): saves the image without the metadata ExifTool can remove, keeping how it is shown,
 /// or the video without its container tags and with its header dates set to zero. `None` when the user
-/// cancelled the Save As dialog.
+/// cancelled the Save As dialog. `job` names this save for [`cancel_media_save`].
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn strip_media(
@@ -281,6 +281,7 @@ pub async fn strip_media(
     request: MediaStripRequest,
     save: SaveChoice,
     allow_cloud_recall: bool,
+    job: String,
     registry: State<'_, Arc<FileRegistry>>,
     journal: State<'_, Arc<StagingJournal>>,
     service: State<'_, Arc<MediaService>>,
@@ -301,7 +302,7 @@ pub async fn strip_media(
             return Ok(None);
         };
         let in_place = matches!(mode, SaveMode::OverwriteInPlace { .. });
-        let (_turn, cancel) = service.job();
+        let turn = service.job(&job)?;
         let saved = media::save_media_strip(
             &service,
             &journal,
@@ -311,7 +312,7 @@ pub async fn strip_media(
             mode,
             TargetOsTimestamps::default(),
             allow_cloud_recall,
-            cancel,
+            turn.cancel(),
         );
         finish_save(&registry, id, in_place, saved).map(Some)
     })
@@ -319,7 +320,7 @@ pub async fn strip_media(
 }
 
 /// Edit (PLAN §5.3): saves the image with the requested fields written. `None` when the user cancelled
-/// the Save As dialog.
+/// the Save As dialog. `job` names this save for [`cancel_media_save`].
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn edit_media(
@@ -328,6 +329,7 @@ pub async fn edit_media(
     request: MediaEditRequest,
     save: SaveChoice,
     allow_cloud_recall: bool,
+    job: String,
     registry: State<'_, Arc<FileRegistry>>,
     journal: State<'_, Arc<StagingJournal>>,
     service: State<'_, Arc<MediaService>>,
@@ -348,7 +350,7 @@ pub async fn edit_media(
             return Ok(None);
         };
         let in_place = matches!(mode, SaveMode::OverwriteInPlace { .. });
-        let (_turn, cancel) = service.job();
+        let turn = service.job(&job)?;
         let saved = media::save_media_edit(
             &service,
             &journal,
@@ -358,19 +360,22 @@ pub async fn edit_media(
             mode,
             TargetOsTimestamps::default(),
             allow_cloud_recall,
-            cancel,
+            turn.cancel(),
         );
         finish_save(&registry, id, in_place, saved).map(Some)
     })
     .await
 }
 
-/// Asks the media save that is running, if any, to stop. It then ends with [`AppError::SaveCancelled`] and
-/// leaves the original as it was, unless it had already reached the replace itself, which completes.
+/// Asks the media save started with `job` to stop, whether it is running or still waiting for its turn.
+/// It then ends with [`AppError::SaveCancelled`] and leaves the original as it was, unless it had already
+/// reached the replace itself, which completes. Other saves are not affected.
 #[tauri::command]
-pub async fn cancel_media_save(service: State<'_, Arc<MediaService>>) -> Result<(), AppError> {
-    service.cancel();
-    Ok(())
+pub async fn cancel_media_save(
+    job: String,
+    service: State<'_, Arc<MediaService>>,
+) -> Result<(), AppError> {
+    service.cancel(&job)
 }
 
 /// Where a save goes, as the frontend asks for it (ADR-004). It never sends a path (ADR-009): for Save As,

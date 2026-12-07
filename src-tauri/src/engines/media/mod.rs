@@ -37,10 +37,12 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::engines::exiftool::capability::{
-    Capability, MediaKind, WritableTypes, base_type, capability, is_bare_jxl, raw_in_tiff,
+    Capability, MediaKind, WritableTypes, avif_sequence, base_type, capability, is_bare_jxl,
+    raw_in_tiff,
 };
 use crate::engines::exiftool::catalog::{
-    FieldChange, FieldSpec, MediaEditRequest, check_request, label, parse_date, shown_tag, spec,
+    FieldChange, FieldSpec, MediaEditRequest, MediaField, check_request, label, parse_date,
+    shown_tag, spec,
 };
 use crate::engines::exiftool::reader::OUTPUT_CAP;
 use crate::engines::exiftool::sidecar::{Stopped, Watch, run_once_until, run_watched};
@@ -52,7 +54,7 @@ use crate::safety::replace::{
     ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps, commit_staged_file,
 };
 use crate::safety::staging::{
-    PrivateTempFile, StagedFile, StagingJournal, check_free_space, same_contents,
+    PrivateTempFile, STAGING_MARKER, StagedFile, StagingJournal, check_free_space, same_contents,
 };
 pub use report::MediaReport;
 use report::kinds_of;
@@ -71,14 +73,17 @@ pub struct MediaStripRequest {
 /// Every reading: JSON with groups of families 0 to 3 and copy numbers, never shortened (see
 /// [`parse`]), both values and descriptions, structures whole, duplicates kept, the composite tags of the
 /// Metadata Working Group (for the fields' current values), and nothing about the private copy itself in
-/// the file system.
-const READ_ARGS: [&str; 8] = [
+/// the file system. Tags ExifTool does not show by default are read too (`-u`): a Photoshop file's
+/// printer, caption and autosave path, and tags it does not know at all, which it cannot remove, so
+/// that inspection lists them and a Strip that leaves them says so.
+const READ_ARGS: [&str; 9] = [
     "-use",
     "MWG",
     "-j",
     "-l",
     "-G:0:1:2:3:4",
     "-a",
+    "-u",
     "-struct",
     "--System:all",
 ];
@@ -105,6 +110,96 @@ const VIDEO_DATES: [&str; 6] = [
     "-QuickTime:MediaModifyDate=0000:00:00 00:00:00",
 ];
 const ZERO_DATE: &str = "0000:00:00 00:00:00";
+
+/// Tags of a TIFF's image directories (`IFD0`, `IFD1`... and `SubIFD`...) that say how to show the picture
+/// or where its data is, and a layered TIFF's layers. ExifTool cannot delete these directories, so a
+/// Strip keeps these tags and deletes every other tag in them by name.
+const TIFF_IMAGE_TAGS: [&str; 84] = [
+    "SubfileType",
+    "OldSubfileType",
+    "ImageWidth",
+    "ImageHeight",
+    "BitsPerSample",
+    "Compression",
+    "PhotometricInterpretation",
+    "Thresholding",
+    "CellWidth",
+    "CellLength",
+    "FillOrder",
+    "StripOffsets",
+    "Orientation",
+    "SamplesPerPixel",
+    "RowsPerStrip",
+    "StripByteCounts",
+    "MinSampleValue",
+    "MaxSampleValue",
+    "XResolution",
+    "YResolution",
+    "PlanarConfiguration",
+    "XPosition",
+    "YPosition",
+    "GrayResponseUnit",
+    "GrayResponseCurve",
+    "T4Options",
+    "T6Options",
+    "ResolutionUnit",
+    "PageNumber",
+    "TransferFunction",
+    "Predictor",
+    "WhitePoint",
+    "PrimaryChromaticities",
+    "ColorMap",
+    "HalftoneHints",
+    "TileWidth",
+    "TileLength",
+    "TileOffsets",
+    "TileByteCounts",
+    "BadFaxLines",
+    "CleanFaxData",
+    "ConsecutiveBadFaxLines",
+    "InkSet",
+    "InkNames",
+    "NumberofInks",
+    "DotRange",
+    "ExtraSamples",
+    "SampleFormat",
+    "SMinSampleValue",
+    "SMaxSampleValue",
+    "TransferRange",
+    "ClipPath",
+    "XClipPathUnits",
+    "YClipPathUnits",
+    "Indexed",
+    "JPEGTables",
+    "OPIProxy",
+    "ProfileType",
+    "FaxProfile",
+    "CodingMethods",
+    "VersionYear",
+    "ModeNumber",
+    "Decode",
+    "DefaultImageColor",
+    "JPEGProc",
+    "ThumbnailOffset",
+    "ThumbnailLength",
+    "JPEGRestartInterval",
+    "JPEGLosslessPredictors",
+    "JPEGPointTransforms",
+    "JPEGQTables",
+    "JPEGDCTables",
+    "JPEGACTables",
+    "YCbCrCoefficients",
+    "YCbCrSubSampling",
+    "YCbCrPositioning",
+    "ReferenceBlackWhite",
+    "StripRowCounts",
+    "Matteing",
+    "DataType",
+    "ImageDepth",
+    "TileDepth",
+    "ImageLayer",
+    "ImageSourceData",
+];
 
 /// Tags a Strip keeps or that ExifTool adds when it writes EXIF: not reported as left behind.
 const KEPT_NAMES: [&str; 15] = [
@@ -141,23 +236,27 @@ pub fn inspect_media(
     deep_scan: bool,
 ) -> Result<MediaReport, AppError> {
     let tools = service.tools()?;
+    let _inspection = service.inspection();
+    // An inspection is not cancelled.
+    let never = AtomicBool::new(false);
     let mut verified = registry.open_verified(id, allow_cloud_recall)?;
     let extension = extension_of(&verified.path);
     let size = verified.snapshot.size;
-    let input = copy_to_private(tools, &mut verified.file, size, extension.as_deref(), 1)?;
+    let input = copy_to_private(
+        tools,
+        &mut verified.file,
+        size,
+        extension.as_deref(),
+        1,
+        &never,
+    )?;
     drop(verified);
     let tags = if deep_scan {
-        read_once(
-            tools,
-            &[&input],
-            ReadKind::Deep,
-            size,
-            &AtomicBool::new(false),
-        )?
-        .pop()
-        .ok_or(AppError::Internal)?
+        read_once(tools, &[&input], ReadKind::Deep, size, &never)?
+            .pop()
+            .ok_or(AppError::Internal)?
     } else {
-        read_persistent(service, &input, size)?
+        read_persistent(service, &input, size, &never)?
     };
     let capability = capability_of(service.writable()?, &tags, &input)?;
     Ok(report::build(&tags, capability, input.name(), deep_scan))
@@ -206,6 +305,7 @@ pub fn save_media_edit(
     cancel: &AtomicBool,
 ) -> Result<ReplaceOutcome, SaveError> {
     check_request(request)?;
+    let request = request.normalized();
     save_checked(
         service,
         journal,
@@ -215,7 +315,7 @@ pub fn save_media_edit(
         final_os_times,
         allow_cloud_recall,
         cancel,
-        |job| edit_private(job, request),
+        |job| edit_private(job, &request),
     )
 }
 
@@ -274,6 +374,7 @@ fn save_checked(
         size,
         extension.as_deref(),
         3,
+        cancel,
     )?;
     let job = Job {
         service,
@@ -289,13 +390,19 @@ fn save_checked(
     stop_if_cancelled(cancel)?;
 
     let output_len = std::fs::metadata(checked.output.path())
-        .map_err(AppError::from)?
+        .map_err(AppError::private)?
         .len();
     let mut staged = StagedFile::create_in(journal, &parent, &hint, output_len)?;
     {
         let writer = staged.writer()?;
-        let mut source = File::open(checked.output.path()).map_err(AppError::from)?;
-        io::copy(&mut source, writer).map_err(AppError::from)?;
+        let mut source = File::open(checked.output.path()).map_err(AppError::private)?;
+        copy_unless_cancelled(
+            &mut source,
+            writer,
+            cancel,
+            AppError::private,
+            AppError::from,
+        )?;
     }
     let reference = checked.output.path().to_path_buf();
     let verified_staged =
@@ -332,25 +439,28 @@ fn save_checked(
 }
 
 fn strip_private(job: &Job, request: &MediaStripRequest) -> Result<Checked, AppError> {
-    let first = read_persistent(job.service, job.input, job.size)?;
+    let first = read_persistent(job.service, job.input, job.size, job.cancel)?;
     let capability = capability_of(job.writable, &first, job.input)?;
     if !capability.can_strip {
         return Err(refusal(&capability));
     }
     let file_type = file_type(&first);
     let video = capability.kind == MediaKind::Video;
+    let tiff = file_type == "TIFF";
+    // ExifTool cannot delete a TIFF's image directories, which hold the picture: every other tag in them
+    // is deleted by name.
+    let tiff_deletions = if tiff {
+        tiff_deletions(&first)
+    } else {
+        Vec::new()
+    };
     let mut args: Vec<&str> = vec!["-all="];
     if video {
         args.extend(VIDEO_DATES);
     } else {
-        if file_type == "TIFF" {
-            // ExifTool cannot delete a TIFF's first IFD, which holds the image: clear its descriptive tags.
-            args.extend([
-                "-CommonIFD0=",
-                "-IFD0:HostComputer=",
-                "-IFD0:DocumentName=",
-                "-IFD0:PageName=",
-            ]);
+        if tiff {
+            args.push("-CommonIFD0=");
+            args.extend(tiff_deletions.iter().map(String::as_str));
         }
         args.extend(["-tagsfromfile", "@"]);
         if request.remove_colour_profile {
@@ -362,7 +472,9 @@ fn strip_private(job: &Job, request: &MediaStripRequest) -> Result<Checked, AppE
         } else {
             args.push("-ColorSpaceTags");
         }
-        args.push("-Orientation");
+        // Each orientation goes back into its own group: one moved from XMP into EXIF, which browsers and
+        // most programs follow, would turn a picture they show upright.
+        args.extend(["-EXIF:Orientation", "-XMP-tiff:Orientation"]);
         if file_type == "PNG" {
             args.extend(["-PNG:Gamma", "-PNG:SRGBRendering"]);
         }
@@ -391,15 +503,68 @@ fn strip_private(job: &Job, request: &MediaStripRequest) -> Result<Checked, AppE
     if video {
         check_dates_zeroed(&after)?;
     }
-    notes.extend(left_behind(&after, video));
+    notes.extend(left_behind(&after, tiff, video));
+    if file_type == "PNG" {
+        notes.extend(png_unread_note(&output)?);
+    }
     if video {
         notes.extend(timed_residue(job, &output));
     }
     Ok(Checked { output, notes })
 }
 
+/// For a TIFF Strip, `-EXIF:Name=` for every tag of the file's image directories that is not one of
+/// [`TIFF_IMAGE_TAGS`]: ExifTool deletes the tag wherever EXIF holds it. Tags ExifTool does not know
+/// cannot be deleted, so are not asked for; the note on what was left names them.
+fn tiff_deletions(tags: &FileTags) -> Vec<String> {
+    let mut deletions: Vec<String> = Vec::new();
+    for tag in &tags.tags {
+        if !in_tiff_image_directory(tag)
+            || TIFF_IMAGE_TAGS.contains(&tag.name.as_str())
+            || is_unknown_tag(tag)
+            || !is_plain_tag_name(&tag.name)
+        {
+            continue;
+        }
+        let deletion = format!("-EXIF:{}=", tag.name);
+        if !deletions.contains(&deletion) {
+            deletions.push(deletion);
+        }
+    }
+    deletions
+}
+
+/// An EXIF tag of the file itself in one of a TIFF's image directories: `IFD0`, `IFD1`... (its pages)
+/// and `SubIFD`, `SubIFD1`... (their reduced copies).
+fn in_tiff_image_directory(tag: &Tag) -> bool {
+    let number = tag
+        .family1
+        .strip_prefix("SubIFD")
+        .or_else(|| tag.family1.strip_prefix("IFD").filter(|n| !n.is_empty()));
+    tag.family0 == "EXIF"
+        && tag.document == "Main"
+        && number.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A tag ExifTool does not know, which it names after its number (`Exif_0xc5d8`, `Photoshop_0x0fa0`)
+/// and cannot write.
+fn is_unknown_tag(tag: &Tag) -> bool {
+    tag.name.rsplit_once("_0x").is_some_and(|(prefix, hex)| {
+        !prefix.is_empty() && !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+/// A name that can stand in an argument as it is: ASCII letters, digits, `_` and `-`, starting with a
+/// letter.
+fn is_plain_tag_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn edit_private(job: &Job, request: &MediaEditRequest) -> Result<Checked, AppError> {
-    let first = read_persistent(job.service, job.input, job.size)?;
+    let first = read_persistent(job.service, job.input, job.size, job.cancel)?;
     let capability = capability_of(job.writable, &first, job.input)?;
     if !capability.can_edit {
         return Err(refusal(&capability));
@@ -523,8 +688,10 @@ fn time_zone(value: &str) -> &str {
 /// A private file holding `value` as UTF-8, for `-Group:Tag<=file`.
 fn value_file(dir: &Path, value: &str) -> Result<PrivateTempFile, AppError> {
     let (file, mut writer) = PrivateTempFile::create(dir, "value")?;
-    writer.write_all(value.as_bytes())?;
-    writer.sync_all()?;
+    writer
+        .write_all(value.as_bytes())
+        .and_then(|()| writer.sync_all())
+        .map_err(AppError::private)?;
     Ok(file)
 }
 
@@ -542,7 +709,7 @@ fn write(
         job.extension.as_deref(),
     )?;
     drop(handle);
-    std::fs::remove_file(output.path())?;
+    std::fs::remove_file(output.path()).map_err(AppError::private)?;
 
     let mut argv: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
     argv.extend(assignments.iter().map(OsStr::new));
@@ -594,22 +761,43 @@ fn write(
     if !output.path().is_file() {
         // Nothing to change: ExifTool leaves the file as it is and writes no output.
         if stdout.contains("unchanged") {
-            std::fs::copy(job.input.path(), output.path())?;
+            std::fs::copy(job.input.path(), output.path()).map_err(AppError::private)?;
         } else {
             return Err(AppError::MediaToolFailed("it wrote no file".to_owned()));
         }
     }
-    let notes = stderr
-        .lines()
-        .filter(|line| line.starts_with("Warning"))
-        .filter(|line| !line.contains("Can't delete IFD0"))
-        .map(|line| format!("ExifTool: {}", clean_message(line, &names)))
-        .collect();
+    let notes = warning_notes(&stderr, &names);
     Ok((output, notes))
 }
 
+/// ExifTool's warnings as notes for the user, cleaned, but for [`INTERNAL_WARNINGS`].
+fn warning_notes(stderr: &str, private_names: &[&str]) -> Vec<String> {
+    stderr
+        .lines()
+        .filter(|line| line.starts_with("Warning"))
+        .filter(|line| {
+            !INTERNAL_WARNINGS
+                .iter()
+                .any(|internal| line.contains(internal))
+        })
+        .map(|line| format!("ExifTool: {}", clean_message(line, private_names)))
+        .collect()
+}
+
+/// ExifTool warnings that tell the user nothing: it cannot delete a TIFF's first directory (MetaForge
+/// deletes its tags one by one instead), a tag a Strip asked it to delete is not one it can write or
+/// knows (the note on what was left names any that stayed), and a Strip found no orientation or colour
+/// tags to copy back.
+const INTERNAL_WARNINGS: [&str; 4] = [
+    "Can't delete IFD0",
+    "doesn't exist or isn't writable",
+    "is not defined",
+    "No writable tags set from",
+];
+
 /// An ExifTool message as plain text for the user: without its "Error:"/"Warning:" label and the name of
-/// the private file it was about, printable ASCII only, at most 160 characters.
+/// the private file it was about (any other private file, such as one holding a value, is "a private
+/// file"), printable ASCII only, at most 160 characters.
 fn clean_message(line: &str, private_names: &[&str]) -> String {
     let mut text = line
         .trim_start_matches("Error:")
@@ -620,6 +808,19 @@ fn clean_message(line: &str, private_names: &[&str]) -> String {
         text = text
             .replace(&format!(" - {name}"), "")
             .replace(name, "the file");
+    }
+    if text.contains(STAGING_MARKER) {
+        text = text
+            .split(' ')
+            .map(|word| {
+                if word.contains(STAGING_MARKER) {
+                    "a private file"
+                } else {
+                    word
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
     }
     let plain: String = text
         .chars()
@@ -660,15 +861,16 @@ fn read_timeout(size: u64, kind: ReadKind) -> Duration {
     Duration::from_secs(base + per_gib * gib)
 }
 
-/// Reads one private file on the persistent reader.
+/// Reads one private file on the persistent reader. Stopped when `cancel` is set.
 fn read_persistent(
     service: &MediaService,
     file: &PrivateTempFile,
     size: u64,
+    cancel: &AtomicBool,
 ) -> Result<FileTags, AppError> {
     let mut args = read_args(ReadKind::Plain);
     args.push(file.name());
-    let output = service.read(&args, read_timeout(size, ReadKind::Plain))?;
+    let output = service.read(&args, read_timeout(size, ReadKind::Plain), cancel)?;
     let mut files = parse(&output.stdout).ok_or_else(|| {
         AppError::MediaToolFailed("it gave an answer MetaForge could not read".to_owned())
     })?;
@@ -774,25 +976,36 @@ fn check_same_data(
     }
 }
 
-/// The output is shown as the input was: the same orientation and rotation, colour space tags, PNG gamma
-/// and rendering intent and, when `keep_profile`, the same colour profile.
+/// The output is shown as the input was: the same EXIF orientation, which browsers and most programs
+/// follow, and the same XMP orientation, each where it was; the same rotation of a HEIF image and of a
+/// video's tracks; the same colour space tags, PNG gamma and rendering intent and, when `keep_profile`,
+/// the same colour profile.
 fn check_presentation(
     before: &FileTags,
     after: &FileTags,
     keep_profile: bool,
 ) -> Result<(), AppError> {
-    let orientation = |tags: &FileTags| {
-        tags.first_in("EXIF", "Orientation")
-            .or_else(|| tags.first_in("XMP", "Orientation"))
+    // No orientation reads as the normal one.
+    let orientation_kept = |family0: &str| {
+        let orientation = |tags: &FileTags| tags.first_in(family0, "Orientation").map(Tag::numeric);
+        match (orientation(before), orientation(after)) {
+            (None, None) => true,
+            (None, Some(after)) => after == "1",
+            (Some(before), None) => before == "1",
+            (Some(before), Some(after)) => before == after,
+        }
+    };
+    // A HEIF image's rotation and the one ExifTool works out from a video's tracks; camera makers' notes
+    // have tags of the same name, which say how the camera was held and which a Strip removes.
+    let rotation = |tags: &FileTags| -> Vec<String> {
+        tags.tags
+            .iter()
+            .filter(|tag| {
+                tag.name == "Rotation" && matches!(tag.family0.as_str(), "QuickTime" | "Composite")
+            })
             .map(Tag::numeric)
+            .collect()
     };
-    let orientation_kept = match (orientation(before), orientation(after)) {
-        (None, None) => true,
-        (None, Some(after)) => after == "1",
-        (Some(before), Some(after)) => before == after,
-        (Some(before), None) => before == "1",
-    };
-    let rotation = |tags: &FileTags| tags.first("Rotation").map(Tag::numeric);
     let numeric =
         |tags: &FileTags, family0: &str, name: &str| tags.first_in(family0, name).map(Tag::numeric);
     let kept_where_present = |family0: &str, name: &str| {
@@ -806,7 +1019,8 @@ fn check_presentation(
             .map(|tag| (tag.name.clone(), tag.text()))
             .collect()
     };
-    let ok = orientation_kept
+    let ok = orientation_kept("EXIF")
+        && orientation_kept("XMP")
         && rotation(before) == rotation(after)
         && kept_where_present("EXIF", "ColorSpace")
         && kept_where_present("PNG", "Gamma")
@@ -1025,17 +1239,13 @@ fn iptc_cut(after: &FileTags, change: &FieldChange) -> Option<String> {
 /// picture was digitised. Only tags that reveal something ([`kinds_of`]) are searched; a date matches on
 /// its date and time.
 fn old_values_left(before: &FileTags, after: &FileTags, request: &MediaEditRequest) -> Vec<String> {
-    let old_fields = report::field_values(before);
     let mut notes = Vec::new();
     for change in &request.changes {
         let field = change.field();
         let date = spec(field).date;
-        let Some(old) = old_fields.iter().find(|old| old.field == field) else {
-            continue;
-        };
+        let old_values = old_field_values(before, field);
         let new_values = change.values();
-        let gone: Vec<&String> = old
-            .values
+        let gone: Vec<&String> = old_values
             .iter()
             .filter(|value| {
                 !value.trim().is_empty()
@@ -1082,9 +1292,43 @@ fn old_values_left(before: &FileTags, after: &FileTags, request: &MediaEditReque
     notes
 }
 
-/// Notes naming the tags that reveal something and are still in the output: ExifTool could not remove
-/// them (a TIFF's first IFD, a video's track details).
-fn left_behind(after: &FileTags, video: bool) -> Vec<String> {
+/// Every value `field` has in `tags`: the one inspection shows, and those of each copy of the field that
+/// an Edit writes or removes (its XMP, EXIF and IPTC tags, a PNG file's text and the other duplicates),
+/// each once. A copy can hold a value the others do not, such as a title only a PNG's text holds.
+fn old_field_values(tags: &FileTags, field: MediaField) -> Vec<String> {
+    let spec = spec(field);
+    let mut values: Vec<String> = report::field_values(tags)
+        .into_iter()
+        .find(|shown| shown.field == field)
+        .map(|shown| shown.values)
+        .unwrap_or_default();
+    let mut copies: Vec<&Tag> = tags.find(spec.check.0, spec.check.1).collect();
+    if let Some(name) = spec.exif {
+        copies.extend(tags_in(tags, "EXIF", name));
+    }
+    if let Some((name, _)) = spec.iptc {
+        copies.extend(tags_in(tags, "IPTC", name));
+    }
+    for duplicate in spec.duplicates {
+        let (group, name) = duplicate.split_once(':').unwrap_or_default();
+        copies.extend(
+            tags.tags
+                .iter()
+                .filter(|tag| tag.name == name && (tag.family0 == group || tag.family1 == group)),
+        );
+    }
+    for item in copies.iter().flat_map(|tag| tag.value.items()) {
+        if !values.contains(&item) {
+            values.push(item);
+        }
+    }
+    values
+}
+
+/// Notes naming the tags still in the output that ExifTool could not remove: those that reveal something
+/// (a video's track details, a Photoshop file's printer), those it does not know, which may hold
+/// anything, and in a TIFF every tag of its image directories the Strip asked it to delete.
+fn left_behind(after: &FileTags, tiff: bool, video: bool) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for tag in &after.tags {
         if KEPT_NAMES.contains(&tag.name.as_str()) || tag.family0 == "ICC_Profile" {
@@ -1093,7 +1337,9 @@ fn left_behind(after: &FileTags, video: bool) -> Vec<String> {
         if video && tag.family0 == "QuickTime" && tag.text() == ZERO_DATE {
             continue;
         }
-        if kinds_of(tag).is_empty() {
+        let asked_to_delete =
+            tiff && in_tiff_image_directory(tag) && !TIFF_IMAGE_TAGS.contains(&tag.name.as_str());
+        if kinds_of(tag).is_empty() && !asked_to_delete && !is_unknown_tag(tag) {
             continue;
         }
         let label = format!("{} ({})", tag.name, tag.family1);
@@ -1104,15 +1350,36 @@ fn left_behind(after: &FileTags, video: bool) -> Vec<String> {
     if names.is_empty() {
         return Vec::new();
     }
+    vec![format!(
+        "ExifTool could not remove these tags, so they are still in the file: {}.",
+        short_list(&names)
+    )]
+}
+
+/// The first dozen of `names`, joined, and how many more there are.
+fn short_list(names: &[String]) -> String {
     let shown: Vec<&str> = names.iter().take(12).map(String::as_str).collect();
     let more = names.len() - shown.len();
     let mut list = shown.join(", ");
     if more > 0 {
         list.push_str(&format!(" and {more} more"));
     }
-    vec![format!(
-        "ExifTool could not remove these tags, so they are still in the file: {list}."
-    )]
+    list
+}
+
+/// After a PNG Strip, a note on the parts (chunks) of the output that neither hold the picture nor are
+/// read by ExifTool, such as a program's own data: ExifTool keeps them, and nothing tells what they hold.
+fn png_unread_note(output: &PrivateTempFile) -> Result<Vec<String>, AppError> {
+    let unread =
+        structure::png_unread_chunks(output.path()).map_err(|_| AppError::VerificationFailed)?;
+    if unread.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![format!(
+        "The file still holds parts that neither ExifTool nor MetaForge can read, so they may hold \
+         anything, personal information included: {}.",
+        short_list(&unread)
+    )])
 }
 
 /// After a video Strip, a note on the timed metadata its tracks still hold (`-ee3`), which container
@@ -1168,6 +1435,31 @@ fn stop_if_cancelled(cancel: &AtomicBool) -> Result<(), AppError> {
     }
 }
 
+/// Copies what `reader` yields into `writer`, as `io::copy` does, and returns how many bytes that was.
+/// Stopped with [`AppError::SaveCancelled`] as soon as `cancel` is set; a failure to read or to write is
+/// told by `read_error` or `write_error`, as the file it happened on calls for.
+fn copy_unless_cancelled(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    cancel: &AtomicBool,
+    read_error: fn(io::Error) -> AppError,
+    write_error: fn(io::Error) -> AppError,
+) -> Result<u64, AppError> {
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut copied = 0u64;
+    loop {
+        stop_if_cancelled(cancel)?;
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => return Ok(copied),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(read_error(error)),
+        };
+        writer.write_all(&buffer[..read]).map_err(write_error)?;
+        copied += read as u64;
+    }
+}
+
 fn refusal(capability: &Capability) -> AppError {
     AppError::UnsupportedFormat(
         capability
@@ -1200,14 +1492,36 @@ fn capability_of(
         .unwrap_or_default();
     let bare_jxl = file_type == "JXL" && {
         let mut head = [0u8; 2];
-        let mut file = File::open(input.path())?;
+        let mut file = File::open(input.path()).map_err(AppError::private)?;
         file.read_exact(&mut head).is_ok() && is_bare_jxl(&head)
     };
     let found = capability(&file_type, &extension, writable, bare_jxl);
     if file_type == "TIFF" && holds_raw_data(tags) {
         return Ok(raw_in_tiff());
     }
+    if file_type == "AVIF" && is_image_sequence(tags) && found.can_strip {
+        return Ok(avif_sequence());
+    }
     Ok(found)
+}
+
+/// An AVIF file that holds an image sequence (an animation): its brand is `avis`, or it has tracks.
+fn is_image_sequence(tags: &FileTags) -> bool {
+    let brand_avis = |name: &str| {
+        tags.first_in("QuickTime", name).is_some_and(|tag| {
+            tag.value.items().iter().any(|brand| brand.trim() == "avis")
+                || tag
+                    .number
+                    .as_ref()
+                    .is_some_and(|number| number.items().iter().any(|brand| brand.trim() == "avis"))
+        })
+    };
+    brand_avis("MajorBrand")
+        || brand_avis("CompatibleBrands")
+        || tags
+            .tags
+            .iter()
+            .any(|tag| tag.family0 == "QuickTime" && tag.family1.starts_with("Track"))
 }
 
 /// A TIFF whose images are a camera's sensor data: a colour filter array or linear raw image, or DNG tags.
@@ -1231,13 +1545,14 @@ fn extension_of(path: &Path) -> Option<String> {
 }
 
 /// Copies `size` bytes from `reader` into a new private file, after the magic-byte router and a check
-/// that the private folder has room for `room` times the file.
+/// that the private folder has room for `room` times the file. Stopped when `cancel` is set.
 fn copy_to_private<R: Read + Seek>(
     tools: &Tools,
     reader: &mut R,
     size: u64,
     extension: Option<&str>,
     room: u64,
+    cancel: &AtomicBool,
 ) -> Result<PrivateTempFile, AppError> {
     match route_reader(reader)? {
         RouteDecision::MediaOrOther => {}
@@ -1260,14 +1575,17 @@ fn copy_to_private<R: Read + Seek>(
     let (private, mut writer) =
         PrivateTempFile::create_with_extension(&tools.private_dir, "media-input", extension)?;
     reader.seek(SeekFrom::Start(0))?;
-    let copied = io::copy(
+    let copied = copy_unless_cancelled(
         &mut reader.by_ref().take(size.saturating_add(1)),
         &mut writer,
+        cancel,
+        AppError::from,
+        AppError::private,
     )?;
     if copied != size {
         return Err(AppError::FileChanged);
     }
-    writer.flush()?;
+    writer.flush().map_err(AppError::private)?;
     drop(writer);
     Ok(private)
 }
@@ -1306,6 +1624,32 @@ mod tests {
     }
 
     #[test]
+    fn copies_stop_when_the_save_is_cancelled() {
+        let data = vec![7u8; 3 * 1024 * 1024 + 5];
+        let mut copy = Vec::new();
+        let never = AtomicBool::new(false);
+        let copied = copy_unless_cancelled(
+            &mut data.as_slice(),
+            &mut copy,
+            &never,
+            AppError::from,
+            AppError::private,
+        );
+        assert_eq!(copied, Ok(data.len() as u64));
+        assert_eq!(copy, data);
+        let mut copy = Vec::new();
+        let cancelled = copy_unless_cancelled(
+            &mut data.as_slice(),
+            &mut copy,
+            &AtomicBool::new(true),
+            AppError::from,
+            AppError::private,
+        );
+        assert_eq!(cancelled, Err(AppError::SaveCancelled));
+        assert!(copy.is_empty());
+    }
+
+    #[test]
     fn messages_lose_their_label_private_names_and_odd_characters() {
         let names = ["media-input.metaforge.tmp.0123456789abcdef.jpg"];
         assert_eq!(
@@ -1325,6 +1669,28 @@ mod tests {
         assert_eq!(
             clean_message(&format!("Error: {}", "x".repeat(400)), &names).len(),
             160
+        );
+        // Any other private file, such as one holding a value, is not named either.
+        assert_eq!(
+            clean_message(
+                "Error: Error opening file value.metaforge.tmp.fedcba9876543210",
+                &names
+            ),
+            "Error opening file a private file"
+        );
+    }
+
+    #[test]
+    fn warnings_that_say_nothing_are_not_notes() {
+        let stderr = "Warning: [minor] Can't delete IFD0 from TIFF - in.metaforge.tmp.0123456789abcdef.tif\n\
+                      Warning: Sorry, EXIF:ImageID doesn't exist or isn't writable\n\
+                      Warning: Tag 'EXIF:Exif_0xc5d8' is not defined\n\
+                      Warning: No writable tags set from in.metaforge.tmp.0123456789abcdef.tif\n\
+                      Warning: Bad PrintIM data\n\
+                      Nothing to do.";
+        assert_eq!(
+            warning_notes(stderr, &["in.metaforge.tmp.0123456789abcdef.tif"]),
+            ["ExifTool: Bad PrintIM data"]
         );
     }
 
@@ -1381,21 +1747,49 @@ mod tests {
         )]);
         assert!(check_presentation(&plain, &normal, true).is_ok());
         assert!(check_presentation(&normal, &plain, true).is_ok());
-        // A video's rotation.
-        let rotated = tags(vec![tag(
-            "Composite",
-            "Composite",
-            "Video",
+        // A video's rotation, and a HEIF image's.
+        for family0 in ["Composite", "QuickTime"] {
+            let rotated = tags(vec![tag(family0, family0, "Video", "Rotation", "90", None)]);
+            assert!(check_presentation(&rotated, &plain, true).is_err());
+            assert!(check_presentation(&rotated, &rotated, true).is_ok());
+        }
+        // A camera maker's note of how the camera was held goes with the maker notes.
+        let held = tags(vec![tag(
+            "MakerNotes",
+            "Panasonic",
+            "Camera",
             "Rotation",
-            "90",
-            None,
+            "1",
+            Some("1"),
         )]);
-        assert!(check_presentation(&rotated, &plain, true).is_err());
+        assert!(check_presentation(&held, &plain, true).is_ok());
+    }
+
+    #[test]
+    fn each_orientation_must_stay_where_it_was() {
+        let orientation = |family0: &str, family1: &str, number: &str| {
+            tag(family0, family1, "Image", "Orientation", "", Some(number))
+        };
+        let plain = tags(Vec::new());
+        let xmp_only = tags(vec![orientation("XMP", "XMP-tiff", "6")]);
+        let exif_only = tags(vec![orientation("EXIF", "IFD0", "6")]);
+        assert!(check_presentation(&xmp_only, &xmp_only, true).is_ok());
+        assert!(check_presentation(&xmp_only, &plain, true).is_err());
+        // Browsers and most programs follow only EXIF's: an XMP orientation moved into EXIF would turn
+        // a picture they show upright.
+        assert!(check_presentation(&xmp_only, &exif_only, true).is_err());
+        assert!(check_presentation(&exif_only, &xmp_only, true).is_err());
+        let both = tags(vec![
+            orientation("EXIF", "IFD0", "6"),
+            orientation("XMP", "XMP-tiff", "6"),
+        ]);
+        assert!(check_presentation(&both, &both, true).is_ok());
+        assert!(check_presentation(&both, &exif_only, true).is_err());
+        assert!(check_presentation(&both, &xmp_only, true).is_err());
     }
 
     #[test]
     fn written_values_must_read_back_exactly() {
-        use crate::engines::exiftool::catalog::MediaField;
         let text = |value: &str| Value::Text(value.into());
         let list = |values: &[&str]| Value::List(values.iter().map(|value| text(value)).collect());
         let copy = |family0: &str, family1: &str, name: &str, value: Value| Tag {
@@ -1500,10 +1894,154 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            left_behind(&after, true),
+            left_behind(&after, false, true),
             ["ExifTool could not remove these tags, so they are still in the file: Make (IFD0)."]
         );
-        assert!(left_behind(&tags(after.tags[1..].to_vec()), true).is_empty());
+        assert!(left_behind(&tags(after.tags[1..].to_vec()), false, true).is_empty());
+    }
+
+    #[test]
+    fn a_tiff_strip_deletes_and_names_every_tag_but_the_pictures() {
+        let first = tags(vec![
+            tag("EXIF", "IFD0", "Image", "ImageWidth", "24", None),
+            tag("EXIF", "IFD0", "Image", "StripOffsets", "624", None),
+            tag("EXIF", "IFD0", "Image", "Orientation", "", Some("1")),
+            tag("EXIF", "IFD0", "Image", "OwnerName", "Alex Mercer", None),
+            tag("EXIF", "IFD0", "Image", "TargetPrinter", "Office", None),
+            tag("EXIF", "IFD0", "Image", "Exif_0xc5d8", "secret", None),
+            tag("EXIF", "IFD0", "Image", "Odd name", "x", None),
+            // The second page, and a reduced copy.
+            tag("EXIF", "IFD1", "Author", "Artist", "Alex Mercer", None),
+            tag("EXIF", "IFD1", "Image", "OwnerName", "Alex Mercer", None),
+            tag("EXIF", "SubIFD", "Image", "ImageHistory", "Edited", None),
+            // Not an image directory: -all= removes it whole.
+            tag("EXIF", "ExifIFD", "Image", "LensModel", "50mm", None),
+            tag("XMP", "XMP-dc", "Author", "Creator", "Alex Mercer", None),
+        ]);
+        assert_eq!(
+            tiff_deletions(&first),
+            [
+                "-EXIF:OwnerName=",
+                "-EXIF:TargetPrinter=",
+                "-EXIF:Artist=",
+                "-EXIF:ImageHistory="
+            ]
+        );
+        // What stayed: every tag of the image directories but the picture's own, unknown ones included,
+        // whatever it reveals.
+        let after = tags(vec![
+            first.tags[0].clone(),
+            first.tags[1].clone(),
+            first.tags[2].clone(),
+            first.tags[5].clone(),
+            tag("EXIF", "IFD0", "Image", "Rating", "5", None),
+            tag("EXIF", "IFD0", "Camera", "WhitePoint", "0.31 0.32", None),
+        ]);
+        assert_eq!(
+            left_behind(&after, true, false),
+            [
+                "ExifTool could not remove these tags, so they are still in the file: Exif_0xc5d8 (IFD0), Rating (IFD0)."
+            ]
+        );
+        // Outside a TIFF, a tag ExifTool does not know is still named; one that reveals nothing is not.
+        assert_eq!(
+            left_behind(&after, false, false),
+            [
+                "ExifTool could not remove these tags, so they are still in the file: Exif_0xc5d8 (IFD0)."
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_tags_are_told_by_their_number() {
+        let named = |name: &str| tag("Photoshop", "Photoshop", "Image", name, "", None);
+        for unknown in ["Photoshop_0x0fa0", "Exif_0xc5d8", "Canon_0x00ff"] {
+            assert!(is_unknown_tag(&named(unknown)), "{unknown}");
+        }
+        for known in [
+            "WindowsDEVMODE",
+            "_0x0fa0",
+            "Photoshop_0x",
+            "Photoshop_0xzz",
+            "Lens",
+        ] {
+            assert!(!is_unknown_tag(&named(known)), "{known}");
+        }
+        assert!(is_plain_tag_name("URL_List"));
+        assert!(is_plain_tag_name("Caption-Abstract"));
+        for odd in ["", "1Name", "Name=", "Name<x", "Na me", "-Name", "Name\n"] {
+            assert!(!is_plain_tag_name(odd), "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn an_animated_avif_is_told_from_a_still_one() {
+        let brand = |name: &str, value: Value| Tag {
+            value,
+            ..tag("QuickTime", "QuickTime", "Video", name, "", None)
+        };
+        let text = |value: &str| Value::Text(value.into());
+        let still = tags(vec![
+            brand("MajorBrand", text("AV1 Image File Format (.AVIF)")),
+            brand(
+                "CompatibleBrands",
+                Value::List(vec![text("mif1"), text("avif"), text("miaf")]),
+            ),
+        ]);
+        assert!(!is_image_sequence(&still));
+        let by_brand = tags(vec![Tag {
+            number: Some(text("avis")),
+            ..brand("MajorBrand", text("AVIF Image Sequence"))
+        }]);
+        assert!(is_image_sequence(&by_brand));
+        let by_compatible = tags(vec![brand(
+            "CompatibleBrands",
+            Value::List(vec![text("msf1"), text("avis")]),
+        )]);
+        assert!(is_image_sequence(&by_compatible));
+        let by_track = tags(vec![tag(
+            "QuickTime",
+            "Track1",
+            "Video",
+            "TrackID",
+            "1",
+            None,
+        )]);
+        assert!(is_image_sequence(&by_track));
+    }
+
+    #[test]
+    fn old_values_are_found_in_every_copy_of_the_field() {
+        let before = tags(vec![
+            tag("PNG", "PNG", "Image", "Title", "Holiday at the lake", None),
+            tag("PNG", "PNG", "Author", "Author", "Alex Mercer", None),
+            tag("EXIF", "IFD0", "Author", "Artist", "A. Mercer", None),
+            tag("XMP", "XMP-dc", "Author", "Creator", "Alex Mercer", None),
+        ]);
+        assert_eq!(
+            old_field_values(&before, MediaField::Title),
+            ["Holiday at the lake"]
+        );
+        assert_eq!(
+            old_field_values(&before, MediaField::Creator),
+            ["Alex Mercer", "A. Mercer"]
+        );
+        assert!(old_field_values(&before, MediaField::Keywords).is_empty());
+        // After an Edit of the creator, a copy no Edit writes that still holds an old value is named.
+        let after = tags(vec![
+            tag("XMP", "XMP-dc", "Author", "Creator", "Sam Doe", None),
+            tag("EXIF", "ExifIFD", "Image", "OwnerName", "A. Mercer", None),
+        ]);
+        let request = MediaEditRequest {
+            changes: vec![FieldChange::Set {
+                field: MediaField::Creator,
+                value: "Sam Doe".into(),
+            }],
+        };
+        assert_eq!(
+            old_values_left(&before, &after, &request),
+            ["These tags still hold the old creator: OwnerName (ExifIFD)."]
+        );
     }
 
     #[test]
@@ -1543,7 +2081,7 @@ mod tests {
     fn reading_arguments_are_fixed_and_plain() {
         for kind in [ReadKind::Plain, ReadKind::Hash, ReadKind::Deep] {
             let args = read_args(kind);
-            assert_eq!(&args[..8], READ_ARGS);
+            assert_eq!(&args[..9], READ_ARGS);
             assert!(args.iter().all(|arg| !arg.contains(['\n', '\r'])));
         }
         assert!(read_args(ReadKind::Hash).contains(&"RequestTags=ImageDataHash"));

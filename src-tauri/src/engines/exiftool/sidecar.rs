@@ -7,7 +7,8 @@
 //!   and PERL5DB cannot reach the bundled runtime. Win32 Perl falls back to `HKCU\SOFTWARE\Perl` and
 //!   `HKLM\SOFTWARE\Perl` for any `PERL*` variable that is absent, so PERL5LIB, PERLLIB and PERL5OPT are
 //!   passed as empty values to stop that fallback. Perl also reads `lib`/`sitelib`/`vendorlib` folders from
-//!   those keys, which no environment setting can block; M5 adds a probe warning when such keys exist.
+//!   those keys (also with its version, such as `sitelib-5.32.1`), which no environment setting can block;
+//!   the probe warns when such values exist.
 //! - The working directory is an empty, app-private folder.
 //! - On Windows: no console at all (`DETACHED_PROCESS`, so no console host process either), and a
 //!   kill-on-close job object so the process dies with MetaForge. The job holds a single process, so

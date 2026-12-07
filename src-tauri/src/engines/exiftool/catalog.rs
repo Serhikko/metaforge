@@ -44,7 +44,8 @@ pub struct FieldSpec {
     /// from XMP. The date's IPTC copies are checked on their own.
     pub iptc: Option<(&'static str, usize)>,
     /// Other copies of the field that some programs write, which an Edit of it removes so that none keeps
-    /// the old value: Windows' own tags, which Explorer shows, and XMP copies of the EXIF tags.
+    /// the old value: Windows' own tags, which Explorer shows, XMP copies of the EXIF tags, and a PNG
+    /// file's own text.
     pub duplicates: &'static [&'static str],
     /// The value may hold line breaks: not keywords, and not a copyright notice, whose EXIF copy keeps a
     /// photographer's and an editor's notice apart with one.
@@ -63,7 +64,7 @@ pub const FIELDS: [FieldSpec; 6] = [
         check: ("XMP-dc", "Title"),
         exif: None,
         iptc: Some(("ObjectName", 64)),
-        duplicates: &["EXIF:XPTitle"],
+        duplicates: &["EXIF:XPTitle", "PNG:Title"],
         line_breaks: true,
         list: false,
         date: false,
@@ -75,7 +76,11 @@ pub const FIELDS: [FieldSpec; 6] = [
         check: ("XMP-dc", "Description"),
         exif: Some("ImageDescription"),
         iptc: Some(("Caption-Abstract", 2000)),
-        duplicates: &["EXIF:XPComment", "XMP-tiff:ImageDescription"],
+        duplicates: &[
+            "EXIF:XPComment",
+            "XMP-tiff:ImageDescription",
+            "PNG:Description",
+        ],
         line_breaks: true,
         list: false,
         date: false,
@@ -87,7 +92,7 @@ pub const FIELDS: [FieldSpec; 6] = [
         check: ("XMP-dc", "Creator"),
         exif: Some("Artist"),
         iptc: Some(("By-line", 32)),
-        duplicates: &["EXIF:XPAuthor", "XMP-tiff:Artist"],
+        duplicates: &["EXIF:XPAuthor", "XMP-tiff:Artist", "PNG:Author"],
         line_breaks: true,
         list: false,
         date: false,
@@ -99,7 +104,7 @@ pub const FIELDS: [FieldSpec; 6] = [
         check: ("XMP-dc", "Rights"),
         exif: Some("Copyright"),
         iptc: Some(("CopyrightNotice", 128)),
-        duplicates: &["XMP-tiff:Copyright"],
+        duplicates: &["XMP-tiff:Copyright", "PNG:Copyright"],
         line_breaks: false,
         list: false,
         date: false,
@@ -255,6 +260,31 @@ impl FieldChange {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MediaEditRequest {
     pub changes: Vec<FieldChange>,
+}
+
+impl MediaEditRequest {
+    /// The request as MetaForge writes it: a date's `-00:00` offset, which [`check_date`] accepts and
+    /// which names the same moment as `+00:00`, is given as `+00:00`, since ExifTool writes `+00:00` in
+    /// some of the date's copies whichever it is given.
+    pub fn normalized(&self) -> Self {
+        let changes = self
+            .changes
+            .iter()
+            .map(|change| match change {
+                FieldChange::Set { field, value } if spec(*field).date => {
+                    match value.strip_suffix("-00:00") {
+                        Some(date_time) if date_time.len() == 19 => FieldChange::Set {
+                            field: *field,
+                            value: format!("{date_time}+00:00"),
+                        },
+                        _ => change.clone(),
+                    }
+                }
+                other => other.clone(),
+            })
+            .collect();
+        Self { changes }
+    }
 }
 
 /// Checks a whole request: at least one change, each field once, the right kind of change for each field,
@@ -451,6 +481,37 @@ mod tests {
             shown_tag(MediaField::DateTaken),
             ("MWG", "DateTimeOriginal")
         );
+    }
+
+    #[test]
+    fn a_minus_zero_offset_is_written_as_plus_zero() {
+        let date = |value: &str| FieldChange::Set {
+            field: MediaField::DateTaken,
+            value: value.to_owned(),
+        };
+        let title = FieldChange::Set {
+            field: MediaField::Title,
+            value: "Noon -00:00".to_owned(),
+        };
+        let request = MediaEditRequest {
+            changes: vec![date("2024:05:31 14:30:00-00:00"), title.clone()],
+        };
+        assert!(check_request(&request).is_ok());
+        assert_eq!(
+            request.normalized().changes,
+            [date("2024:05:31 14:30:00+00:00"), title]
+        );
+        for kept in [
+            "2024:05:31 14:30:00+00:00",
+            "2024:05:31 14:30:00-05:00",
+            "2024:05:31 14:30:00Z",
+            "2024:05:31 14:30:00",
+        ] {
+            let request = MediaEditRequest {
+                changes: vec![date(kept)],
+            };
+            assert_eq!(request.normalized(), request, "{kept}");
+        }
     }
 
     #[test]

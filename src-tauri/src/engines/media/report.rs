@@ -105,7 +105,7 @@ fn is_about_the_reading(tag: &Tag) -> bool {
     }
 }
 
-const DESCRIPTION_NAMES: [&str; 17] = [
+const DESCRIPTION_NAMES: [&str; 23] = [
     "ImageDescription",
     "Description",
     "Caption-Abstract",
@@ -123,9 +123,16 @@ const DESCRIPTION_NAMES: [&str; 17] = [
     "Label",
     "DocumentName",
     "PageName",
+    "SecurityClassification",
+    "ReelName",
+    "Instructions",
+    "TransmissionReference",
+    "PStringCaption",
+    "WorkflowURL",
 ];
 
-const HISTORY_NAMES: [&str; 12] = [
+const HISTORY_NAMES: [&str; 27] = [
+    "ImageID",
     "Software",
     "CreatorTool",
     "ProcessingSoftware",
@@ -138,13 +145,65 @@ const HISTORY_NAMES: [&str; 12] = [
     "DerivedFrom",
     "Encoder",
     "EncodingSettings",
+    "ImageHistory",
+    "ImageUniqueID",
+    "Identifier",
+    "RawFile",
+    "RawFileName",
+    "OriginalRawFileName",
+    "OriginalRawFileData",
+    "RawDataUniqueID",
+    "PreservedFileName",
+    "AutoSaveFilePath",
+    "URL_List",
+    "LightroomWorkflow",
+    "ImageReadyVariables",
+    "ImageReadyDataSets",
 ];
+
+/// Tags that tell which camera, lens, printer or other device made or handled the picture, whatever group
+/// ExifTool puts them in: many EXIF and Photoshop ones have the family 2 group `Image`.
+const DEVICE_NAMES: [&str; 23] = [
+    "SerialNumber",
+    "CameraSerialNumber",
+    "BodySerialNumber",
+    "InternalSerialNumber",
+    "LensSerialNumber",
+    "LensMake",
+    "LensModel",
+    "Lens",
+    "LensID",
+    "LensInfo",
+    "UniqueCameraModel",
+    "LocalizedCameraModel",
+    "CameraLabel",
+    "CameraModelID",
+    "ImageNumber",
+    "SEMInfo",
+    "TargetPrinter",
+    "WindowsDEVMODE",
+    "MacintoshPrintInfo",
+    "MacintoshNSPrintInfo",
+    "PrintInfo",
+    "PrintInfo2",
+    "PrintStyle",
+];
+
+/// Tags that name a person, whatever group ExifTool puts them in.
+const PEOPLE_NAMES: [&str; 2] = ["OwnerName", "CameraOwnerName"];
+
+/// Colour tags of an image's first directory that ExifTool puts with the camera's (family 2 `Camera`):
+/// they say how to show the colours, not which camera took the picture.
+const COLOUR_NAMES: [&str; 2] = ["WhitePoint", "PrimaryChromaticities"];
 
 /// The kinds of finding a tag counts towards.
 pub fn kinds_of(tag: &Tag) -> Vec<FindingKind> {
     // A colour profile describes colours (its own date and maker are the profile's, not the picture's),
     // and Strip keeps it unless asked otherwise.
-    if is_about_the_reading(tag) || tag.family0 == "ICC_Profile" {
+    if is_about_the_reading(tag)
+        || tag.family0 == "ICC_Profile"
+        || (tag.family0 == "EXIF" && COLOUR_NAMES.contains(&tag.name.as_str()))
+    {
         return Vec::new();
     }
     let mut kinds = Vec::new();
@@ -158,6 +217,12 @@ pub fn kinds_of(tag: &Tag) -> Vec<FindingKind> {
     }
     if tag.family0 == "MakerNotes" {
         kinds.push(FindingKind::MakerNotes);
+    }
+    if DEVICE_NAMES.contains(&tag.name.as_str()) {
+        kinds.push(FindingKind::Device);
+    }
+    if PEOPLE_NAMES.contains(&tag.name.as_str()) {
+        kinds.push(FindingKind::People);
     }
     let base = tag.name.split('-').next().unwrap_or(&tag.name);
     if DESCRIPTION_NAMES.contains(&tag.name.as_str()) || DESCRIPTION_NAMES.contains(&base) {
@@ -421,6 +486,44 @@ mod tests {
         let mut expected = sorted.clone();
         expected.sort();
         assert_eq!(sorted, expected);
+    }
+
+    #[test]
+    fn identifying_tags_count_whatever_their_group() {
+        // ExifTool files these with the picture's own tags (family 2 `Image`).
+        let kinds = |family0: &str, family1: &str, name: &str| {
+            kinds_of(&tag(family0, family1, "Image", name, text("x")))
+        };
+        assert_eq!(kinds("EXIF", "ExifIFD", "OwnerName"), [FindingKind::People]);
+        assert_eq!(kinds("EXIF", "IFD0", "SerialNumber"), [FindingKind::Device]);
+        assert_eq!(kinds("EXIF", "ExifIFD", "LensModel"), [FindingKind::Device]);
+        assert_eq!(
+            kinds("EXIF", "IFD0", "TargetPrinter"),
+            [FindingKind::Device]
+        );
+        assert_eq!(
+            kinds("EXIF", "IFD0", "OriginalRawFileName"),
+            [FindingKind::History]
+        );
+        assert_eq!(
+            kinds("EXIF", "IFD0", "SecurityClassification"),
+            [FindingKind::Descriptions]
+        );
+        assert_eq!(
+            kinds("Photoshop", "Photoshop", "WindowsDEVMODE"),
+            [FindingKind::Device]
+        );
+        assert_eq!(
+            kinds("Photoshop", "Photoshop", "AutoSaveFilePath"),
+            [FindingKind::History]
+        );
+        assert_eq!(
+            kinds("Photoshop", "Photoshop", "PStringCaption"),
+            [FindingKind::Descriptions]
+        );
+        // Colour tags ExifTool files with the camera's say nothing about the camera.
+        assert!(kinds_of(&tag("EXIF", "IFD0", "Camera", "WhitePoint", text("0.31"))).is_empty());
+        assert!(kinds("EXIF", "IFD0", "ImageWidth").is_empty());
     }
 
     #[test]

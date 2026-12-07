@@ -40,15 +40,25 @@ export const ipc = {
   /** deepScan also reads embedded and timed metadata, which takes longer on a long video. */
   inspectMedia: (id: FileId, allowCloudRecall: boolean, deepScan: boolean) =>
     invoke<MediaReport>("inspect_media", { id, allowCloudRecall, deepScan }),
-  /** null when the user cancelled the Save As dialog. */
-  stripMedia: (id: FileId, request: MediaStripRequest, save: SaveChoice, allowCloudRecall: boolean) =>
-    invoke<SaveResult | null>("strip_media", { id, request, save, allowCloudRecall }),
-  /** null when the user cancelled the Save As dialog. */
-  editMedia: (id: FileId, request: MediaEditRequest, save: SaveChoice, allowCloudRecall: boolean) =>
-    invoke<SaveResult | null>("edit_media", { id, request, save, allowCloudRecall }),
-  /** Asks the media save that is running to stop; it then rejects with code "save_cancelled". */
-  cancelMediaSave: () => invoke<null>("cancel_media_save"),
+  /** null when the user cancelled the Save As dialog. `job` names this save for cancelMediaSave (newJobId()). */
+  stripMedia: (id: FileId, request: MediaStripRequest, save: SaveChoice, allowCloudRecall: boolean, job: string) =>
+    invoke<SaveResult | null>("strip_media", { id, request, save, allowCloudRecall, job }),
+  /** null when the user cancelled the Save As dialog. `job` names this save for cancelMediaSave (newJobId()). */
+  editMedia: (id: FileId, request: MediaEditRequest, save: SaveChoice, allowCloudRecall: boolean, job: string) =>
+    invoke<SaveResult | null>("edit_media", { id, request, save, allowCloudRecall, job }),
+  /**
+   * Asks the media save started with `job` to stop, whether it is running or still waiting for its turn;
+   * it then rejects with code "save_cancelled". Other saves are not affected.
+   */
+  cancelMediaSave: (job: string) => invoke<null>("cancel_media_save", { job }),
 };
+
+/** A name for one media save, for cancelMediaSave: 32 random lowercase hex digits. */
+export function newJobId(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 // Event names emitted by Rust (src-tauri/src/events.rs).
 export const onFilesAdded = (handler: (result: AddFilesResult) => void): Promise<UnlistenFn> =>

@@ -150,6 +150,12 @@ pub enum AppError {
     MediaTooMuchMetadata,
     #[error("The save was cancelled. Your original file was not modified.")]
     SaveCancelled,
+    /// One of MetaForge's own files in its private folder (a copy a tool reads, a value, an output)
+    /// failed: nothing to do with the user's file. The text says how, in a few words MetaForge wrote.
+    #[error(
+        "MetaForge could not use its own working folder ({0}). Your original file was not modified."
+    )]
+    PrivateFolder(String),
     #[error("Something went wrong inside MetaForge. Please report this.")]
     Internal,
 }
@@ -199,8 +205,30 @@ impl AppError {
             Self::MediaToolFailed(_) => "media_tool_failed",
             Self::MediaTooMuchMetadata => "media_too_much_metadata",
             Self::SaveCancelled => "save_cancelled",
+            Self::PrivateFolder(_) => "private_folder",
             Self::Internal => "internal",
         }
+    }
+
+    /// An I/O error on one of MetaForge's own private files, which says nothing about the user's file
+    /// (as [`From<io::Error>`] would).
+    pub fn private(error: io::Error) -> Self {
+        #[cfg(windows)]
+        if error
+            .raw_os_error()
+            .is_some_and(|code| SHARING_VIOLATION_CODES.contains(&code))
+        {
+            return Self::PrivateFolder(
+                "another program, often a virus scanner, was using one of its files".to_owned(),
+            );
+        }
+        Self::PrivateFolder(match error.kind() {
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+                "the drive it is on is full".to_owned()
+            }
+            // The kind's description is generic; the OS message could contain a path.
+            kind => kind.to_string(),
+        })
     }
 }
 

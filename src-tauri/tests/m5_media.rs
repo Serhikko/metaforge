@@ -15,7 +15,11 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 #[cfg(windows)]
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+#[cfg(windows)]
+use std::thread;
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
 use image::{ImageFormat, Rgb, RgbImage};
 use metaforge_lib::engines::exiftool::capability::MediaKind;
@@ -2014,4 +2018,88 @@ fn exiftool_cannot_start_other_programs() {
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&control.stdout).trim(), "found 768");
     let _ = fs::remove_dir_all(&root);
+}
+
+/// An XMP file with `count` properties of its own, which ExifTool takes a while to read: about 1.5 s for
+/// 20,000 on a typical computer.
+#[cfg(windows)]
+fn slow_xmp(count: usize) -> Vec<u8> {
+    let mut text = String::from(
+        "<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?>\n<x:xmpmeta xmlns:x='adobe:ns:meta/'>\
+         <rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\
+         <rdf:Description rdf:about='' xmlns:zz='http://example.com/zz/'>\n",
+    );
+    for n in 0..count {
+        text.push_str(&format!("<zz:p{n}>v{n}</zz:p{n}>\n"));
+    }
+    text.push_str("</rdf:Description></rdf:RDF></x:xmpmeta>\n<?xpacket end='w'?>\n");
+    text.into_bytes()
+}
+
+/// A read stopped at its deadline, or cancelled, ends only once ExifTool has let go of the file it was
+/// reading, so MetaForge can delete its private copy at once; the next read starts ExifTool again.
+#[cfg(windows)]
+#[test]
+fn a_stopped_read_lets_go_of_its_file_at_once() {
+    let Some(scratch) = Scratch::new("stopped-read") else {
+        return;
+    };
+    let service = &scratch.service;
+    let private = service.tools().unwrap().private_dir.clone();
+    let never = AtomicBool::new(false);
+    // Started first, so the reads below spend their time reading the file.
+    service
+        .read(&["-ver"], Duration::from_secs(60), &never)
+        .unwrap();
+    for cancelled in [false, true] {
+        let name = format!("slow-{cancelled}.xmp");
+        let path = private.join(&name);
+        fs::write(&path, slow_xmp(30_000)).unwrap();
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let read = thread::scope(|scope| {
+            let timeout = if cancelled {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(300));
+                    cancel.store(true, Ordering::Relaxed);
+                });
+                Duration::from_secs(60)
+            } else {
+                Duration::from_millis(300)
+            };
+            service.read(&["-j", &name], timeout, &cancel)
+        });
+        let expected = if cancelled {
+            AppError::SaveCancelled
+        } else {
+            AppError::MediaToolFailed("it did not finish in time".to_owned())
+        };
+        assert_eq!(read.err(), Some(expected));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        fs::remove_file(&path).unwrap_or_else(|error| {
+            panic!("cancelled {cancelled}: the file is still in use: {error}")
+        });
+    }
+    let version = service
+        .read(&["-ver"], Duration::from_secs(60), &never)
+        .unwrap();
+    assert!(!version.stdout.is_empty());
+}
+
+/// A failed reading of the file types ExifTool can write is not kept: the next one tries again.
+#[test]
+fn a_failed_listing_of_writable_types_is_tried_again() {
+    let Some(scratch) = Scratch::new("listwf") else {
+        return;
+    };
+    let service = &scratch.service;
+    let private = service.tools().unwrap().private_dir.clone();
+    // ExifTool cannot start without its working folder.
+    fs::remove_dir_all(&private).unwrap();
+    assert_eq!(
+        service.writable().err(),
+        Some(AppError::MediaToolUnavailable)
+    );
+    fs::create_dir_all(&private).unwrap();
+    assert!(service.writable().unwrap().contains("JPG"));
 }

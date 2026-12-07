@@ -356,7 +356,7 @@ impl PrivateTempFile {
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => return Ok((Self { path, name }, file)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(map_place_error(error, &path)),
+                Err(error) => return Err(AppError::private(error)),
             }
         }
         Err(AppError::Internal)

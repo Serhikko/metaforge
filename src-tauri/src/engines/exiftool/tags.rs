@@ -151,20 +151,29 @@ impl FileTags {
     }
 }
 
-/// An object's entries in the order the JSON gives them.
-struct Ordered(Vec<(String, Box<RawValue>)>);
+/// How many lists and structures deep a value is read. ExifTool's structures are a few levels deep; a
+/// file can nest its XMP far deeper, and each level is read again from its own text, so the limit also
+/// bounds the work and keeps the recursion off the end of a small stack.
+const MAX_VALUE_DEPTH: usize = 16;
 
-impl<'de> Deserialize<'de> for Ordered {
+/// What a list or structure deeper than [`MAX_VALUE_DEPTH`] reads as.
+pub const TOO_DEEP: &str = "(nested too deeply to show)";
+
+/// An object's entries in the order the JSON gives them, each value still the JSON text it was written
+/// as (borrowed, not copied).
+struct Ordered<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de> Deserialize<'de> for Ordered<'de> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct OrderedVisitor;
         impl<'de> Visitor<'de> for OrderedVisitor {
-            type Value = Ordered;
+            type Value = Ordered<'de>;
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                 formatter.write_str("a JSON object")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Ordered, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Ordered<'de>, A::Error> {
                 let mut entries = Vec::new();
-                while let Some(entry) = map.next_entry::<String, Box<RawValue>>()? {
+                while let Some(entry) = map.next_entry::<String, &'de RawValue>()? {
                     entries.push(entry);
                 }
                 Ok(Ordered(entries))
@@ -181,7 +190,7 @@ pub fn parse(stdout: &[u8]) -> Option<Vec<FileTags>> {
     files.into_iter().map(file_tags).collect()
 }
 
-fn file_tags(object: Ordered) -> Option<FileTags> {
+fn file_tags(object: Ordered<'_>) -> Option<FileTags> {
     let mut file = FileTags::default();
     for (key, raw) in object.0 {
         if key == "SourceFile" {
@@ -203,7 +212,7 @@ fn file_tags(object: Ordered) -> Option<FileTags> {
             "" => None,
             copy => Some(copy.strip_prefix("Copy")?.parse().ok()?),
         };
-        let fields = match value(&raw) {
+        let fields = match value(raw, 0) {
             Value::Struct(fields) => fields,
             // Without `-l` a value stands alone; read it as the printed value.
             other => vec![("val".to_owned(), other)],
@@ -232,12 +241,21 @@ fn file_tags(object: Ordered) -> Option<FileTags> {
     Some(file)
 }
 
-fn value(raw: &RawValue) -> Value {
+/// Reads one value, `depth` lists or structures down from the tag's own object.
+fn value(raw: &RawValue, depth: usize) -> Value {
     let text = raw.get().trim();
     match text.as_bytes().first() {
         Some(b'"') => serde_json::from_str(text).map_or(Value::Null, Value::Text),
-        Some(b'[') => serde_json::from_str::<Vec<Box<RawValue>>>(text)
-            .map(|items| Value::List(items.iter().map(|item| value(item)).collect()))
+        Some(b'[' | b'{') if depth >= MAX_VALUE_DEPTH => Value::Text(TOO_DEEP.to_owned()),
+        Some(b'[') => serde_json::from_str::<Vec<&RawValue>>(text)
+            .map(|items| {
+                Value::List(
+                    items
+                        .into_iter()
+                        .map(|item| value(item, depth + 1))
+                        .collect(),
+                )
+            })
             .unwrap_or(Value::Null),
         Some(b'{') => serde_json::from_str::<Ordered>(text)
             .map(|object| {
@@ -245,7 +263,7 @@ fn value(raw: &RawValue) -> Value {
                     object
                         .0
                         .into_iter()
-                        .map(|(name, inner)| (name, value(&inner)))
+                        .map(|(name, inner)| (name, value(inner, depth + 1)))
                         .collect(),
                 )
             })
@@ -324,6 +342,39 @@ mod tests {
         assert_eq!(contact.text(), "{CiAdrCity=X,CiEmailWork=y}");
         assert_eq!(file.warnings().count(), 1);
         assert_eq!(file.errors().count(), 0);
+    }
+
+    #[test]
+    fn deep_nesting_is_cut_short_on_a_small_stack() {
+        // Far deeper than any real structure, read on a thread with the 2 MiB stack inspections run on.
+        // Each level used to be read again from its own text, and recursed into without end.
+        const LEVELS: usize = 50_000;
+        let mut json = String::from(r#"[{"SourceFile":"a","XMP:XMP-x:Other:Main::Deep":{"val":"#);
+        json.push_str(&"[".repeat(LEVELS));
+        json.push_str("\"x\"");
+        json.push_str(&"]".repeat(LEVELS));
+        json.push_str("}}]");
+        let files = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || parse(json.as_bytes()))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        let mut value = &files[0].tags[0].value;
+        let mut lists = 0;
+        while let Value::List(items) = value {
+            lists += 1;
+            value = &items[0];
+        }
+        // The tag's own object is the first level.
+        assert_eq!(lists, MAX_VALUE_DEPTH - 1);
+        assert_eq!(value, &Value::Text(TOO_DEEP.to_owned()));
+        // Structures count the same way, and shallow ones are read whole.
+        let nested =
+            r#"[{"SourceFile":"a","XMP:XMP-x:Other:Main::S":{"val":{"A":{"B":[1,{"C":"d"}]}}}}]"#;
+        let files = parse(nested.as_bytes()).unwrap();
+        assert_eq!(files[0].tags[0].text(), "{A={B=1, {C=d}}}");
     }
 
     #[test]
