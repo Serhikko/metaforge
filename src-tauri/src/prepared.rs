@@ -7,9 +7,10 @@
 //! checks found, the list of changed values, and the original as it was read. [`PreparedSaves`] holds one
 //! such change at a time under a random token; [`commit_checked`] saves it.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -21,7 +22,9 @@ use crate::registry::{FileId, FileRegistry};
 use crate::safety::replace::{
     ReplaceOutcome, SaveError, SaveMode, TargetOsTimestamps, commit_staged_file,
 };
-use crate::safety::staging::{PrivateTempFile, StagedFile, StagingJournal, same_contents};
+use crate::safety::staging::{
+    PrivateTempFile, StagedFile, StagingJournal, map_place_error, same_contents,
+};
 
 /// Most rows a diff lists; the others are counted in [`SaveDiff::omitted`].
 pub const MAX_DIFF_ROWS: usize = 500;
@@ -81,6 +84,8 @@ impl SaveDiff {
     pub fn compare(before: &[DiffValue], after: &[DiffValue]) -> Self {
         let before = keyed(before);
         let after = keyed(after);
+        let before_index = index(&before);
+        let after_index = index(&after);
 
         let mut diff = Self::default();
         let mut push = |section: &str, name: &str, old: Option<&str>, new: Option<&str>| {
@@ -97,13 +102,13 @@ impl SaveDiff {
         };
         let mut unchanged = 0;
         for (key, occurrence, old) in &before {
-            match find(&after, *key, *occurrence) {
+            match after_index.get(&(*key, *occurrence)).copied() {
                 Some(new) if new == *old => unchanged += 1,
                 new => push(key.0, key.1, Some(old), new),
             }
         }
         for (key, occurrence, new) in &after {
-            if find(&before, *key, *occurrence).is_none() {
+            if !before_index.contains_key(&(*key, *occurrence)) {
                 push(key.0, key.1, None, Some(new));
             }
         }
@@ -117,24 +122,27 @@ type Key<'a> = (&'a str, &'a str);
 /// Values by key, each with how many values of the same key came before it.
 type Keyed<'a> = Vec<(Key<'a>, usize, &'a str)>;
 
+/// Counted and looked up through hash maps, so a file with many values of one name (a crafted XMP packet
+/// can hold 100,000 authors) is compared in linear time.
 fn keyed(values: &[DiffValue]) -> Keyed<'_> {
-    let mut seen: Vec<Key> = Vec::new();
+    let mut seen: HashMap<Key, usize> = HashMap::new();
     values
         .iter()
         .map(|value| {
             let key = (value.section.as_str(), value.name.as_str());
-            let occurrence = seen.iter().filter(|known| **known == key).count();
-            seen.push(key);
+            let count = seen.entry(key).or_insert(0);
+            let occurrence = *count;
+            *count += 1;
             (key, occurrence, value.value.as_str())
         })
         .collect()
 }
 
-/// The value with `key` that `occurrence` values with the same key come before.
-fn find<'a>(list: &[(Key<'a>, usize, &'a str)], key: Key, occurrence: usize) -> Option<&'a str> {
+/// Each value by its key and how many values of the same key came before it.
+fn index<'a>(list: &Keyed<'a>) -> HashMap<(Key<'a>, usize), &'a str> {
     list.iter()
-        .find(|(k, o, _)| *k == key && *o == occurrence)
-        .map(|(_, _, value)| *value)
+        .map(|(key, occurrence, value)| ((*key, *occurrence), *value))
+        .collect()
 }
 
 /// `value` as a diff shows it: at most [`MAX_DIFF_VALUE_CHARS`] characters.
@@ -160,11 +168,13 @@ pub struct CheckedChange {
     pub diff: SaveDiff,
 }
 
-/// Saves a checked change: its output is copied into a staged file beside the original, compared byte for
-/// byte and committed by the safe-replace pipeline, which checks the original again first. The outcome's
-/// warnings end with the change's notes. After a save in place, or a failed save that touched the original,
-/// the registry takes the file as the save left it. `cancel` stops the copy, up to the commit itself; the
-/// output stays in the private folder either way.
+/// Saves a checked change: its output is copied into a staged file in the folder the save goes to (beside
+/// the original, or the Save As destination's folder, so a save from a write-protected card or share to
+/// somewhere else needs nothing of the original's folder), compared byte for byte and committed by the
+/// safe-replace pipeline, which checks the original again first. The outcome's warnings end with the
+/// change's notes. After a save in place, or a failed save that touched the original, the registry takes
+/// the file as the save left it. `cancel` stops the copy, up to the commit itself; the output stays in the
+/// private folder either way.
 pub fn commit_checked(
     change: &CheckedChange,
     journal: &Arc<StagingJournal>,
@@ -173,13 +183,12 @@ pub fn commit_checked(
     final_os_times: TargetOsTimestamps,
     cancel: &AtomicBool,
 ) -> Result<ReplaceOutcome, SaveError> {
-    let parent = change
-        .original
-        .parent()
-        .ok_or(AppError::Internal)?
-        .to_path_buf();
-    let hint = change
-        .original
+    let named = match &mode {
+        SaveMode::CopyToPath(destination) => destination.as_path(),
+        SaveMode::Copy { .. } | SaveMode::OverwriteInPlace { .. } => change.original.as_path(),
+    };
+    let folder = named.parent().ok_or(AppError::Internal)?.to_path_buf();
+    let hint = named
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or("file")
@@ -187,17 +196,14 @@ pub fn commit_checked(
     let output_len = fs::metadata(change.output.path())
         .map_err(AppError::private)?
         .len();
-    let mut staged = StagedFile::create_in(journal, &parent, &hint, output_len)?;
+    let mut staged = StagedFile::create_in(journal, &folder, &hint, output_len)?;
     {
+        let staged_path = staged.path().to_path_buf();
         let writer = staged.writer()?;
         let mut source = File::open(change.output.path()).map_err(AppError::private)?;
-        copy_unless_cancelled(
-            &mut source,
-            writer,
-            cancel,
-            AppError::private,
-            AppError::from,
-        )?;
+        copy_unless_cancelled(&mut source, writer, cancel, AppError::private, |error| {
+            staged_write_error(error, &staged_path)
+        })?;
     }
     let reference = change.output.path().to_path_buf();
     let verified_staged =
@@ -248,8 +254,8 @@ pub(crate) fn copy_unless_cancelled(
     reader: &mut impl Read,
     writer: &mut impl Write,
     cancel: &AtomicBool,
-    read_error: fn(io::Error) -> AppError,
-    write_error: fn(io::Error) -> AppError,
+    read_error: impl Fn(io::Error) -> AppError,
+    write_error: impl Fn(io::Error) -> AppError,
 ) -> Result<u64, AppError> {
     let mut buffer = vec![0u8; 1024 * 1024];
     let mut copied = 0u64;
@@ -261,9 +267,15 @@ pub(crate) fn copy_unless_cancelled(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(read_error(error)),
         };
-        writer.write_all(&buffer[..read]).map_err(write_error)?;
+        writer.write_all(&buffer[..read]).map_err(&write_error)?;
         copied += read as u64;
     }
+}
+
+/// A failure to write the staged copy of a checked change: a save-side error (a full drive says so), never
+/// one about reading the user's file.
+fn staged_write_error(error: io::Error, staged: &Path) -> AppError {
+    map_place_error(error, staged)
 }
 
 /// MetaForge's private folder (`sidecar/tmp` in its data folder), where the Office engine prepares its
@@ -670,5 +682,133 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["notes.txt".to_owned()]);
         assert!(platform::snapshot(&scratch.original).is_ok());
+    }
+
+    #[test]
+    fn many_values_with_one_name_are_compared_in_linear_time() {
+        // A crafted XMP packet can hold 100,000 authors; compared pair by pair, these took minutes.
+        let many: Vec<DiffValue> = (0..100_000)
+            .map(|n| value("XMP (document)", "Author", &format!("Name {n}")))
+            .collect();
+        let started = std::time::Instant::now();
+        let removed = SaveDiff::compare(&many, &[]);
+        let unchanged = SaveDiff::compare(&many, &many);
+        let elapsed = started.elapsed();
+        assert_eq!(removed.rows.len(), MAX_DIFF_ROWS);
+        assert_eq!(removed.omitted, 100_000 - MAX_DIFF_ROWS);
+        assert_eq!(removed.rows[1].before.as_deref(), Some("Name 1"));
+        assert!(unchanged.rows.is_empty());
+        assert_eq!(unchanged.unchanged, 100_000);
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_full_drive_while_staging_is_told_as_a_full_drive() {
+        struct FullDrive;
+        impl Write for FullDrive {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::StorageFull))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let staged = Path::new("staged.tmp");
+        let error = copy_unless_cancelled(
+            &mut &b"the changed file"[..],
+            &mut FullDrive,
+            &AtomicBool::new(false),
+            AppError::private,
+            |error| staged_write_error(error, staged),
+        )
+        .unwrap_err();
+        assert_eq!(error, AppError::InsufficientDiskSpace);
+    }
+
+    /// Denies everyone the right to add files to a folder until dropped.
+    #[cfg(windows)]
+    struct NoNewFiles(PathBuf);
+
+    #[cfg(windows)]
+    impl NoNewFiles {
+        fn on(folder: &Path) -> Self {
+            let denied = std::process::Command::new("icacls")
+                .arg(folder)
+                .args(["/deny", "*S-1-1-0:(WD)"])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(denied.success());
+            Self(folder.to_path_buf())
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for NoNewFiles {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.0)
+                .args(["/remove:d", "*S-1-1-0"])
+                .stdout(std::process::Stdio::null())
+                .status();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_as_needs_nothing_of_the_originals_folder() {
+        let scratch = Scratch::new("save-as-elsewhere");
+        let elsewhere = scratch.root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let destination = elsewhere.join("saved.txt");
+        let docs = scratch.root.join("docs");
+        let locked = NoNewFiles::on(&docs);
+        assert!(
+            fs::write(docs.join("probe.txt"), b"x").is_err(),
+            "the original's folder takes no new files"
+        );
+        // The folder's new permissions are written into the file's own security record too, which moves
+        // its change time: the file is added again as it now is.
+        let registry = FileRegistry::default();
+        let Registration::Added(summary) = registry.register(&scratch.original).unwrap() else {
+            panic!("expected a new registration");
+        };
+        let id = FileId::parse(&summary.id).unwrap();
+        let (original, snapshot) = registry.lookup(id).unwrap();
+        let (output, mut file) =
+            PrivateTempFile::create(&scratch.root.join("private"), "change").unwrap();
+        file.write_all(b"the changed file").unwrap();
+        drop(file);
+        let change = CheckedChange {
+            id,
+            original,
+            snapshot,
+            output,
+            notes: Vec::new(),
+            diff: SaveDiff::default(),
+        };
+
+        let outcome = commit_checked(
+            &change,
+            &scratch.journal,
+            &registry,
+            SaveMode::CopyToPath(destination.clone()),
+            TargetOsTimestamps::default(),
+            &AtomicBool::new(false),
+        );
+        drop(locked);
+        assert_eq!(outcome.unwrap().output_path, destination);
+        assert_eq!(fs::read(&destination).unwrap(), b"the changed file");
+        let names = |folder: &Path| -> Vec<String> {
+            fs::read_dir(folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(names(&elsewhere), vec!["saved.txt".to_owned()]);
+        assert_eq!(names(&docs), vec!["notes.txt".to_owned()]);
     }
 }

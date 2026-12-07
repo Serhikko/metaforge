@@ -28,7 +28,7 @@ use crate::engines::timestamps::{
 };
 use crate::error::{AppError, guard};
 use crate::ingest::{AddFilesResult, RejectedFile, ingest_paths};
-use crate::platform::{self, AlternateStream};
+use crate::platform::{self, AlternateStream, Snapshot};
 use crate::preferences::{Preferences, PreferencesStore, Theme};
 use crate::prepared::{
     ChangeKind, CheckedChange, Held, PreparedSave, PreparedSaves, PrivateFolder, commit_checked,
@@ -285,9 +285,12 @@ pub async fn inspect_timestamps(
 pub struct OsTimestampsSet {
     /// The dates as the file system stored them.
     pub applied: AppliedOsTimestamps,
-    /// The file's entry as it is now.
-    pub file: FileSummary,
+    /// The file's entry as it is now; `None` if the file could not be read again afterwards, which a
+    /// note in `applied` says.
+    pub file: Option<FileSummary>,
 }
+
+const DATES_NOT_READ_BACK: &str = "The dates were changed, but MetaForge could not check the file afterwards, so it now counts as changed on disk. Add it again before changing it further.";
 
 /// Changes the original's Created and/or Modified dates in place (N7), after the user confirmed it in the
 /// Timestamps tab. Its content is not touched. The dates are set only through a handle on which the file
@@ -317,9 +320,27 @@ fn set_dates(
     // Only attributes are read: an online-only file is not downloaded.
     registry.check_before_open(id, true)?;
     let (path, recorded) = registry.lookup(id)?;
-    let (applied, after) = timestamps::apply_os_timestamps_to(&path, recorded, created, modified)?;
-    let file = registry.refresh_after_save(id, after)?;
+    let (mut applied, after) =
+        timestamps::apply_os_timestamps_to(&path, recorded, created, modified)?;
+    let file = entry_after_dates(registry, id, after, &mut applied);
     Ok(OsTimestampsSet { applied, file })
+}
+
+/// The file's entry once its dates are set. A sync program or scanner that touches the file in the moment
+/// after does not make the change a failure: it was made, and a note says the file must be added again.
+fn entry_after_dates(
+    registry: &FileRegistry,
+    id: FileId,
+    after: Snapshot,
+    applied: &mut AppliedOsTimestamps,
+) -> Option<FileSummary> {
+    match registry.refresh_after_save(id, after) {
+        Ok(summary) => Some(summary),
+        Err(_) => {
+            applied.notes.push(DATES_NOT_READ_BACK.to_owned());
+            None
+        }
+    }
 }
 
 /// Strip (PLAN §5.2), prepared: the PDF without its document information, XMP packets, application data
@@ -956,12 +977,27 @@ mod tests {
             clean.to_edit_request(OoxmlKind::Docx, now).unwrap(),
             OoxmlEditRequest::corporate_clean(false)
         );
-        let fresh =
-            parse(r#"{"preset":"freshDocument","clearAuthors":true,"removeRsidsAndDocIds":false}"#)
-                .unwrap();
+        let fresh = parse(
+            r#"{"preset":"freshDocument","clearAuthors":true,"removeRsidsAndDocIds":false,"anonymiseTrackedChanges":false}"#,
+        )
+        .unwrap();
         assert_eq!(
             fresh.to_edit_request(OoxmlKind::Xlsx, now).unwrap(),
             OoxmlEditRequest::fresh_document(OoxmlKind::Xlsx, now, true, false).unwrap()
+        );
+        // The answer to tracked changes, as FlowStatus sends it after a refusal.
+        let answered = parse(
+            r#"{"preset":"freshDocument","clearAuthors":true,"removeRsidsAndDocIds":true,"anonymiseTrackedChanges":true}"#,
+        )
+        .unwrap()
+        .to_edit_request(OoxmlKind::Docx, now)
+        .unwrap();
+        assert!(answered.anonymise_tracked_changes_override);
+        assert!(answered.remove_rsids_and_doc_ids);
+        assert!(
+            parse(r#"{"preset":"freshDocument","clearAuthors":true,"removeRsidsAndDocIds":false}"#)
+                .is_err(),
+            "the answer is always sent"
         );
 
         let custom = |edit: &str| format!(r#"{{"preset":"custom","edit":{edit}}}"#);
@@ -1422,7 +1458,20 @@ mod tests {
             wanted.to_system_time().unwrap()
         );
         assert!(scratch.registry.verify(scratch.id).is_ok());
-        assert_eq!(set.file.modified_utc, "2020-02-03T04:05:06.0000000Z");
+        assert_eq!(
+            set.file.as_ref().unwrap().modified_utc,
+            "2020-02-03T04:05:06.0000000Z"
+        );
+
+        // A program that touches the file in the moment after does not make the change a failure.
+        let (_, recorded) = scratch.registry.lookup(scratch.id).unwrap();
+        std::fs::write(&scratch.original, b"touched right after").unwrap();
+        let mut applied = set.applied.clone();
+        assert!(entry_after_dates(&scratch.registry, scratch.id, recorded, &mut applied).is_none());
+        assert_eq!(
+            applied.notes.last().map(String::as_str),
+            Some(DATES_NOT_READ_BACK)
+        );
 
         assert!(matches!(
             set_dates(&scratch.registry, scratch.id, None, None),

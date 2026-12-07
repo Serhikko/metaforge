@@ -43,7 +43,7 @@ function DiffTable({ rows }: { rows: DiffRow[] }) {
       {sections.map(([section, sectionRows]) => (
         <section key={section} className="space-y-1">
           <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{visibleText(section, 120)}</h3>
-          <table className="w-full table-fixed text-sm">
+          <table className="relative w-full table-fixed text-sm">
             <thead className="sr-only">
               <tr>
                 <th>Value</th>
@@ -103,10 +103,28 @@ export function ReviewDialog({ action, fileName, prepared, destination, otherStr
   const overwrite = destination === "overwrite";
   const readOnlyRefused = error?.code === "read_only_file";
 
+  const latest = useRef({ committing, onCancel });
+  useEffect(() => {
+    latest.current = { committing, onCancel };
+  });
+
   useEffect(() => {
     const element = dialog.current;
-    if (element && !element.open) element.showModal();
-    return () => element?.close();
+    if (!element) return;
+    if (!element.open) element.showModal();
+    // Enter right away saves a copy (or ticks nothing for a replacement): focus starts on the main control.
+    element.querySelector<HTMLElement>("[data-initial-focus]")?.focus();
+    // A second Escape with no click between closes a modal dialog whatever its cancel handler does. While
+    // the file is being saved the dialog opens again; otherwise that Escape cancels, as the first one does.
+    const closed = () => {
+      if (latest.current.committing) element.showModal();
+      else latest.current.onCancel();
+    };
+    element.addEventListener("close", closed);
+    return () => {
+      element.removeEventListener("close", closed);
+      element.close();
+    };
   }, []);
 
   const { diff } = prepared;
@@ -133,9 +151,9 @@ export function ReviewDialog({ action, fileName, prepared, destination, otherStr
         </p>
       </header>
 
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+      <div className="relative min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
         <p className="text-sm">
-          {changed === 0 ? "No value changes." : `${changed} ${changed === 1 ? "value changes" : "values change"}`}
+          {changed === 0 ? "No value changes" : `${changed} ${changed === 1 ? "value changes" : "values change"}`}
           {diff.unchanged > 0 ? `; ${diff.unchanged} stay as they were` : ""}. The checked file is {formatBytes(prepared.preparedBytes)} (the
           original is {formatBytes(prepared.originalBytes)}).
         </p>
@@ -157,7 +175,14 @@ export function ReviewDialog({ action, fileName, prepared, destination, otherStr
           <p>{DESTINATION_TEXT[destination]}</p>
           {overwrite ? (
             <label className="flex items-start gap-2 rounded-md border border-danger/30 bg-danger/10 p-2">
-              <input type="checkbox" className="mt-1" checked={confirmed} disabled={committing} onChange={(event) => setConfirmed(event.target.checked)} />
+              <input
+                type="checkbox"
+                className="mt-1"
+                data-initial-focus
+                checked={confirmed}
+                disabled={committing}
+                onChange={(event) => setConfirmed(event.target.checked)}
+              />
               <span>I understand that the original file will be replaced and that this cannot be undone.</span>
             </label>
           ) : null}
@@ -191,6 +216,7 @@ export function ReviewDialog({ action, fileName, prepared, destination, otherStr
           Cancel
         </Button>
         <Button
+          data-initial-focus={overwrite ? undefined : true}
           onClick={() => onSave({ confirmedIrreversible: confirmed, allowReadonly, removeOtherStreams: removeStreams && (otherStreams?.length ?? 0) > 0 })}
           disabled={!canSave}
         >

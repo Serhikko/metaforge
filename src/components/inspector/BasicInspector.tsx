@@ -3,6 +3,7 @@ import { InspectionStatus } from "@/components/inspector/InspectionStatus";
 import { TimestampsTab } from "@/components/inspector/TimestampsTab";
 import type { InspectorProps } from "@/components/inspector/types";
 import { Tabs } from "@/components/ui/tabs";
+import { useDatesApplied } from "@/hooks/useDatesApplied";
 import { useInspection } from "@/hooks/useInspection";
 import { ipc } from "@/lib/ipc";
 import { visibleText } from "@/lib/visible-text";
@@ -14,6 +15,7 @@ const readTimestamps = (id: FileId) => ipc.inspectTimestamps(id);
 /** The file system's dates of a file no engine reads, with the date actions. */
 export function OsTimestamps({ file, busy, onFileReplaced }: { file: FileSummary; busy: boolean; onFileReplaced: (file: FileSummary) => void }) {
   const { inspection, refresh, allowDownload } = useInspection(file, readTimestamps);
+  const dates = useDatesApplied(onFileReplaced, refresh);
   if (inspection.state !== "done") {
     return (
       <InspectionStatus
@@ -26,7 +28,7 @@ export function OsTimestamps({ file, busy, onFileReplaced }: { file: FileSummary
       />
     );
   }
-  return <TimestampsTab file={file} report={inspection.report} office={false} busy={busy} onApplied={onFileReplaced} />;
+  return <TimestampsTab file={file} report={inspection.report} office={false} busy={busy} dates={dates} />;
 }
 
 interface BasicInspectorProps extends InspectorProps {
@@ -49,11 +51,13 @@ export function BasicInspector({ file, explanation, onFileReplaced }: BasicInspe
         value={tab}
         onChange={setTab}
       >
-        {tab === "overview" ? (
-          <p className="m-4 rounded-md border p-3 text-sm">{visibleText(explanation, 800)}</p>
-        ) : (
+        <p hidden={tab !== "overview"} className="m-4 rounded-md border p-3 text-sm">
+          {visibleText(explanation, 800)}
+        </p>
+        {/* Kept mounted on the other tab, so what the last change of dates said is still there. */}
+        <div hidden={tab !== "timestamps"}>
           <OsTimestamps file={file} busy={false} onFileReplaced={replaced} />
-        )}
+        </div>
       </Tabs>
     </div>
   );

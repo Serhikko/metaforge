@@ -207,7 +207,7 @@ describe("untrusted text renders as text only", () => {
   });
 
   it("in the timestamps tab", () => {
-    expect(render(<TimestampsTab file={file} report={timestamps} office busy={false} onApplied={ignore} />)).toContain(ESCAPED);
+    expect(render(<TimestampsTab file={file} report={timestamps} office busy={false} dates={{ message: null, starting: ignore, applied: ignore }} />)).toContain(ESCAPED);
   });
 
   it("in the file list", () => {
@@ -278,6 +278,47 @@ describe("untrusted text renders as text only", () => {
       />,
     );
     expect(markup).toContain(ESCAPED);
+  });
+});
+
+describe("the review dialog", () => {
+  const summary = (unchanged: number) =>
+    renderToStaticMarkup(
+      <ReviewDialog
+        action="Strip metadata"
+        fileName="report.pdf"
+        prepared={{ ...prepared, diff: { rows: [], omitted: 0, unchanged }, notes: [] }}
+        destination="copy"
+        otherStreams={null}
+        committing={false}
+        error={null}
+        onSave={ignore}
+        onCancel={ignore}
+      />,
+    );
+
+  it("says once that nothing changes, with one full stop", () => {
+    expect(summary(0)).toContain("No value changes. The checked file is");
+    expect(summary(3)).toContain("No value changes; 3 stay as they were. The checked file is");
+  });
+
+  it("starts on Save for a copy and on the confirmation for a replacement", () => {
+    expect(summary(0)).toMatch(/<button[^>]*data-initial-focus="true"[^>]*>.*Save the copy/);
+    const replacement = renderToStaticMarkup(
+      <ReviewDialog
+        action="Strip metadata"
+        fileName="report.pdf"
+        prepared={prepared}
+        destination="overwrite"
+        otherStreams={null}
+        committing={false}
+        error={null}
+        onSave={ignore}
+        onCancel={ignore}
+      />,
+    );
+    expect(replacement).toMatch(/<input type="checkbox"[^>]*data-initial-focus/);
+    expect(replacement).not.toMatch(/<button[^>]*data-initial-focus/);
   });
 });
 

@@ -76,7 +76,7 @@ export function Sidebar({ files, routeOf, risks, selectedId, lockedId, busy, onS
           <FilePlus2 /> Add
         </Button>
       </div>
-      <ul className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2 pb-2">
+      <ul className="relative min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2 pb-2">
         {files.map((file) => {
           const route = routeOf(file);
           const Icon = iconFor(file.name, route);

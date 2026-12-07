@@ -25,7 +25,7 @@ const CAPABILITIES = [
 function EmptyState({ dragActive, busy, onOpen }: { dragActive: boolean; busy: boolean; onOpen: () => void }) {
   return (
     <section
-      className={cn("m-6 grid flex-1 place-items-center overflow-y-auto rounded-xl border border-dashed p-6", dragActive && "border-ring")}
+      className={cn("relative m-6 grid flex-1 place-items-center overflow-y-auto rounded-xl border border-dashed p-6", dragActive && "border-ring")}
       aria-label="Add files"
     >
       <div className="flex max-w-lg flex-col items-center gap-5 text-center">

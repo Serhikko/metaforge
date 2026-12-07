@@ -54,7 +54,7 @@ export const ipc = {
   inspectTimestamps: (id: FileId) => invoke<TimestampReport>("inspect_timestamps", { id }),
   /** Changes the original's Created and/or Modified dates in place; returns what was stored and the file's new entry. */
   setOsTimestamps: (id: FileId, created: TypedTime | null, modified: TypedTime | null) =>
-    invoke<{ applied: AppliedOsTimestamps; file: FileSummary }>("set_os_timestamps", { id, created, modified }),
+    invoke<{ applied: AppliedOsTimestamps; file: FileSummary | null }>("set_os_timestamps", { id, created, modified }),
   // Two-phase saves: prepare_* writes and checks the changed file privately; commit_prepared saves it.
   prepareStripPdf: (id: FileId, request: PdfStripRequest, allowCloudRecall: boolean) =>
     invoke<PreparedSave>("prepare_strip_pdf", { id, request, allowCloudRecall }),

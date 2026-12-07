@@ -80,15 +80,18 @@ export function useSaveFlow(onSaved: (result: SaveResult) => void, onBusyChange:
     latestBusyChange.current = onBusyChange;
   }, [onBusyChange]);
 
-  // A panel that closes while a change is prepared deletes it, and no longer holds the file.
-  useEffect(
-    () => () => {
+  // A panel that closes while a change is prepared deletes it, and no longer holds the file. A preparation
+  // or a failed save that ends after the panel closed deletes what Rust then holds.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
       if (held.current !== null) void ipc.discardPrepared(held.current).catch(() => undefined);
       held.current = null;
       latestBusyChange.current(false);
-    },
-    [],
-  );
+    };
+  }, []);
 
   const run = useCallback((next: Last) => {
     last.current = next;
@@ -98,6 +101,10 @@ export function useSaveFlow(onSaved: (result: SaveResult) => void, onBusyChange:
     next
       .preparer(next.answers, job)
       .then((prepared) => {
+        if (!mounted.current) {
+          void ipc.discardPrepared(prepared.token).catch(() => undefined);
+          return;
+        }
         held.current = prepared.token;
         setFlow({ phase: "review", prepared, error: null });
       })
@@ -137,9 +144,10 @@ export function useSaveFlow(onSaved: (result: SaveResult) => void, onBusyChange:
       ipc
         .commitPrepared(prepared.token, choice, keepOriginalDates)
         .then((result) => {
-          // Save As was cancelled: the change stays prepared.
+          // Save As was cancelled: the change stays prepared, while its panel is there to show it.
           if (result === null) {
-            setFlow({ phase: "review", prepared, error: null });
+            if (mounted.current) setFlow({ phase: "review", prepared, error: null });
+            else void ipc.discardPrepared(prepared.token).catch(() => undefined);
             return;
           }
           held.current = null;
@@ -153,8 +161,11 @@ export function useSaveFlow(onSaved: (result: SaveResult) => void, onBusyChange:
             // Rust has dropped the prepared change.
             held.current = null;
             setFlow({ phase: "failed", code, message, context: "" });
-          } else {
+          } else if (mounted.current) {
             setFlow({ phase: "review", prepared, error: { code, message } });
+          } else {
+            // Rust put the change back for another try, but nothing shows it any more.
+            void ipc.discardPrepared(prepared.token).catch(() => undefined);
           }
         });
     },

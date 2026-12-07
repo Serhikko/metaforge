@@ -9,6 +9,7 @@ import { PdfReportView } from "@/components/pdf/PdfReportView";
 import { StripForm, type StripChoices } from "@/components/pdf/StripForm";
 import { SaveArea, type PendingAction } from "@/components/save/SaveArea";
 import { Segmented, Tabs } from "@/components/ui/tabs";
+import { useDatesApplied } from "@/hooks/useDatesApplied";
 import { useInspection } from "@/hooks/useInspection";
 import { ipc } from "@/lib/ipc";
 import type { PdfReport } from "@/types/ipc";
@@ -39,6 +40,7 @@ function riskOf(report: PdfReport): Risk {
 /** One PDF: what it carries, its dates, and Strip and Edit. */
 export function PdfInspector({ file, onFileReplaced, onBusyChange, onRisk }: InspectorProps) {
   const { inspection, key, refresh, allowDownload, allowCloudRecall } = useInspection(file, ipc.inspectPdf);
+  const dates = useDatesApplied(onFileReplaced, refresh);
   const [tab, setTab] = useState<Tab>("overview");
   const [mode, setMode] = useState<Mode>("strip");
   const [strip, setStrip] = useState<StripChoices | null>(null);
@@ -116,50 +118,54 @@ export function PdfInspector({ file, onFileReplaced, onBusyChange, onRisk }: Ins
             onAllowDownload={allowDownload}
             onRetry={refresh}
           />
-        ) : tab === "overview" ? (
-          <div className="space-y-6 p-4">
-            <div className="flex justify-end">
-              <CoverageButton coverage={PDF_COVERAGE} />
-            </div>
-            <PdfReportView report={inspection.report} />
-            {blockedFile ? <p className="rounded-md border border-warning/30 bg-warning/10 p-3 text-sm">{blockedFile}</p> : null}
-            {changeable ? (
-              <section className="space-y-3 border-t pt-4" aria-label="Change">
-                <div className="flex flex-wrap items-center gap-3">
-                  <h3 className="text-sm font-semibold">Change</h3>
-                  <Segmented
-                    label="What to do"
-                    items={[
-                      { value: "strip", label: "Strip metadata" },
-                      { value: "edit", label: "Edit document information" },
-                    ]}
-                    value={mode}
-                    onChange={setMode}
-                    disabled={busy}
-                  />
-                </div>
-                {inspection.report.isSigned ? (
-                  <label className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/10 p-2 text-sm">
-                    <input
-                      type="checkbox"
-                      className="mt-1"
-                      checked={signatureAccepted}
-                      disabled={busy}
-                      onChange={(event) => setSignatureAcceptedFor(event.target.checked ? key : null)}
-                    />
-                    <span>This PDF is digitally signed. I understand that the saved file&apos;s signature will no longer be valid.</span>
-                  </label>
-                ) : null}
-                {mode === "strip" ? (
-                  <StripForm key={inspection.key} busy={busy} infoShared={inspection.report.infoShared} onRequest={setStrip} />
-                ) : (
-                  <EditForm key={inspection.key} report={inspection.report} busy={busy} onRequest={setEdit} />
-                )}
-              </section>
-            ) : null}
-          </div>
         ) : (
-          <TimestampsTab file={file} report={inspection.report.timestamps} office={false} busy={busy} onApplied={onFileReplaced} />
+          // Both panels stay mounted, so a change set up on Overview is still there after a look at the dates.
+          <>
+            <div hidden={tab !== "overview"} className="space-y-6 p-4">
+              <div className="flex justify-end">
+                <CoverageButton coverage={PDF_COVERAGE} />
+              </div>
+              <PdfReportView report={inspection.report} />
+              {blockedFile ? <p className="rounded-md border border-warning/30 bg-warning/10 p-3 text-sm">{blockedFile}</p> : null}
+              {changeable ? (
+                <section className="space-y-3 border-t pt-4" aria-label="Change">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <h3 className="text-sm font-semibold">Change</h3>
+                    <Segmented
+                      label="What to do"
+                      items={[
+                        { value: "strip", label: "Strip metadata" },
+                        { value: "edit", label: "Edit document information" },
+                      ]}
+                      value={mode}
+                      onChange={setMode}
+                      disabled={busy}
+                    />
+                  </div>
+                  {inspection.report.isSigned ? (
+                    <label className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/10 p-2 text-sm">
+                      <input
+                        type="checkbox"
+                        className="mt-1"
+                        checked={signatureAccepted}
+                        disabled={busy}
+                        onChange={(event) => setSignatureAcceptedFor(event.target.checked ? key : null)}
+                      />
+                      <span>This PDF is digitally signed. I understand that the saved file&apos;s signature will no longer be valid.</span>
+                    </label>
+                  ) : null}
+                  {mode === "strip" ? (
+                    <StripForm key={inspection.key} busy={busy} infoShared={inspection.report.infoShared} onRequest={setStrip} />
+                  ) : (
+                    <EditForm key={inspection.key} report={inspection.report} busy={busy} onRequest={setEdit} />
+                  )}
+                </section>
+              ) : null}
+            </div>
+            <div hidden={tab !== "timestamps"}>
+              <TimestampsTab file={file} report={inspection.report.timestamps} office={false} busy={busy} dates={dates} />
+            </div>
+          </>
         )}
       </Tabs>
       {saveShown ? (

@@ -62,7 +62,7 @@ export function Tabs<T extends string>({ label, items, value, onChange, children
           );
         })}
       </div>
-      <div role="tabpanel" id={`${id}-panel`} aria-labelledby={`${id}-tab-${value}`} className="min-h-0 flex-1 overflow-y-auto">
+      <div role="tabpanel" id={`${id}-panel`} aria-labelledby={`${id}-tab-${value}`} className="relative min-h-0 flex-1 overflow-y-auto">
         {children}
       </div>
     </div>
@@ -86,7 +86,7 @@ export function Segmented<T extends string>({ label, items, value, onChange, dis
         <label
           key={item.value}
           className={cn(
-            "cursor-pointer rounded-[5px] px-3 py-1 text-sm transition-colors has-focus-visible:ring-[3px] has-focus-visible:ring-ring/50",
+            "relative cursor-pointer rounded-[5px] px-3 py-1 text-sm transition-colors has-focus-visible:ring-[3px] has-focus-visible:ring-ring/50",
             item.value === value ? "bg-background font-medium shadow-xs" : "text-muted-foreground hover:text-foreground",
             disabled && "cursor-default opacity-50",
           )}

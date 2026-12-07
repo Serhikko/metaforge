@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { build, exifDate, parseExifDate, type FieldState } from "@/components/media/MediaEditForm";
+import { withAnswer } from "@/components/office/answers";
 import { saveChoice } from "@/components/save/destination";
+import { routeFor, withRoute, type RouteState, type Routes } from "@/hooks/useRoutes";
 import { errorCode, errorMessage } from "@/lib/ipc";
 import { formatTypedTime, localInputToTypedTime } from "@/lib/time";
-import type { MediaField } from "@/types/ipc";
+import type { FileSummary, MediaField } from "@/types/ipc";
 
 describe("errorMessage and errorCode", () => {
   it("read an AppError from Rust", () => {
@@ -153,5 +155,44 @@ describe("the media edit request", () => {
   it("counts characters, not UTF-16 units", () => {
     const emoji = String.fromCodePoint(0x1f642);
     expect(build(fields({ title: { op: "set", value: emoji.repeat(2000) } }), noZone).problems).toEqual([]);
+  });
+});
+
+describe("the answer to tracked changes", () => {
+  it("reaches every Office preset that can be refused for them", () => {
+    expect(withAnswer({ preset: "corporateClean", anonymiseTrackedChanges: false }, true)).toEqual({
+      preset: "corporateClean",
+      anonymiseTrackedChanges: true,
+    });
+    expect(
+      withAnswer({ preset: "freshDocument", clearAuthors: true, removeRsidsAndDocIds: true, anonymiseTrackedChanges: false }, true),
+    ).toEqual({ preset: "freshDocument", clearAuthors: true, removeRsidsAndDocIds: true, anonymiseTrackedChanges: true });
+    const fresh = { preset: "freshDocument", clearAuthors: false, removeRsidsAndDocIds: true, anonymiseTrackedChanges: false } as const;
+    expect(withAnswer(fresh, false)).toBe(fresh);
+  });
+});
+
+describe("the route a file is shown with", () => {
+  const file: FileSummary = { id: "a1", name: "report.pdf", location: "D:/docs", sizeBytes: 10, modifiedUtc: "2026-01-01T00:00:00.0000000Z" };
+  const replaced: FileSummary = { ...file, sizeBytes: 8, modifiedUtc: "2026-01-02T00:00:00.0000000Z" };
+  const pdf: RouteState = { state: "done", route: { engine: "pdf" } };
+  const busy: RouteState = { state: "failed", code: "file_in_use", message: "Another program is using the file." };
+  const none: Routes = { byKey: {}, lastDone: {} };
+
+  it("stays the last one while a replaced file is identified again, and if that fails", () => {
+    let routes = withRoute(none, file, pdf, true);
+    routes = withRoute(routes, replaced, { state: "loading" }, true);
+    expect(routeFor(routes, replaced)).toEqual(pdf);
+    routes = withRoute(routes, replaced, busy, true);
+    expect(routeFor(routes, replaced)).toEqual(pdf);
+  });
+
+  it("shows a failure as it is after Try again, or for a file never identified", () => {
+    let routes = withRoute(withRoute(none, file, pdf, true), replaced, busy, true);
+    routes = withRoute(routes, replaced, { state: "loading" }, false);
+    expect(routeFor(routes, replaced)).toEqual({ state: "loading" });
+    routes = withRoute(routes, replaced, busy, false);
+    expect(routeFor(routes, replaced)).toEqual(busy);
+    expect(routeFor(withRoute(none, file, busy, true), file)).toEqual(busy);
   });
 });

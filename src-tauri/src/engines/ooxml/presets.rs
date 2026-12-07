@@ -113,14 +113,8 @@ impl OoxmlEditRequest {
         clear_authors: bool,
         remove_rsids_and_doc_ids: bool,
     ) -> Result<Self, AppError> {
-        let producer = match kind {
-            OoxmlKind::Docx => TimestampProducer::Word,
-            OoxmlKind::Xlsx => TimestampProducer::Excel,
-            OoxmlKind::Pptx => TimestampProducer::PowerPoint,
-            _ => TimestampProducer::Unknown,
-        };
         let now_typed = TypedTime::from_system_time(now);
-        let formatted = OoxmlDate::from_typed_for_producer(now_typed, producer)?;
+        let formatted = OoxmlDate::from_typed_for_producer(now_typed, producer_of(kind))?;
         Ok(Self {
             creator: if clear_authors {
                 FieldEdit::Clear
@@ -161,10 +155,12 @@ pub const MAX_OFFICE_TEXT_CHARS: usize = 4096;
 pub enum OfficeSaveRequest {
     /// [`OoxmlEditRequest::corporate_clean`].
     CorporateClean { anonymise_tracked_changes: bool },
-    /// [`OoxmlEditRequest::fresh_document`], dated when the change is prepared.
+    /// [`OoxmlEditRequest::fresh_document`], dated when the change is prepared. Its rsid option is a
+    /// clean that tracked changes would contradict, so it takes the same answer as Corporate Clean.
     FreshDocument {
         clear_authors: bool,
         remove_rsids_and_doc_ids: bool,
+        anonymise_tracked_changes: bool,
     },
     /// The fields and clean-ups the user chose one by one.
     Custom { edit: Box<OfficeEdit> },
@@ -212,12 +208,17 @@ impl OfficeSaveRequest {
             Self::FreshDocument {
                 clear_authors,
                 remove_rsids_and_doc_ids,
-            } => OoxmlEditRequest::fresh_document(
-                kind,
-                now,
-                *clear_authors,
-                *remove_rsids_and_doc_ids,
-            ),
+                anonymise_tracked_changes,
+            } => {
+                let mut request = OoxmlEditRequest::fresh_document(
+                    kind,
+                    now,
+                    *clear_authors,
+                    *remove_rsids_and_doc_ids,
+                )?;
+                request.anonymise_tracked_changes_override = *anonymise_tracked_changes;
+                Ok(request)
+            }
             Self::Custom { edit } => edit.to_edit_request(kind),
         }
     }

@@ -11,9 +11,10 @@ import { MediaStripForm } from "@/components/media/MediaStripForm";
 import { SaveArea, type PendingAction } from "@/components/save/SaveArea";
 import { TagTable } from "@/components/TagTable";
 import { Segmented, Tabs } from "@/components/ui/tabs";
+import { useDatesApplied } from "@/hooks/useDatesApplied";
 import { useInspection } from "@/hooks/useInspection";
 import { ipc } from "@/lib/ipc";
-import type { FileSummary, FindingKind, MediaEditRequest, MediaReport, MediaStripRequest } from "@/types/ipc";
+import type { FindingKind, MediaEditRequest, MediaReport, MediaStripRequest } from "@/types/ipc";
 
 type Tab = "overview" | "timestamps" | "tags";
 type Mode = "strip" | "edit";
@@ -30,6 +31,7 @@ function riskOf(report: MediaReport): Risk {
 /** A picture, video or audio file, read by ExifTool: what it reveals, its dates, its tags, and Strip and Edit. */
 export function MediaInspector({ file, onFileReplaced, onBusyChange, onRisk }: InspectorProps) {
   const { inspection, key, refresh, allowDownload, allowCloudRecall, readDeeply } = useInspection(file, ipc.inspectMedia);
+  const dates = useDatesApplied(onFileReplaced, refresh);
   const [tab, setTab] = useState<Tab>("overview");
   const [mode, setMode] = useState<Mode>("strip");
   const [stripRequest, setStripRequest] = useState<MediaStripRequest | null>(null);
@@ -49,7 +51,6 @@ export function MediaInspector({ file, onFileReplaced, onBusyChange, onRisk }: I
     },
     [onBusyChange],
   );
-  const datesChanged = useCallback((next: FileSummary) => onFileReplaced(next), [onFileReplaced]);
 
   const canStrip = report?.capability.canStrip ?? false;
   const canEdit = report?.capability.canEdit ?? false;
@@ -94,7 +95,7 @@ export function MediaInspector({ file, onFileReplaced, onBusyChange, onRisk }: I
       <Tabs label="Inspector" items={tabs} value={tab} onChange={setTab}>
         {tab === "timestamps" && inspection.state === "failed" ? (
           // Without ExifTool's reading, the file system's dates can still be shown.
-          <OsTimestamps file={file} busy={busy} onFileReplaced={datesChanged} />
+          <OsTimestamps file={file} busy={busy} onFileReplaced={onFileReplaced} />
         ) : inspection.state !== "done" ? (
           <InspectionStatus
             state={inspection.state}
@@ -104,51 +105,54 @@ export function MediaInspector({ file, onFileReplaced, onBusyChange, onRisk }: I
             onAllowDownload={allowDownload}
             onRetry={refresh}
           />
-        ) : tab === "overview" ? (
-          <div className="space-y-6 p-4">
-            <div className="flex justify-end">
-              <CoverageButton
-                coverage={
-                  inspection.report.capability.kind === "video" && canStrip
-                    ? VIDEO_COVERAGE
-                    : inspection.report.capability.kind === "image" && canStrip
-                      ? IMAGE_COVERAGE
-                      : INSPECT_ONLY_COVERAGE
-                }
-              />
-            </div>
-            <MediaOverview report={inspection.report} onDeepScan={readDeeply} />
-            {canStrip || canEdit ? (
-              <section className="space-y-3 border-t pt-4" aria-label="Change">
-                <div className="flex flex-wrap items-center gap-3">
-                  <h3 className="text-sm font-semibold">Change</h3>
-                  {canEdit ? (
-                    <Segmented
-                      label="What to do"
-                      items={[
-                        { value: "strip", label: "Strip metadata" },
-                        { value: "edit", label: "Edit fields" },
-                      ]}
-                      value={shownMode}
-                      onChange={setMode}
-                      disabled={busy}
-                    />
-                  ) : null}
-                </div>
-                {shownMode === "strip" ? (
-                  <MediaStripForm key={inspection.key} report={inspection.report} busy={busy} onRequest={setStripRequest} />
-                ) : (
-                  <MediaEditForm key={inspection.key} report={inspection.report} busy={busy} onRequest={setEditRequest} />
-                )}
-              </section>
-            ) : null}
-          </div>
-        ) : tab === "timestamps" ? (
-          <TimestampsTab file={file} report={inspection.report.timestamps} office={false} busy={busy} onApplied={datesChanged} />
         ) : (
-          <div className="p-4">
-            <TagTable rows={inspection.report.tags} truncated={inspection.report.tagsTruncated} />
-          </div>
+          // The panels stay mounted, so a change set up on Overview is still there after a look elsewhere.
+          <>
+            <div hidden={tab !== "overview"} className="space-y-6 p-4">
+              <div className="flex justify-end">
+                <CoverageButton
+                  coverage={
+                    inspection.report.capability.kind === "video" && canStrip
+                      ? VIDEO_COVERAGE
+                      : inspection.report.capability.kind === "image" && canStrip
+                        ? IMAGE_COVERAGE
+                        : INSPECT_ONLY_COVERAGE
+                  }
+                />
+              </div>
+              <MediaOverview report={inspection.report} onDeepScan={readDeeply} />
+              {canStrip || canEdit ? (
+                <section className="space-y-3 border-t pt-4" aria-label="Change">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <h3 className="text-sm font-semibold">Change</h3>
+                    {canEdit ? (
+                      <Segmented
+                        label="What to do"
+                        items={[
+                          { value: "strip", label: "Strip metadata" },
+                          { value: "edit", label: "Edit fields" },
+                        ]}
+                        value={shownMode}
+                        onChange={setMode}
+                        disabled={busy}
+                      />
+                    ) : null}
+                  </div>
+                  {shownMode === "strip" ? (
+                    <MediaStripForm key={inspection.key} report={inspection.report} busy={busy} onRequest={setStripRequest} />
+                  ) : (
+                    <MediaEditForm key={inspection.key} report={inspection.report} busy={busy} onRequest={setEditRequest} />
+                  )}
+                </section>
+              ) : null}
+            </div>
+            <div hidden={tab !== "timestamps"}>
+              <TimestampsTab file={file} report={inspection.report.timestamps} office={false} busy={busy} dates={dates} />
+            </div>
+            <div hidden={tab !== "tags"} className="p-4">
+              <TagTable rows={inspection.report.tags} truncated={inspection.report.tagsTruncated} />
+            </div>
+          </>
         )}
       </Tabs>
       {saveShown ? (

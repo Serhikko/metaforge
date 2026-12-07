@@ -122,7 +122,7 @@ export function CoverageDrawer({ coverage, onClose }: CoverageDrawerProps) {
             <X />
           </Button>
         </header>
-        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
+        <div className="relative min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
           {list("Removed", coverage.removed, "text-success")}
           {list("Detected only", coverage.detectedOnly, "text-warning")}
           {list("Not examined", coverage.notExamined, "text-muted-foreground")}

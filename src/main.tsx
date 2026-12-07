@@ -24,10 +24,17 @@ function render(): void {
   }
 }
 
-// The saved theme comes from Rust. Wait for it a moment, so a light theme does not flash dark first; the app
-// applies it later if it is slower than that.
-const savedTheme = ipc.getPreferences().then((preferences) => applyTheme(preferences.theme));
+// The saved theme comes from Rust. Wait for it a moment, so a light theme does not flash dark first. If it is
+// slower than that, useTheme applies it, unless the user has chosen a theme by then: it is not applied here
+// after the first render.
+let rendered = false;
+const savedTheme = ipc.getPreferences().then((preferences) => {
+  if (!rendered) applyTheme(preferences.theme);
+});
 const shortWait = new Promise<void>((resolve) => window.setTimeout(resolve, 300));
 void Promise.race([savedTheme, shortWait])
   .catch(() => undefined)
-  .finally(render);
+  .finally(() => {
+    rendered = true;
+    render();
+  });

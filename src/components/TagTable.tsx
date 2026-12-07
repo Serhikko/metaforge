@@ -77,7 +77,7 @@ export function TagTable({ rows, truncated }: TagTableProps) {
       ) : null}
 
       <div
-        className="overflow-y-auto rounded-md border font-mono text-xs"
+        className="relative overflow-y-auto rounded-md border font-mono text-xs"
         style={{ height: Math.min(VIEW_HEIGHT, Math.max(matches.length, 1) * ROW_HEIGHT) }}
         onScroll={onScroll}
         role="table"

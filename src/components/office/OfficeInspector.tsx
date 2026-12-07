@@ -3,10 +3,12 @@ import { InspectionStatus } from "@/components/inspector/InspectionStatus";
 import { TimestampsTab } from "@/components/inspector/TimestampsTab";
 import type { InspectorProps, Risk } from "@/components/inspector/types";
 import { OfficeActions } from "@/components/office/OfficeActions";
+import { withAnswer } from "@/components/office/answers";
 import { CoverageButton } from "@/components/inspector/Inspector";
 import { OFFICE_KIND_LABELS, OfficeOverview } from "@/components/office/OfficeOverview";
 import { SaveArea, type PendingAction } from "@/components/save/SaveArea";
 import { Tabs } from "@/components/ui/tabs";
+import { useDatesApplied } from "@/hooks/useDatesApplied";
 import { useInspection } from "@/hooks/useInspection";
 import { ipc } from "@/lib/ipc";
 import type { OfficeReport, OfficeSaveRequest } from "@/types/ipc";
@@ -19,17 +21,10 @@ function riskOf(report: OfficeReport): Risk {
   return report.findings.length > 0 ? "low" : "none";
 }
 
-/** With the tracked-changes answer folded in: the refusal's answer repeats the clean-up anonymising them. */
-function withAnswer(request: OfficeSaveRequest, anonymise: boolean): OfficeSaveRequest {
-  if (!anonymise) return request;
-  if (request.preset === "corporateClean") return { ...request, anonymiseTrackedChanges: true };
-  if (request.preset === "custom") return { ...request, edit: { ...request.edit, anonymiseTrackedChanges: true } };
-  return request;
-}
-
 /** One Word, Excel or PowerPoint file: what it carries, its dates in three layers, presets and an edit. */
 export function OfficeInspector({ file, onFileReplaced, onBusyChange, onRisk }: InspectorProps) {
   const { inspection, key, refresh, allowDownload, allowCloudRecall } = useInspection(file, ipc.inspectOffice);
+  const dates = useDatesApplied(onFileReplaced, refresh);
   const [tab, setTab] = useState<Tab>("overview");
   const [pending, setPending] = useState<{ request: OfficeSaveRequest | null; title: string; problem: string | null }>({
     request: null,
@@ -90,28 +85,32 @@ export function OfficeInspector({ file, onFileReplaced, onBusyChange, onRisk }: 
             onAllowDownload={allowDownload}
             onRetry={refresh}
           />
-        ) : tab === "overview" ? (
-          <div className="space-y-6 p-4">
-            <div className="flex justify-end">
-              <CoverageButton
-                coverage={{
-                  title: OFFICE_KIND_LABELS[inspection.report.coverage.format],
-                  removed: inspection.report.coverage.removed,
-                  detectedOnly: inspection.report.coverage.detectedOnly,
-                  notExamined: inspection.report.coverage.notExamined,
-                }}
-              />
-            </div>
-            <OfficeOverview report={inspection.report} />
-            {changeable ? (
-              <section className="space-y-3 border-t pt-4" aria-label="Change">
-                <h3 className="text-sm font-semibold">Change</h3>
-                <OfficeActions key={inspection.key} report={inspection.report} busy={busy} onRequest={onRequest} />
-              </section>
-            ) : null}
-          </div>
         ) : (
-          <TimestampsTab file={file} report={inspection.report.timestamps} office busy={busy} onApplied={onFileReplaced} />
+          // Both panels stay mounted, so a change set up on Overview is still there after a look at the dates.
+          <>
+            <div hidden={tab !== "overview"} className="space-y-6 p-4">
+              <div className="flex justify-end">
+                <CoverageButton
+                  coverage={{
+                    title: OFFICE_KIND_LABELS[inspection.report.coverage.format],
+                    removed: inspection.report.coverage.removed,
+                    detectedOnly: inspection.report.coverage.detectedOnly,
+                    notExamined: inspection.report.coverage.notExamined,
+                  }}
+                />
+              </div>
+              <OfficeOverview report={inspection.report} />
+              {changeable ? (
+                <section className="space-y-3 border-t pt-4" aria-label="Change">
+                  <h3 className="text-sm font-semibold">Change</h3>
+                  <OfficeActions key={inspection.key} report={inspection.report} busy={busy} onRequest={onRequest} />
+                </section>
+              ) : null}
+            </div>
+            <div hidden={tab !== "timestamps"}>
+              <TimestampsTab file={file} report={inspection.report.timestamps} office busy={busy} dates={dates} />
+            </div>
+          </>
         )}
       </Tabs>
       {saveShown ? (

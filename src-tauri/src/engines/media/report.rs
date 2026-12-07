@@ -416,13 +416,14 @@ pub fn internal_timestamps(report: &MediaReport) -> Vec<InternalTimestampEntry> 
                 ("PNG", _, "ModifyDate") => (Modified, Unknown, None, true),
                 _ => continue,
             };
-        let mut text = tag.value.trim().to_owned();
-        if let Some(zone) = zone.and_then(exif_value)
-            && text.len() == 19
-        {
-            text.push_str(zone);
-        }
-        let Some(mut value) = exiftool_date(&text) else {
+        let text = tag.value.trim();
+        // EXIF 2.31 writes blanks and colons (`   :  `) for a zone it does not know: the date is then
+        // read without one, never dropped.
+        let zoned = zone
+            .and_then(exif_value)
+            .filter(|zone| text.len() == 19 && is_offset(zone))
+            .and_then(|zone| exiftool_date(&format!("{text}{zone}")));
+        let Some(mut value) = zoned.or_else(|| exiftool_date(text)) else {
             continue;
         };
         if utc && let TypedTime::Local { nanos, .. } = value {
@@ -454,16 +455,37 @@ pub fn internal_timestamps(report: &MediaReport) -> Vec<InternalTimestampEntry> 
 }
 
 /// A date as ExifTool shows it (`2024:05:31 14:30:00`, with fractions of a second and a zone when the file
-/// has them). Dates without a time, and the all-zero date files use for none, are `None`.
+/// has them). An XMP date may stop at the minute (`2024:05:31 14:30+02:00`), which is read as second 0.
+/// Dates without a time, and the all-zero date files use for none, are `None`.
 fn exiftool_date(text: &str) -> Option<TypedTime> {
     let bytes = text.as_bytes();
-    if !text.is_ascii() || bytes.len() < 19 || bytes[4] != b':' || bytes[7] != b':' {
+    if !text.is_ascii()
+        || bytes.len() < 16
+        || bytes[4] != b':'
+        || bytes[7] != b':'
+        || bytes[13] != b':'
+    {
         return None;
     }
     let mut iso = text.to_owned();
     iso.replace_range(4..5, "-");
     iso.replace_range(7..8, "-");
+    if bytes.get(16) != Some(&b':') {
+        iso.insert_str(16, ":00");
+    }
     TypedTime::parse_iso(&iso).ok()
+}
+
+/// A zone as EXIF's `OffsetTime` tags hold a known one: `+HH:MM` or `-HH:MM`.
+fn is_offset(zone: &str) -> bool {
+    let bytes = zone.as_bytes();
+    bytes.len() == 6
+        && matches!(bytes[0], b'+' | b'-')
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+        && bytes[3] == b':'
+        && bytes[4].is_ascii_digit()
+        && bytes[5].is_ascii_digit()
 }
 
 #[cfg(test)]
@@ -609,6 +631,42 @@ mod tests {
             .map(|entry| entry.value.to_iso_string())
             .collect();
         assert_eq!(times, ["2024-05-31T12:30:00Z", "2024-05-31T14:30:00+02:00"]);
+
+        // A zone EXIF does not know (written as blanks and colons) leaves the date without one, and XMP
+        // dates that stop at the minute are read as second 0.
+        let unknown_zone = report(
+            vec![
+                row(
+                    "EXIF",
+                    "ExifIFD",
+                    "Main",
+                    "DateTimeOriginal",
+                    "2024:05:31 14:30:00",
+                ),
+                row("EXIF", "ExifIFD", "Main", "OffsetTimeOriginal", "   :  "),
+                row(
+                    "XMP",
+                    "XMP-xmp",
+                    "Main",
+                    "CreateDate",
+                    "2024:05:31 14:30+02:00",
+                ),
+                row("XMP", "XMP-xmp", "Main", "ModifyDate", "2024:06:01 09:15"),
+            ],
+            true,
+        );
+        let times: Vec<String> = internal_timestamps(&unknown_zone)
+            .iter()
+            .map(|entry| entry.value.to_iso_string())
+            .collect();
+        assert_eq!(
+            times,
+            [
+                "2024-05-31T14:30:00",
+                "2024-05-31T14:30:00+02:00",
+                "2024-06-01T09:15:00"
+            ]
+        );
     }
 
     fn tag(family0: &str, family1: &str, family2: &str, name: &str, value: Value) -> Tag {

@@ -736,6 +736,22 @@ fn fresh_document_blocks_on_tracked_changes_only_with_its_rsid_option() {
         matches!(err, AppError::TrackedChangesPresent { .. }),
         "{err:?}"
     );
+
+    // The answer the refusal offers works for Fresh Document too: the tracked changes are kept with
+    // "Author" as their author and without dates.
+    let answered = OfficeSaveRequest::FreshDocument {
+        clear_authors: false,
+        remove_rsids_and_doc_ids: true,
+        anonymise_tracked_changes: true,
+    }
+    .to_edit_request(OoxmlKind::Docx, fixed_now)
+    .unwrap();
+    let out = rewrite_and_verify(&orig, &answered);
+    let (_, parts) = read_all_zip_parts(&out);
+    let doc_xml = std::str::from_utf8(&parts["word/document.xml"]).unwrap();
+    assert!(doc_xml.contains("w:delText"));
+    assert!(!doc_xml.contains("Alex Mercer"));
+    assert!(!doc_xml.contains("w:rsidR="));
 }
 
 #[test]
@@ -777,6 +793,26 @@ fn fresh_document_preset_truncates_word_to_minute_and_preserves_excel_seconds() 
         x_rep.core.as_ref().unwrap().creator.as_deref(),
         Some("Alex Mercer")
     );
+}
+
+#[test]
+fn fresh_document_dates_macro_enabled_files_as_their_office_program_does() {
+    // Word never writes seconds; a .docm dated to the second would show that a tool processed it.
+    let fixed_now = UNIX_EPOCH + Duration::from_secs(1_764_620_077); // 2025-12-01T20:14:37Z
+    let created = |kind| match OoxmlEditRequest::fresh_document(kind, fixed_now, false, false)
+        .unwrap()
+        .created
+    {
+        FieldEdit::Set { value } => value.raw,
+        other => panic!("Fresh Document sets the created date, not {other:?}"),
+    };
+    assert_eq!(created(OoxmlKind::Docx), "2025-12-01T20:14:00Z");
+    assert_eq!(created(OoxmlKind::MacroEnabledDoc), "2025-12-01T20:14:00Z");
+    assert_eq!(
+        created(OoxmlKind::MacroEnabledSheet),
+        "2025-12-01T20:14:37Z"
+    );
+    assert_eq!(created(OoxmlKind::MacroEnabledDeck), "2025-12-01T20:14:37Z");
 }
 
 #[test]

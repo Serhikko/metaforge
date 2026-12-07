@@ -82,10 +82,13 @@
   * {
     @apply border-border outline-ring/50;
   }
+  /* Only the panels inside scroll; the window itself never does. Every scroller is `relative`, so hidden
+     elements (sr-only) stay inside the panel they belong to. */
   html,
   body,
   #root {
     height: 100%;
+    overflow: hidden;
   }
   body {
     @apply bg-background text-foreground font-sans antialiased;

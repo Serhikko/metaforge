@@ -212,7 +212,7 @@ export function OfficeActions({ report, busy, onRequest }: OfficeActionsProps) {
 
   useEffect(() => {
     if (preset === "corporateClean") onRequest({ preset, anonymiseTrackedChanges: false }, "Corporate Clean", null);
-    else if (preset === "freshDocument") onRequest({ preset, clearAuthors, removeRsidsAndDocIds: word && removeRsids }, "Fresh Document", null);
+    else if (preset === "freshDocument") onRequest({ preset, clearAuthors, removeRsidsAndDocIds: word && removeRsids, anonymiseTrackedChanges: false }, "Fresh Document", null);
     else
       onRequest(custom.edit ? { preset, edit: custom.edit } : null, "Edit properties", custom.problem ?? (custom.edit ? null : "Change a property or tick a clean-up to review an edit."));
   }, [preset, clearAuthors, removeRsids, word, custom, onRequest]);

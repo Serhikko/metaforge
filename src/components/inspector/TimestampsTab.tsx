@@ -5,7 +5,8 @@ import { Button } from "@/components/ui/button";
 import { errorMessage, ipc } from "@/lib/ipc";
 import { formatTypedTime, localHint, localInputToTypedTime } from "@/lib/time";
 import { visibleText } from "@/lib/visible-text";
-import type { AppliedOsTimestamps, FileSummary, InternalTimestamp, TimestampKind, TimestampReport, TimestampSeverity, TypedTime, VolumeFs } from "@/types/ipc";
+import type { DatesApplied } from "@/hooks/useDatesApplied";
+import type { FileSummary, InternalTimestamp, TimestampKind, TimestampReport, TimestampSeverity, TypedTime, VolumeFs } from "@/types/ipc";
 
 const SEVERITY: Record<TimestampSeverity, { label: string; tone: "neutral" | "warning" | "danger" }> = {
   info: { label: "Info", tone: "neutral" },
@@ -59,32 +60,34 @@ function syncSource(internal: InternalTimestamp[]): { created: TypedTime | null;
 interface OsDateEditorProps {
   file: FileSummary;
   report: TimestampReport;
-  onApplied: (file: FileSummary, applied: AppliedOsTimestamps) => void;
+  dates: DatesApplied;
   disabled: boolean;
 }
 
 /** Sets the original's Created and Modified dates in place (N7), after the user confirms. */
-function OsDateEditor({ file, report, onApplied, disabled }: OsDateEditorProps) {
+function OsDateEditor({ file, report, dates, disabled }: OsDateEditorProps) {
   const [created, setCreated] = useState("");
   const [modified, setModified] = useState("");
   const [confirmed, setConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<{ tone: "ok" | "error"; lines: string[] } | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const source = syncSource(report.internal);
 
   const apply = (createdTime: TypedTime | null, modifiedTime: TypedTime | null) => {
     setBusy(true);
-    setMessage(null);
+    setError(null);
+    dates.starting();
     ipc
       .setOsTimestamps(file.id, createdTime, modifiedTime)
       .then((result) => {
         setConfirmed(false);
-        setMessage({ tone: "ok", lines: ["The dates were changed.", ...result.applied.notes] });
-        onApplied(result.file, result.applied);
+        dates.applied(result.file, result.applied);
       })
-      .catch((cause: unknown) => setMessage({ tone: "error", lines: [errorMessage(cause)] }))
+      .catch((cause: unknown) => setError(errorMessage(cause)))
       .finally(() => setBusy(false));
   };
+  const message: { tone: "ok" | "error"; lines: string[] } | null =
+    error !== null ? { tone: "error", lines: [error] } : dates.message ? { tone: "ok", lines: dates.message } : null;
 
   const createdTime = created === "" ? null : localInputToTypedTime(created);
   const modifiedTime = modified === "" ? null : localInputToTypedTime(modified);
@@ -157,11 +160,12 @@ interface TimestampsTabProps {
   office: boolean;
   /** A save is running: the original's dates cannot be changed meanwhile. */
   busy: boolean;
-  onApplied: (file: FileSummary, applied: AppliedOsTimestamps) => void;
+  /** What the last change of dates reported, kept by the inspector (useDatesApplied). */
+  dates: DatesApplied;
 }
 
 /** The three layers of a file's dates (ADR-002), the rules' explanations, and the actions on them. */
-export function TimestampsTab({ file, report, office, busy, onApplied }: TimestampsTabProps) {
+export function TimestampsTab({ file, report, office, busy, dates }: TimestampsTabProps) {
   const { os } = report;
   return (
     <div className="space-y-4 p-4">
@@ -265,7 +269,7 @@ export function TimestampsTab({ file, report, office, busy, onApplied }: Timesta
             versions and may set its own dates.
           </p>
         ) : null}
-        <OsDateEditor file={file} report={report} onApplied={onApplied} disabled={busy} />
+        <OsDateEditor file={file} report={report} dates={dates} disabled={busy} />
         <p className="text-xs text-muted-foreground">
           Changing these dates changes what Explorer and most programs show. It does not hide anything from a forensic
           examination: Windows keeps other records of when files change (such as the change time above, the file&apos;s

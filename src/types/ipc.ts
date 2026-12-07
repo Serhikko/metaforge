@@ -510,7 +510,7 @@ export interface OfficeEdit {
 /** What to do to an Office file (OfficeSaveRequest). */
 export type OfficeSaveRequest =
   | { preset: "corporateClean"; anonymiseTrackedChanges: boolean }
-  | { preset: "freshDocument"; clearAuthors: boolean; removeRsidsAndDocIds: boolean }
+  | { preset: "freshDocument"; clearAuthors: boolean; removeRsidsAndDocIds: boolean; anonymiseTrackedChanges: boolean }
   | { preset: "custom"; edit: OfficeEdit };
 
 // Two-phase saves (src-tauri/src/prepared.rs): a change is written and checked privately, shown, and only
