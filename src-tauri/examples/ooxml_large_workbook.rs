@@ -6,7 +6,7 @@
 //! reaches the size of one sheet (the sign that a sheet was held whole).
 //!
 //! Usage: `cargo run --release --example ooxml_large_workbook -- <work-dir> [sheets] [MiB per sheet]`.
-//! The work folder gets the workbook and its cleaned copy (both a few MiB: the cells compress well).
+//! The work folder gets the workbook and its cleaned copy: with the defaults, about 350 MiB and 160 MiB.
 
 use std::env;
 use std::error::Error;
