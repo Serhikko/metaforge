@@ -158,8 +158,8 @@ interface TimestampsTabProps {
   report: TimestampReport;
   /** What changes the dates inside the file, said under them; null when MetaForge does not change this file. */
   insideChange: string | null;
-  /** An Office file MetaForge can change, whose archive entries a clean-up can store as Office does. */
-  officeChangeable: boolean;
+  /** What stores the archive's entries as Office does, said under them; null when MetaForge does not change this file. */
+  archiveChange: string | null;
   /** A save is running: the original's dates cannot be changed meanwhile. */
   busy: boolean;
   /** What the last change of dates reported, kept by the inspector (useDatesApplied). */
@@ -167,7 +167,7 @@ interface TimestampsTabProps {
 }
 
 /** The three layers of a file's dates (ADR-002), the rules' explanations, and the actions on them. */
-export function TimestampsTab({ file, report, insideChange, officeChangeable, busy, dates }: TimestampsTabProps) {
+export function TimestampsTab({ file, report, insideChange, archiveChange, busy, dates }: TimestampsTabProps) {
   const { os } = report;
   return (
     <div className="space-y-4 p-4">
@@ -236,12 +236,7 @@ export function TimestampsTab({ file, report, insideChange, officeChangeable, bu
               ? "Every entry is dated 1980-01-01 00:00:00, as Microsoft 365 writes them: the archive gives nothing away."
               : "Microsoft 365 dates every entry 1980-01-01 00:00:00. Other dates show when, and on what kind of system, the file was last written."}
           </p>
-          {officeChangeable && !report.archive.allOffice1980 ? (
-            <p className="text-xs text-muted-foreground">
-              Corporate Clean and Fresh Document store the entries as Office does; so does Edit with &quot;Store archive dates
-              as Office does&quot;.
-            </p>
-          ) : null}
+          {archiveChange && !report.archive.allOffice1980 ? <p className="text-xs text-muted-foreground">{archiveChange}</p> : null}
         </Card>
       ) : null}
 

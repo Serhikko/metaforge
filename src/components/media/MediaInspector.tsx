@@ -157,7 +157,7 @@ export function MediaInspector({ file, onFileReplaced, onBusyChange, onRisk }: I
                       ? `To change these, strip the ${video ? "container tags" : "metadata"} on the Overview tab.`
                       : null
                 }
-                officeChangeable={false}
+                archiveChange={null}
                 busy={busy}
                 dates={dates}
               />

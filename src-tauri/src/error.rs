@@ -100,7 +100,7 @@ pub enum AppError {
         deleted_text_count: usize,
     },
     #[error(
-        "This workbook keeps a change history from Excel's legacy Track Changes: who changed each cell, when, and what it held before. MetaForge does not change this history, so it does not clean the workbook while the history is there. Turn off change tracking for the workbook in Excel first (Excel then deletes the history), and try again."
+        "This workbook keeps a change history from Excel's legacy Track Changes: who changed each cell, when, and what it held before. MetaForge does not change this history, so while it is there the only clean-ups it does are removing unused files and storing the archive as Office does (changing a property still works). Turn off change tracking for the workbook in Excel first (Excel then deletes the history), and try again."
     )]
     ExcelChangeHistoryPresent,
     #[error("{0}")]

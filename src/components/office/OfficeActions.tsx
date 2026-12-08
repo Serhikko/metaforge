@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { keepsChangeHistory } from "@/components/office/OfficeOverview";
 import { Segmented } from "@/components/ui/tabs";
 import { localInputToTypedTime } from "@/lib/time";
 import { hasHiddenCharacters } from "@/lib/visible-text";
@@ -99,6 +100,7 @@ function CustomForm({ report, busy, onEdit }: CustomFormProps) {
   const [removals, setRemovals] = useState<Removals>(NO_REMOVALS);
   const word = report.kind === "docx";
   const excel = report.kind === "xlsx";
+  const tracked = word && (report.trackedChanges.revisionCount > 0 || report.trackedChanges.deletedTextCount > 0);
 
   const built = useMemo((): { edit: OfficeEdit | null; problem: string | null } => {
     const created = dateEdit(fields.created);
@@ -187,6 +189,11 @@ function CustomForm({ report, busy, onEdit }: CustomFormProps) {
         {toggle("removeSharepointCustomXml", "SharePoint and document-management data")}
         {toggle("removeUnreferencedParts", "Files inside the document that nothing in it uses")}
         {toggle("normaliseZipTimestamps1980", "Store archive dates as Office does (1980-01-01, without extra fields)")}
+        {tracked ? (
+          <p className="text-xs text-muted-foreground">
+            {"This document's tracked changes stop each of these but the last two, unless you choose to keep them anonymised."}
+          </p>
+        ) : null}
         {keepsChangeHistory(report) ? (
           <p className="text-xs text-muted-foreground">
             {"This workbook's change history (legacy Track Changes) stops each of these but the last two: turn off change tracking in Excel first, which deletes it."}
@@ -202,16 +209,13 @@ interface OfficeActionsProps {
   busy: boolean;
   /** The request the user has set up, or null (with what is missing, if anything). */
   onRequest: (request: OfficeSaveRequest | null, title: string, problem: string | null) => void;
-}
-
-/** True for a workbook that keeps a change history from Excel's legacy Track Changes, which stops a clean-up. */
-function keepsChangeHistory(report: OfficeReport): boolean {
-  return report.findings.some((finding) => finding.id === "ooxml_excel_change_history");
+  /** The choice shown first: Corporate Clean unless given. */
+  initialPreset?: Preset;
 }
 
 /** Corporate Clean, Fresh Document (PLAN §5.1, O14) and a custom edit of an Office file. */
-export function OfficeActions({ report, busy, onRequest }: OfficeActionsProps) {
-  const [preset, setPreset] = useState<Preset>("corporateClean");
+export function OfficeActions({ report, busy, onRequest, initialPreset = "corporateClean" }: OfficeActionsProps) {
+  const [preset, setPreset] = useState<Preset>(initialPreset);
   const [clearAuthors, setClearAuthors] = useState(true);
   const [removeRsids, setRemoveRsids] = useState(true);
   const [custom, setCustom] = useState<{ edit: OfficeEdit | null; problem: string | null }>({ edit: null, problem: null });
@@ -265,6 +269,7 @@ export function OfficeActions({ report, busy, onRequest }: OfficeActionsProps) {
             Makes the file look newly made: created and modified become now, the revision number and editing time are reset, the
             last-printed date is removed, files nothing uses are removed and the archive is stored as Office does. Comments and
             content stay.
+            {word ? " With the identifiers option ticked, tracked changes stop it, unless you choose to keep them anonymised." : ""}
             {changeHistory
               ? " This workbook's change history (legacy Track Changes) stops it: turn off change tracking in Excel first, which deletes it."
               : ""}

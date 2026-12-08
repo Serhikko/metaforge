@@ -211,7 +211,7 @@ describe("untrusted text renders as text only", () => {
           file={file}
           report={timestamps}
           insideChange={VALUE}
-          officeChangeable
+          archiveChange={VALUE}
           busy={false}
           dates={{ message: null, starting: ignore, applied: ignore }}
         />)).toContain(ESCAPED);

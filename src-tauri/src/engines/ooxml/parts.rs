@@ -155,6 +155,8 @@ pub const CT_XLTX: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml";
 pub const CT_XLTM: &str = "application/vnd.ms-excel.template.macroEnabledTemplate.main+xml";
 pub const CT_XLSB: &str = "application/vnd.ms-excel.sheet.binary.macroEnabled.main";
+/// An Excel add-in (.xlam): a macro-enabled workbook saved to extend Excel.
+pub const CT_XLAM: &str = "application/vnd.ms-excel.addin.macroEnabled.main+xml";
 
 pub const CT_PPTX: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml";
@@ -165,6 +167,8 @@ pub const CT_POTM: &str = "application/vnd.ms-powerpoint.template.macroEnabled.m
 pub const CT_PPSX: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml";
 pub const CT_PPSM: &str = "application/vnd.ms-powerpoint.slideshow.macroEnabled.main+xml";
+/// A PowerPoint add-in (.ppam): a macro-enabled presentation saved to extend PowerPoint.
+pub const CT_PPAM: &str = "application/vnd.ms-powerpoint.addin.macroEnabled.main+xml";
 
 /// Classified Office document kind derived from `/_rels/.rels` + `[Content_Types].xml` (O12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -207,9 +211,11 @@ pub fn family_of(main_content_type: Option<&str>) -> Option<OoxmlFamily> {
     let is_one_of = |types: &[&str]| types.iter().any(|t| ct.eq_ignore_ascii_case(t));
     if is_one_of(&[CT_DOCX, CT_DOCM, CT_DOTX, CT_DOTM]) {
         Some(OoxmlFamily::Word)
-    } else if is_one_of(&[CT_XLSX, CT_XLSM, CT_XLTX, CT_XLTM]) {
+    } else if is_one_of(&[CT_XLSX, CT_XLSM, CT_XLTX, CT_XLTM, CT_XLAM]) {
         Some(OoxmlFamily::Excel)
-    } else if is_one_of(&[CT_PPTX, CT_PPTM, CT_POTX, CT_POTM, CT_PPSX, CT_PPSM]) {
+    } else if is_one_of(&[
+        CT_PPTX, CT_PPTM, CT_POTX, CT_POTM, CT_PPSX, CT_PPSM, CT_PPAM,
+    ]) {
         Some(OoxmlFamily::PowerPoint)
     } else {
         None
@@ -268,19 +274,22 @@ pub fn classify_main_part(
                 reason: "Macro-enabled Word documents (.docm) can be inspected but not changed in this version.".to_owned(),
             },
         )
-    } else if ct.eq_ignore_ascii_case(CT_XLSM) {
+    } else if ct.eq_ignore_ascii_case(CT_XLSM) || ct.eq_ignore_ascii_case(CT_XLAM) {
         (
             OoxmlKind::MacroEnabledSheet,
             OoxmlSupport::InspectOnly {
-                reason: "Macro-enabled Excel workbooks (.xlsm) can be inspected but not changed in this version.".to_owned(),
+                reason: "Macro-enabled Excel workbooks and add-ins (.xlsm, .xlam) can be inspected but not changed in this version.".to_owned(),
             },
         )
-    } else if ct.eq_ignore_ascii_case(CT_PPTM) || ct.eq_ignore_ascii_case(CT_PPSM) {
+    } else if ct.eq_ignore_ascii_case(CT_PPTM)
+        || ct.eq_ignore_ascii_case(CT_PPSM)
+        || ct.eq_ignore_ascii_case(CT_PPAM)
+    {
         (
             OoxmlKind::MacroEnabledDeck,
             OoxmlSupport::InspectOnly {
                 reason:
-                    "Macro-enabled PowerPoint presentations (.pptm, .ppsm) can be inspected but not changed in this version."
+                    "Macro-enabled PowerPoint presentations and add-ins (.pptm, .ppsm, .ppam) can be inspected but not changed in this version."
                         .to_owned(),
             },
         )
@@ -295,7 +304,7 @@ pub fn classify_main_part(
         (
             OoxmlKind::Template,
             OoxmlSupport::InspectOnly {
-                reason: "Office templates and slide shows (.dotx, .xltx, .potx, .ppsx) can be inspected but not changed in this version."
+                reason: "Office templates and slide shows (.dotx, .dotm, .xltx, .xltm, .potx, .potm, .ppsx) can be inspected but not changed in this version."
                     .to_owned(),
             },
         )
@@ -623,5 +632,41 @@ mod tests {
             classify_main_part(REL_OFFICE_DOCUMENT_TRANSITIONAL, Some(CT_DOCX), true).1,
             OoxmlSupport::InspectOnly { .. }
         ));
+    }
+
+    #[test]
+    fn add_ins_are_macro_enabled_files_of_their_program() {
+        // An add-in is a macro-enabled workbook or presentation, so it gets its program's scans and
+        // Coverage list, and is only inspected.
+        assert_eq!(family_of(Some(CT_XLAM)), Some(OoxmlFamily::Excel));
+        assert_eq!(family_of(Some(CT_PPAM)), Some(OoxmlFamily::PowerPoint));
+        for (ct, kind) in [
+            (CT_XLAM, OoxmlKind::MacroEnabledSheet),
+            (CT_PPAM, OoxmlKind::MacroEnabledDeck),
+        ] {
+            let (found, support) =
+                classify_main_part(REL_OFFICE_DOCUMENT_TRANSITIONAL, Some(ct), false);
+            assert_eq!(found, kind);
+            let OoxmlSupport::InspectOnly { reason } = support else {
+                panic!("{ct} is changed");
+            };
+            assert!(reason.contains("add-ins"), "{reason}");
+        }
+        // Every template's reason names its extension.
+        for ct in [
+            CT_DOTX, CT_DOTM, CT_XLTX, CT_XLTM, CT_POTX, CT_POTM, CT_PPSX,
+        ] {
+            let (kind, support) =
+                classify_main_part(REL_OFFICE_DOCUMENT_TRANSITIONAL, Some(ct), false);
+            assert_eq!(kind, OoxmlKind::Template);
+            let OoxmlSupport::InspectOnly { reason } = support else {
+                panic!("{ct} is changed");
+            };
+            for extension in [
+                ".dotx", ".dotm", ".xltx", ".xltm", ".potx", ".potm", ".ppsx",
+            ] {
+                assert!(reason.contains(extension), "{extension}: {reason}");
+            }
+        }
     }
 }

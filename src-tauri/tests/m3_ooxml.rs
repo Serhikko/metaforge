@@ -81,6 +81,20 @@ fn build_zip(entries: &[(&str, &[u8])], stamp: DateTime) -> Vec<u8> {
     buf.into_inner()
 }
 
+/// `bytes`, a ZIP archive without an archive comment, with `comment` as its archive comment.
+fn with_archive_comment(bytes: &[u8], comment: &[u8]) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    let end = out.len();
+    assert_eq!(
+        &out[end - 22..end - 18],
+        b"PK\x05\x06",
+        "end record not last"
+    );
+    out[end - 2..].copy_from_slice(&u16::try_from(comment.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(comment);
+    out
+}
+
 fn build_synthetic_ole2(stream_names: &[&str]) -> Vec<u8> {
     // Minimal valid v3 OLE2 CFBF container (512-byte sectors): header + FAT (sector 0) + Directory (sector 1).
     let mut data = vec![0u8; 512 * 3];
@@ -2024,7 +2038,9 @@ fn unused_parts_hyperlink_base_and_labelled_custom_properties_are_reported_and_h
     let app = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><Application>Synthetic Producer</Application><HyperlinkBase>https://intranet.example.invalid/projects/</HyperlinkBase></Properties>"#;
     let orphan_custom = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ClientCode"><vt:lpwstr>NW-2026-01</vt:lpwstr></property></Properties>"#;
 
-    // docProps/custom.xml without a package relationship, plus a leftover file nothing uses.
+    // docProps/custom.xml without a package relationship, plus a leftover file nothing uses. A
+    // sensitivity label part that nothing refers to is not one of them: labels are kept.
+    let label = br#"<?xml version="1.0" encoding="utf-8" standalone="yes"?><clbl:labelList xmlns:clbl="http://schemas.microsoft.com/office/2020/mipLabelMetadata"><clbl:label id="{00000000-0000-0000-0000-0000000000b1}" enabled="1" method="Standard" siteId="{00000000-0000-0000-0000-0000000000b2}" removed="0"/></clbl:labelList>"#;
     let raw = synthetic_docx(
         body,
         "",
@@ -2033,18 +2049,29 @@ fn unused_parts_hyperlink_base_and_labelled_custom_properties_are_reported_and_h
             ("docProps/app.xml", app),
             ("docProps/custom.xml", orphan_custom),
             ("[trash]/0001.dat", b"old content"),
+            ("docMetadata/LabelInfo.xml", label),
         ],
     );
     let before = inspect_bytes(&raw);
     let unused = find_finding(&before, "ooxml_unreferenced_parts").expect("unused parts reported");
     assert!(unused.location.contains("docProps/custom.xml"));
     assert!(unused.location.contains("[trash]/0001.dat"));
+    assert!(
+        !unused.location.contains("LabelInfo"),
+        "{}",
+        unused.location
+    );
+    assert!(unused.explanation.ends_with(
+        "Corporate Clean and Fresh Document remove them, and so does Edit properties with \"Files inside the document that nothing in it uses\"."
+    ), "{}", unused.explanation);
+    assert!(find_finding(&before, "ooxml_sensitivity_label_part").is_some());
     assert!(find_finding(&before, "ooxml_hyperlink_base").is_some());
 
     let out = rewrite_and_verify(&raw, &OoxmlEditRequest::corporate_clean(false));
     let (names, parts) = read_all_zip_parts(&out);
     assert!(!names.contains(&"docProps/custom.xml".to_owned()));
     assert!(!names.contains(&"[trash]/0001.dat".to_owned()));
+    assert_eq!(parts["docMetadata/LabelInfo.xml"], label);
     assert!(!String::from_utf8_lossy(&parts["[Content_Types].xml"]).contains("custom.xml"));
     assert!(!String::from_utf8_lossy(&parts["docProps/app.xml"]).contains("HyperlinkBase"));
     assert_no_removable_findings(&inspect_bytes(&out));
@@ -2057,6 +2084,7 @@ fn unused_parts_hyperlink_base_and_labelled_custom_properties_are_reported_and_h
     let (names, parts) = read_all_zip_parts(&out);
     assert!(!names.contains(&"docProps/custom.xml".to_owned()));
     assert!(!names.contains(&"[trash]/0001.dat".to_owned()));
+    assert_eq!(parts["docMetadata/LabelInfo.xml"], label);
     assert!(!String::from_utf8_lossy(&parts["[Content_Types].xml"]).contains("custom.xml"));
     assert!(String::from_utf8_lossy(&parts["docProps/app.xml"]).contains("HyperlinkBase"));
     let after = inspect_bytes(&out);
@@ -2840,10 +2868,21 @@ fn signed_and_macro_enabled_workbooks_are_reported_without_promising_a_clean_up(
     let mut macro_changes = vec![("[Content_Types].xml", macro_enabled_types.as_bytes())];
     macro_changes.extend(extra);
     let macro_enabled = rebuilt_sample_workbook(&macro_changes, stamp);
+    // An add-in (.xlam) is a macro-enabled workbook too, and is inspected as one.
+    let add_in_types = content_types.replacen(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        "application/vnd.ms-excel.addin.macroEnabled.main+xml",
+        1,
+    );
+    assert_ne!(add_in_types, content_types);
+    let mut add_in_changes = vec![("[Content_Types].xml", add_in_types.as_bytes())];
+    add_in_changes.extend(extra);
+    let add_in = rebuilt_sample_workbook(&add_in_changes, stamp);
 
     for (bytes, kind) in [
         (signed, OoxmlKind::Xlsx),
         (macro_enabled, OoxmlKind::MacroEnabledSheet),
+        (add_in, OoxmlKind::MacroEnabledSheet),
     ] {
         let report = inspect_bytes(&bytes);
         assert_eq!(report.kind, kind);
@@ -2989,22 +3028,46 @@ fn a_shared_workbooks_change_history_is_reported_and_stops_a_clean_up() {
         "{:?}",
         report.unknown_relationship_types
     );
-    assert!(
-        report
-            .coverage
-            .detected_only
-            .iter()
-            .any(|item| item.contains("xl/revisions/"))
-    );
+    assert!(report.coverage.detected_only.iter().any(|item| {
+        item.contains("xl/revisions/")
+            && item.contains(
+                "other than removing unused files and storing archive dates as Office does",
+            )
+    }));
 
     assert!(
-        found
-            .explanation
-            .contains("Corporate Clean, Fresh Document")
+        found.explanation.contains(
+            "until it is gone Corporate Clean and Fresh Document stop, and so do the clean-ups of Edit properties other than removing unused files and storing archive dates as Office does."
+        ),
+        "{}",
+        found.explanation
     );
 
-    // Corporate Clean and Fresh Document, whatever their options, and every clean-up of Edit
-    // properties stop before anything is written (decided by the project owner on 2026-12-08).
+    // While the history is there, only what the changes it allows remove is labelled as
+    // removable: the presets and the other clean-ups would remove the rest.
+    let allowed = [
+        "ooxml_author_identity",
+        "ooxml_company_or_manager",
+        "ooxml_unreferenced_parts",
+        "ooxml_zip_comments",
+        "ooxml_non_1980_zip_times",
+    ];
+    for finding in &report.findings {
+        assert_eq!(
+            finding.action == FindingAction::Removable,
+            allowed.contains(&finding.id),
+            "{}",
+            finding.id
+        );
+    }
+    for id in ["ooxml_excel_abs_path", "ooxml_excel_revision_ids"] {
+        let blocked = find_finding(&report, id).expect("found in the sample");
+        assert_eq!(blocked.action, FindingAction::DetectedOnly, "{id}");
+    }
+
+    // Corporate Clean and Fresh Document, whatever their options, and the clean-ups of Edit
+    // properties other than removing unused files and storing archive dates as Office does stop
+    // before anything is written (decided by the project owner on 2026-12-08).
     let now = SystemTime::now();
     let mut refused = vec![
         OoxmlEditRequest::corporate_clean(false),
@@ -3035,6 +3098,10 @@ fn a_shared_workbooks_change_history_is_reported_and_stops_a_clean_up() {
             .unwrap_err();
         assert_eq!(err, AppError::ExcelChangeHistoryPresent, "{request:?}");
     }
+    // The refusal says what still works.
+    assert!(AppError::ExcelChangeHistoryPresent.to_string().contains(
+        "the only clean-ups it does are removing unused files and storing the archive as Office does (changing a property still works)"
+    ));
 
     // Changing a property, storing the archive as Office does or removing files nothing refers
     // to is not a clean-up the history contradicts: it goes ahead and keeps the history as it is.
@@ -3060,6 +3127,121 @@ fn a_shared_workbooks_change_history_is_reported_and_stops_a_clean_up() {
         }
         assert!(find_finding(&inspect_bytes(&out), "ooxml_excel_change_history").is_some());
     }
+
+    // With files nothing uses, SharePoint data, custom properties kept with a label, an archive
+    // comment and archive dates other than Office's, the explanations name only what the history
+    // does not stop; without the history, they name the presets too.
+    let original_types = String::from_utf8(parts["[Content_Types].xml"].clone()).unwrap();
+    let original_rels = String::from_utf8(parts["xl/_rels/workbook.xml.rels"].clone()).unwrap();
+    let data_rel = rel("rIdData1", "customXml", "../customXml/item1.xml");
+    let data_type = r#"<Override PartName="/customXml/itemProps1.xml" ContentType="application/vnd.openxmlformats-officedocument.customXmlProperties+xml"/>"#;
+    let data_parts: [(&str, &[u8]); 5] = [
+        (
+            "docProps/custom.xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="MSIP_Label_00000000-0000-0000-0000-000000000000_Enabled"><vt:lpwstr>true</vt:lpwstr></property><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="ClientCode"><vt:lpwstr>NW-2026-01</vt:lpwstr></property></Properties>"#,
+        ),
+        (
+            "customXml/item1.xml",
+            br#"<?xml version="1.0"?><p:properties xmlns:p="http://schemas.microsoft.com/office/2006/metadata/properties"><documentManagement/></p:properties>"#,
+        ),
+        (
+            "customXml/_rels/item1.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps" Target="itemProps1.xml"/></Relationships>"#,
+        ),
+        (
+            "customXml/itemProps1.xml",
+            br#"<?xml version="1.0"?><ds:datastoreItem xmlns:ds="http://schemas.openxmlformats.org/officeDocument/2006/customXml" ds:itemID="{00000000-0000-0000-0000-0000000000c1}"/>"#,
+        ),
+        ("xl/leftover.xml", b"<old/>"),
+    ];
+    let stamp = DateTime::from_date_and_time(2025, 3, 14, 15, 9, 26).unwrap();
+    let with_data = |types: &str, rels: &str, extra: &[(&str, &[u8])]| {
+        let types = types.replacen("</Types>", &format!("{data_type}</Types>"), 1);
+        let rels = rels.replacen(
+            "</Relationships>",
+            &format!("{data_rel}</Relationships>"),
+            1,
+        );
+        let mut all: Vec<(&str, &[u8])> = vec![
+            ("[Content_Types].xml", types.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", rels.as_bytes()),
+        ];
+        all.extend_from_slice(&data_parts);
+        all.extend_from_slice(extra);
+        with_archive_comment(&rebuilt_sample_workbook(&all, stamp), b"packed by a tool")
+    };
+    let kept = with_data(&content_types, &workbook_rels, &history);
+    let with_history = inspect_bytes(&kept);
+    let without = inspect_bytes(&with_data(&original_types, &original_rels, &[]));
+    for (id, usual, under_history) in [
+        (
+            "ooxml_unreferenced_parts",
+            "Corporate Clean and Fresh Document remove them, and so does Edit properties with \"Files inside the document that nothing in it uses\".",
+            "Edit properties removes them with \"Files inside the document that nothing in it uses\"; the workbook's change history stops Corporate Clean and Fresh Document.",
+        ),
+        (
+            "ooxml_non_1980_zip_times",
+            "Corporate Clean and Fresh Document date them as Office does, and so does Edit properties with \"Store archive dates as Office does\".",
+            "Edit properties dates them as Office does with \"Store archive dates as Office does\"; the workbook's change history stops Corporate Clean and Fresh Document.",
+        ),
+        (
+            "ooxml_zip_comments",
+            "Corporate Clean and Fresh Document remove it, and so does Edit properties with \"Store archive dates as Office does\".",
+            "Edit properties removes it with \"Store archive dates as Office does\"; the workbook's change history stops Corporate Clean and Fresh Document.",
+        ),
+    ] {
+        let found = find_finding(&with_history, id).expect("reported with the history");
+        assert_eq!(found.action, FindingAction::Removable, "{id}");
+        assert!(
+            found.explanation.ends_with(under_history),
+            "{}",
+            found.explanation
+        );
+        let found = find_finding(&without, id).expect("reported without the history");
+        assert_eq!(found.action, FindingAction::Removable, "{id}");
+        assert!(found.explanation.ends_with(usual), "{}", found.explanation);
+    }
+    let sharepoint = find_finding(&with_history, "ooxml_sharepoint_custom_xml").unwrap();
+    assert_eq!(sharepoint.action, FindingAction::DetectedOnly);
+    assert!(
+        !sharepoint.explanation.contains("clean-up"),
+        "{}",
+        sharepoint.explanation
+    );
+    let sharepoint = find_finding(&without, "ooxml_sharepoint_custom_xml").unwrap();
+    assert_eq!(sharepoint.action, FindingAction::Removable);
+    assert!(sharepoint.explanation.contains("A clean-up can remove it"));
+    let labelled = find_finding(&with_history, "ooxml_custom_properties").unwrap();
+    assert!(
+        !labelled.explanation.contains("kept because"),
+        "{}",
+        labelled.explanation
+    );
+    let labelled = find_finding(&without, "ooxml_custom_properties").unwrap();
+    assert!(
+        labelled
+            .explanation
+            .contains("They are kept because the same part holds a sensitivity label")
+    );
+    // What those explanations name does remove them, and keeps the history.
+    let out = rewrite_and_verify(
+        &kept,
+        &OoxmlEditRequest {
+            remove_unreferenced_parts: true,
+            normalise_zip_timestamps_1980: true,
+            ..OoxmlEditRequest::default()
+        },
+    );
+    let (names, out_parts) = read_all_zip_parts(&out);
+    assert!(!names.contains(&"xl/leftover.xml".to_owned()));
+    for (name, data) in history {
+        assert_eq!(out_parts[name], data, "{name} changed");
+    }
+    let after = inspect_bytes(&out);
+    assert!(find_finding(&after, "ooxml_unreferenced_parts").is_none());
+    assert!(find_finding(&after, "ooxml_non_1980_zip_times").is_none());
+    assert!(find_finding(&after, "ooxml_zip_comments").is_none());
+    assert!(find_finding(&after, "ooxml_excel_change_history").is_some());
 
     // Signed, the workbook is only inspected: the finding names no action.
     let mut signed_changes = changes.clone();

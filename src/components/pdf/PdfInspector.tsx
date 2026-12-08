@@ -167,7 +167,7 @@ export function PdfInspector({ file, onFileReplaced, onBusyChange, onRisk }: Ins
                 file={file}
                 report={inspection.report.timestamps}
                 insideChange={changeable ? "To change these, use Edit on the Overview tab." : null}
-                officeChangeable={false}
+                archiveChange={null}
                 busy={busy}
                 dates={dates}
               />

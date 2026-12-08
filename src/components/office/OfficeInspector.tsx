@@ -5,7 +5,7 @@ import type { InspectorProps, Risk } from "@/components/inspector/types";
 import { OfficeActions } from "@/components/office/OfficeActions";
 import { withAnswer } from "@/components/office/answers";
 import { CoverageButton } from "@/components/inspector/Inspector";
-import { OFFICE_KIND_LABELS, OfficeOverview } from "@/components/office/OfficeOverview";
+import { keepsChangeHistory, OFFICE_KIND_LABELS, OfficeOverview } from "@/components/office/OfficeOverview";
 import { SaveArea, type PendingAction } from "@/components/save/SaveArea";
 import { Tabs } from "@/components/ui/tabs";
 import { useDatesApplied } from "@/hooks/useDatesApplied";
@@ -19,6 +19,24 @@ function riskOf(report: OfficeReport): Risk {
   if (report.findings.some((finding) => finding.severity === "high") || report.trackedChanges.revisionCount > 0) return "high";
   if (report.findings.some((finding) => finding.severity === "medium")) return "medium";
   return report.findings.length > 0 ? "low" : "none";
+}
+
+/**
+ * What changes an Office file's dates, said on the Timestamps tab: the dates inside the file, and the archive's. A
+ * shared workbook's change history stops Corporate Clean and Fresh Document (ADR-026).
+ */
+export function officeDateChanges(report: OfficeReport | null): { inside: string | null; archive: string | null } {
+  if (report?.support.mode !== "supported") return { inside: null, archive: null };
+  if (keepsChangeHistory(report))
+    return {
+      inside: "Only the created and modified dates can be changed, with Edit properties on the Overview tab: this workbook's change history stops Fresh Document.",
+      archive:
+        'Edit properties stores the entries as Office does with "Store archive dates as Office does"; this workbook\'s change history stops Corporate Clean and Fresh Document.',
+    };
+  return {
+    inside: "To change these, use Edit properties or Fresh Document on the Overview tab.",
+    archive: 'Corporate Clean and Fresh Document store the entries as Office does; so does Edit with "Store archive dates as Office does".',
+  };
 }
 
 /** One Word, Excel or PowerPoint file: what it carries, its dates in three layers, presets and an edit. */
@@ -51,6 +69,7 @@ export function OfficeInspector({ file, onFileReplaced, onBusyChange, onRisk }: 
   );
 
   const changeable = report?.support.mode === "supported";
+  const dateChanges = officeDateChanges(report);
   const [saveShown, setSaveShown] = useState(false);
   if (changeable && !saveShown) setSaveShown(true);
 
@@ -111,8 +130,8 @@ export function OfficeInspector({ file, onFileReplaced, onBusyChange, onRisk }: 
               <TimestampsTab
                 file={file}
                 report={inspection.report.timestamps}
-                insideChange={changeable ? "To change these, use Edit properties or Fresh Document on the Overview tab." : null}
-                officeChangeable={changeable}
+                insideChange={dateChanges.inside}
+                archiveChange={dateChanges.archive}
                 busy={busy}
                 dates={dates}
               />

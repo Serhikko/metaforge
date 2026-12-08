@@ -368,7 +368,8 @@ fn read_package<R: Read + Seek>(reader: &mut R) -> Result<Package, AppError> {
         &core,
         &app,
         &custom,
-        matches!(graph.support, OoxmlSupport::Supported),
+        matches!(graph.support, OoxmlSupport::Supported)
+            && graph.excel_change_history_parts.is_empty(),
         &mut findings,
     );
     collect_graph_and_story_findings(
@@ -386,6 +387,15 @@ fn read_package<R: Read + Seek>(reader: &mut R) -> Result<Package, AppError> {
             finding.action = FindingAction::DetectedOnly;
         }
     }
+    // A shared workbook's change history stops the presets and most clean-ups (ADR-026), so only
+    // what the rest of MetaForge's changes remove is labelled as removable while it is there.
+    if !graph.excel_change_history_parts.is_empty() {
+        for finding in &mut findings {
+            if !REMOVABLE_DESPITE_CHANGE_HISTORY.contains(&finding.id) {
+                finding.action = FindingAction::DetectedOnly;
+            }
+        }
+    }
     drop(archive);
 
     Ok(Package {
@@ -398,6 +408,17 @@ fn read_package<R: Read + Seek>(reader: &mut R) -> Result<Package, AppError> {
         findings,
     })
 }
+
+/// The findings that a shared workbook's change history leaves removable: Edit properties removes
+/// the author and company fields, and its options remove unused files and store the archive as
+/// Office does, none of which the history stops ([`OoxmlEditRequest::conflicts_with_change_history`]).
+const REMOVABLE_DESPITE_CHANGE_HISTORY: [&str; 5] = [
+    "ooxml_author_identity",
+    "ooxml_company_or_manager",
+    "ooxml_unreferenced_parts",
+    "ooxml_zip_comments",
+    "ooxml_non_1980_zip_times",
+];
 
 /// Pure stream-to-stream OOXML rewrite returning the invariants that [`verify_ooxml_staged`] asserts.
 pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
@@ -432,8 +453,9 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         return Ok((out_w, OoxmlVerifyInvariants::unchanged(crc_map)));
     }
 
-    // A shared workbook's change history (Excel's legacy Track Changes) stops a clean-up before
-    // anything is read: MetaForge does not change it, and Excel deletes it when change tracking is
+    // A shared workbook's change history (Excel's legacy Track Changes) stops a clean-up before a
+    // part is read to be changed and before anything is written (only the package's relationships
+    // have been read): MetaForge does not change it, and Excel deletes it when change tracking is
     // turned off.
     if !graph.excel_change_history_parts.is_empty() && request.conflicts_with_change_history() {
         return Err(AppError::ExcelChangeHistoryPresent);
@@ -1681,10 +1703,13 @@ fn discover_graph<R: Read + Seek>(
         .iter()
         .filter(|e| {
             let lower = e.name.to_ascii_lowercase();
+            // A sensitivity label part is kept even when nothing refers to it: MetaForge does not
+            // remove labels (O5).
             if lower.ends_with('/')
                 || lower == "[content_types].xml"
                 || lower == "_rels/.rels"
                 || reachable_lower.contains(&lower)
+                || lower.ends_with("labelinfo.xml")
             {
                 return false;
             }
@@ -1819,12 +1844,13 @@ fn inspect_custom_xml_item<R: Read + Seek>(
     })
 }
 
-/// `changeable`: MetaForge can change the file (see [`explained`]).
+/// `cleanable`: MetaForge can change the file and no change history stops its clean-ups (see
+/// [`explained`]).
 fn collect_property_findings(
     core: &Option<CoreProperties>,
     app: &Option<AppProperties>,
     custom: &Option<CustomProperties>,
-    changeable: bool,
+    cleanable: bool,
     findings: &mut Vec<OoxmlFinding>,
 ) {
     if let Some(c) = core {
@@ -1925,7 +1951,7 @@ fn collect_property_findings(
                 explanation: explained(
                     "Custom properties can hold internal workflow IDs, client codes, or reviewer notes.",
                     "They are kept because the same part holds a sensitivity label, which MetaForge does not remove.",
-                    changeable && has_labels,
+                    cleanable && has_labels,
                 ),
             });
         }
@@ -1940,8 +1966,11 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
     tracked_changes: &mut TrackedChangesSummary,
     findings: &mut Vec<OoxmlFinding>,
 ) -> Result<(), AppError> {
-    // What a clean-up would do is said only for a file MetaForge can change.
+    // What a clean-up would do is said only for a file MetaForge can change, and a shared workbook's
+    // change history stops the presets and most clean-ups (ADR-026).
     let changeable = matches!(graph.support, OoxmlSupport::Supported);
+    let history = !graph.excel_change_history_parts.is_empty();
+    let cleanable = changeable && !history;
     if !graph.thumbnail_parts.is_empty() {
         findings.push(OoxmlFinding {
             id: "ooxml_thumbnail",
@@ -2099,7 +2128,7 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
                 explanation: explained(
                     "MetaForge could not read these parts to look for Excel's document, sheet and window identifiers: they use an unusual text encoding, are damaged, or hold more data than MetaForge reads in one go.",
                     "A clean-up that removes the identifiers stops rather than leave these parts unchecked.",
-                    changeable,
+                    cleanable,
                 ),
             });
         }
@@ -2141,7 +2170,7 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
             title: "Shared-workbook change history present (legacy Track Changes)".to_owned(),
             explanation: explained(
                 "Excel's legacy Track Changes keeps a log of the workbook's changes: who made each one, when, and what the cells held before. Excel deletes it when change tracking for the workbook is turned off.",
-                "MetaForge does not change this log, so Corporate Clean, Fresh Document and the clean-ups of Edit properties stop until it is gone.",
+                "MetaForge does not change this log, so until it is gone Corporate Clean and Fresh Document stop, and so do the clean-ups of Edit properties other than removing unused files and storing archive dates as Office does. The workbook's properties can still be changed.",
                 changeable,
             ),
         });
@@ -2182,7 +2211,7 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
                     explanation: explained(
                         "Stores SharePoint or server content-type metadata.",
                         "A clean-up can remove it without affecting citations.",
-                        changeable,
+                        cleanable,
                     ),
                 });
             }
@@ -2344,7 +2373,11 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
             ),
             explanation: explained(
                 "Nothing in the document refers to these files, so Office never shows them, but they can still hold old content or metadata.",
-                "Corporate Clean removes them.",
+                if history {
+                    "Edit properties removes them with \"Files inside the document that nothing in it uses\"; the workbook's change history stops Corporate Clean and Fresh Document."
+                } else {
+                    "Corporate Clean and Fresh Document remove them, and so does Edit properties with \"Files inside the document that nothing in it uses\"."
+                },
                 changeable,
             ),
         });
@@ -2358,7 +2391,11 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
             title: "Comments stored in the ZIP container".to_owned(),
             explanation: explained(
                 "The file's ZIP container carries comment text outside the document content.",
-                "Normalising archive timestamps removes it.",
+                if history {
+                    "Edit properties removes it with \"Store archive dates as Office does\"; the workbook's change history stops Corporate Clean and Fresh Document."
+                } else {
+                    "Corporate Clean and Fresh Document remove it, and so does Edit properties with \"Store archive dates as Office does\"."
+                },
                 changeable,
             ),
         });
@@ -2371,8 +2408,12 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
             location: "ZIP central directory".to_owned(),
             title: "Archive entries carry non-1980 timestamps".to_owned(),
             explanation: explained(
-                "Office writes 1980-01-01 on every ZIP entry.",
-                "Normalise archive timestamps to remove processing dates.",
+                "Office writes 1980-01-01 on every ZIP entry; other dates show when, and on what kind of system, the file was last written.",
+                if history {
+                    "Edit properties dates them as Office does with \"Store archive dates as Office does\"; the workbook's change history stops Corporate Clean and Fresh Document."
+                } else {
+                    "Corporate Clean and Fresh Document date them as Office does, and so does Edit properties with \"Store archive dates as Office does\"."
+                },
                 changeable,
             ),
         });

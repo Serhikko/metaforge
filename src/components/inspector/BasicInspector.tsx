@@ -28,7 +28,7 @@ export function OsTimestamps({ file, busy, onFileReplaced }: { file: FileSummary
       />
     );
   }
-  return <TimestampsTab file={file} report={inspection.report} insideChange={null} officeChangeable={false} busy={busy} dates={dates} />;
+  return <TimestampsTab file={file} report={inspection.report} insideChange={null} archiveChange={null} busy={busy} dates={dates} />;
 }
 
 interface BasicInspectorProps extends InspectorProps {

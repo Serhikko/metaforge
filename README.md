@@ -18,8 +18,8 @@ What it can change:
 
 | Files | Changes |
 |---|---|
-| Word, Excel and PowerPoint (`.docx`, `.xlsx`, `.pptx`) | **Corporate Clean**, for sharing outside an organisation; **Fresh Document**, to make the file look newly made; **Edit properties**. In Word documents, tracked changes stop a clean-up, unless you choose to keep them with their authors anonymised. In Excel, a shared workbook's change history (legacy Track Changes) stops a clean-up until change tracking is turned off in Excel. |
-| Macro-enabled Office files (`.docm`, `.xlsm`, `.pptm`), binary workbooks (`.xlsb`), Office templates and slide shows, and Office files that are digitally signed or saved as Strict Open XML | Inspection only in this version, and Windows' Created and Modified dates. |
+| Word, Excel and PowerPoint (`.docx`, `.xlsx`, `.pptx`) | **Corporate Clean**, for sharing outside an organisation; **Fresh Document**, to make the file look newly made; **Edit properties**. In Word documents, tracked changes stop a clean-up, unless you choose to keep them with their authors anonymised. In Excel, a shared workbook's change history (legacy Track Changes) stops Corporate Clean, Fresh Document and the clean-ups of Edit properties other than removing unused files and storing archive dates as Office does, until change tracking is turned off in Excel. |
+| Macro-enabled Office files and add-ins (`.docm`, `.xlsm`, `.pptm`, `.xlam`, `.ppam`), binary workbooks (`.xlsb`), Office templates and slide shows, and Office files that are digitally signed or saved as Strict Open XML | Inspection only in this version, and Windows' Created and Modified dates. |
 | PDF | **Strip metadata**, a full rewrite by qpdf, so earlier revisions are not carried over; **Edit document information** (title, author, subject, keywords, creating application, producer, dates). |
 | Pictures (JPEG, PNG, WebP, HEIC, AVIF, TIFF, GIF, JPEG XL, PSD) | **Strip metadata** (the colour profile stays unless you choose to remove it); **Edit fields**: title, description, creator, copyright, keywords and date taken. |
 | Video (MP4, MOV) | **Strip metadata** from the container. A deep scan lists the metadata inside the video stream, which Strip cannot remove. |
@@ -42,7 +42,7 @@ What MetaForge removes, what it only reports, and what it does not look at, per 
 
 **Excel** (`.xlsx`)
 - Removed: the same core and extended properties as for Word, and the custom properties (all of them stay when one is a sensitivity label); the thumbnail; the folder the workbook was last saved in; the workbook's document, sheet and window identifiers (on sheets, windows, tables, pivot tables, notes, filters, hyperlinks and data validations) in every part the workbook uses, which a copy would share with its original; notes and threaded comments with their authors; SharePoint and document-management parts; files nothing refers to. ZIP entries are stored as Office stores them. The other properties stay, as for Word, and so does Excel's build number; the titles list names every sheet, hidden ones too, and the named ranges.
-- Detected only: hidden and very hidden sheets; PivotTable caches; links to other workbooks and files; sensitivity labels; printer settings, embedded pictures and objects, including chart workbooks; a shared workbook's change history (legacy Track Changes: who made each change, when, and what the cells held before), which stops Corporate Clean, Fresh Document and the clean-ups of Edit properties until change tracking is turned off in Excel, which deletes it; unknown relationship types.
+- Detected only: hidden and very hidden sheets; PivotTable caches; links to other workbooks and files; sensitivity labels; printer settings, embedded pictures and objects, including chart workbooks; a shared workbook's change history (legacy Track Changes: who made each change, when, and what the cells held before), which stops Corporate Clean, Fresh Document and the clean-ups of Edit properties other than removing unused files and storing archive dates as Office does, until change tracking is turned off in Excel (which deletes it); unknown relationship types.
 - Not examined: cell values, formulas, defined names, hidden rows and columns; data cached in PivotTables and charts; the identifiers of shapes and charts in drawings, which a copy shares with its original.
 
 **PowerPoint** (`.pptx`)
@@ -50,8 +50,8 @@ What MetaForge removes, what it only reports, and what it does not look at, per 
 - Detected only: speaker notes; sensitivity labels; links to other files, printer settings, embedded pictures and chart workbooks; unknown relationship types.
 - Not examined: the visible slide text, objects off the slide, cropped parts of pictures; revision data inside binary extensions; the identifiers of slides and shapes, which a copy shares with its original.
 
-**Other Office files** (macro-enabled, binary workbooks, templates and slide shows, Strict Open XML, digitally signed)
-- Removed: nothing in this version. Their properties and privacy findings are shown, each as reported only: a macro-enabled, template, Strict or signed file is examined as its program's documents are.
+**Other Office files** (macro-enabled files and add-ins, binary workbooks, templates and slide shows, Strict Open XML, digitally signed)
+- Removed: nothing in this version. Their properties and privacy findings are shown, each as reported only: a macro-enabled file, add-in, template, slide show, Strict or signed file is examined as its program's documents are.
 - Not examined: what the documents of the same program leave unexamined (above); macros; the records of binary workbooks; digital signatures.
 
 **PDF**

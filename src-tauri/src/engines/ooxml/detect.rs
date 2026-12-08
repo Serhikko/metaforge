@@ -51,7 +51,8 @@ pub struct OoxmlCoverageMatrix {
 }
 
 /// Returns the authoritative v1 Coverage Matrix for a package (O4). A package MetaForge only inspects
-/// (macro-enabled, template, binary workbook, Strict, or digitally signed, whatever its main part) gets
+/// (macro-enabled, an add-in, a template or slide show, a binary workbook, Strict, or digitally signed,
+/// whatever its main part) gets
 /// the inspect-only list: nothing is removed from it, what is reported only for its program's documents
 /// is reported only for it too, and what they leave unexamined is not examined in it either.
 pub fn coverage_matrix_for(
@@ -73,7 +74,7 @@ pub fn coverage_matrix_for(
 /// The list for a package MetaForge shows but does not change (README: "Removed: nothing in this version").
 fn inspect_only_coverage(kind: OoxmlKind, family: Option<OoxmlFamily>) -> OoxmlCoverageMatrix {
     let mut detected_only = vec![
-        "Inspect-only in v1 (macro-enabled, template, binary .xlsb, Strict OOXML, or digitally signed package): the properties and privacy findings are shown, and nothing is removed",
+        "Inspect-only in v1 (macro-enabled, add-in, template, slide show, binary .xlsb, Strict OOXML, or digitally signed package): the properties and privacy findings are shown, and nothing is removed",
     ];
     let mut not_examined = Vec::new();
     if let Some(family) = family {
@@ -161,7 +162,7 @@ fn detected_only_in(family: OoxmlFamily, changeable: bool) -> Vec<&'static str> 
             labels,
             "Printer settings parts, embedded media (xl/media/*), and embedded OLE objects and chart workbooks at any depth",
             if changeable {
-                "A shared workbook's change history from legacy Track Changes (xl/revisions/*: who made each change, when, and what the cells held before), which stops Corporate Clean, Fresh Document and the clean-ups of Edit properties until change tracking is turned off in Excel, which deletes it"
+                "A shared workbook's change history from legacy Track Changes (xl/revisions/*: who made each change, when, and what the cells held before), which stops Corporate Clean, Fresh Document and the clean-ups of Edit properties other than removing unused files and storing archive dates as Office does, until change tracking is turned off in Excel (which deletes it)"
             } else {
                 "A shared workbook's change history from legacy Track Changes (xl/revisions/*: who made each change, when, and what the cells held before)"
             },
@@ -203,3 +204,33 @@ const CUSTOM_PROPERTIES: &str = "Custom properties (docProps/custom.xml), except
 const ARCHIVE_AS_OFFICE_STORES_IT: &str = "ZIP entries rewritten as Office stores them: 1980-01-01 00:00:00 timestamps, no extra fields (such as NTFS times) and no ZIP comments";
 const UNREFERENCED_FILES: &str = "Files inside the package that nothing in the document refers to";
 const UNKNOWN_RELATIONSHIPS: &str = "Unknown OPC relationship types";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_removed_lists_say_what_is_reset_and_what_stays() {
+        for family in [
+            OoxmlFamily::Word,
+            OoxmlFamily::Excel,
+            OoxmlFamily::PowerPoint,
+        ] {
+            let removed = removed_from(family);
+            let says = |words: &str| removed.iter().any(|item| item.contains(words));
+            // The revision number and the editing time are set again, outside what is removed, and
+            // the program's name and version stay.
+            assert!(
+                says("lastPrinted), and the revision number, which is reset to 1;"),
+                "{family:?}"
+            );
+            assert!(
+                says("HyperlinkBase), and the editing time (TotalTime), which is reset to 0;"),
+                "{family:?}"
+            );
+            assert!(says("(Application, AppVersion"), "{family:?}");
+            // Custom properties go only without a label, and then all of them stay.
+            assert!(says("then all of them stay"), "{family:?}");
+        }
+    }
+}

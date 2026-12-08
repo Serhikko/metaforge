@@ -10,7 +10,7 @@ export const OFFICE_KIND_LABELS: Record<OfficeKind, string> = {
   macroEnabledDoc: "Word document with macros",
   macroEnabledSheet: "Excel workbook with macros",
   macroEnabledDeck: "PowerPoint presentation with macros",
-  template: "Office template",
+  template: "Office template or slide show",
   binaryWorkbook: "Excel binary workbook",
   strictOoxml: "Office file in Strict Open XML",
   unknownOoxml: "Office file",
@@ -47,6 +47,14 @@ function PropertyList({ title, rows }: { title: string; rows: [string, string | 
   );
 }
 
+/**
+ * True for a workbook that keeps a change history from Excel's legacy Track Changes, which stops the presets and the
+ * clean-ups other than removing unused files and storing archive dates as Office does (ADR-026).
+ */
+export function keepsChangeHistory(report: OfficeReport): boolean {
+  return report.findings.some((finding) => finding.id === "ooxml_excel_change_history");
+}
+
 /** What an Office file carries. Every value from the file goes through visibleText(). */
 export function OfficeOverview({ report }: { report: OfficeReport }) {
   const core = report.core;
@@ -54,7 +62,9 @@ export function OfficeOverview({ report }: { report: OfficeReport }) {
   const custom = report.custom?.properties ?? [];
   const findings = [...report.findings].sort((a, b) => ["high", "medium", "low"].indexOf(a.severity) - ["high", "medium", "low"].indexOf(b.severity));
   const supported = report.support.mode === "supported";
-  const changeHistory = report.findings.some((finding) => finding.id === "ooxml_excel_change_history");
+  const changeHistory = keepsChangeHistory(report);
+  // A change history stops the clean-ups of the file's parts, so none of them is promised.
+  const cleanable = supported && !changeHistory;
   return (
     <div className="space-y-5">
       <div className="space-y-1">
@@ -62,6 +72,11 @@ export function OfficeOverview({ report }: { report: OfficeReport }) {
         {report.support.mode === "inspectOnly" ? (
           <p className="rounded-md border border-warning/30 bg-warning/10 p-2 text-sm">
             MetaForge shows what this file carries but does not change it: {visibleText(report.support.reason, 600)}
+          </p>
+        ) : changeHistory ? (
+          <p className="text-sm text-muted-foreground">
+            MetaForge can change its properties, but its change history (below) stops the presets and most clean-ups, so what
+            only they remove is marked &quot;Reported only&quot; until change tracking is turned off in Excel.
           </p>
         ) : (
           <p className="text-sm text-muted-foreground">MetaForge can clean it with a preset or change its properties.</p>
@@ -80,7 +95,10 @@ export function OfficeOverview({ report }: { report: OfficeReport }) {
       {changeHistory ? (
         <p className="rounded-md border border-warning/30 bg-warning/10 p-2 text-sm">
           {"This workbook keeps a change history from Excel's legacy Track Changes: who changed each cell, when, and what it held before. Turning off change tracking in Excel deletes it"}
-          {supported ? "; until then, Corporate Clean, Fresh Document and the clean-ups of Edit properties stop" : ""}.
+          {supported
+            ? "; until then, Corporate Clean and Fresh Document stop, and so do the clean-ups of Edit properties other than removing unused files and storing archive dates as Office does"
+            : ""}
+          .
         </p>
       ) : null}
 
@@ -95,7 +113,7 @@ export function OfficeOverview({ report }: { report: OfficeReport }) {
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge tone={SEVERITY[finding.severity].tone}>{SEVERITY[finding.severity].label}</Badge>
                   <span className="text-sm font-medium">{visibleText(finding.title, 300)}</span>
-                  <Badge tone="neutral">{finding.action === "removable" ? "A clean-up removes it" : "Reported only"}</Badge>
+                  <Badge tone="neutral">{finding.action === "removable" ? "MetaForge can remove it" : "Reported only"}</Badge>
                 </div>
                 <p className="text-sm text-muted-foreground">{visibleText(finding.explanation, 1200)}</p>
                 {finding.location ? <p className="selectable text-xs break-all text-muted-foreground">{visibleText(finding.location, 300)}</p> : null}
@@ -164,7 +182,7 @@ export function OfficeOverview({ report }: { report: OfficeReport }) {
           <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">Parts MetaForge does not know</h3>
           <p className="text-sm text-muted-foreground">
             The file links parts of kinds MetaForge does not recognise. It keeps them: one that holds Word or Excel content is{" "}
-            {supported ? "examined and cleaned" : "examined"} like the file&apos;s other parts of that kind, and any other is not
+            {cleanable ? "examined and cleaned" : "examined"} like the file&apos;s other parts of that kind, and any other is not
             examined{supported ? " and stays unchanged" : ""}.
           </p>
           <ul className="selectable list-disc pl-5 text-xs break-all text-muted-foreground">
