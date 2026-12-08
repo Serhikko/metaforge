@@ -310,6 +310,20 @@ pub fn is_comment_or_author_rel(rel_type: &str) -> bool {
     )
 }
 
+/// The parts of a shared workbook's change history (Excel's legacy Track Changes): the revision headers,
+/// each revision log, and the list of the people sharing the workbook.
+pub fn is_excel_change_history_rel(rel_type: &str) -> bool {
+    matches!(
+        rel_type,
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/revisionHeaders"
+            | "http://schemas.openxmlformats.org/officeDocument/2006/relationships/revisionLog"
+            | "http://schemas.openxmlformats.org/officeDocument/2006/relationships/usernames"
+            | "http://purl.oclc.org/ooxml/officeDocument/relationships/revisionHeaders"
+            | "http://purl.oclc.org/ooxml/officeDocument/relationships/revisionLog"
+            | "http://purl.oclc.org/ooxml/officeDocument/relationships/usernames"
+    )
+}
+
 pub fn is_word_story_rel(rel_type: &str) -> bool {
     matches!(
         rel_type,

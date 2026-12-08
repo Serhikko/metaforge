@@ -70,8 +70,8 @@ export function OfficeOverview({ report }: { report: OfficeReport }) {
         <p className="rounded-md border border-warning/30 bg-warning/10 p-2 text-sm">
           This document has {report.trackedChanges.revisionCount} tracked {report.trackedChanges.revisionCount === 1 ? "change" : "changes"}
           {report.trackedChanges.deletedTextCount > 0 ? `, ${report.trackedChanges.deletedTextCount} with deleted text that is still in the file` : ""}.
-          Each names its author and date. Accept or reject them in Word, or let a clean-up keep them with &quot;Author&quot; as their
-          author.
+          Each names its author and date. Accept or reject them in Word
+          {report.support.mode === "supported" ? <>, or let a clean-up keep them with &quot;Author&quot; as their author</> : null}.
         </p>
       ) : null}
 

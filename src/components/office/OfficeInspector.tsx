@@ -108,7 +108,14 @@ export function OfficeInspector({ file, onFileReplaced, onBusyChange, onRisk }: 
               ) : null}
             </div>
             <div hidden={tab !== "timestamps"}>
-              <TimestampsTab file={file} report={inspection.report.timestamps} office busy={busy} dates={dates} />
+              <TimestampsTab
+                file={file}
+                report={inspection.report.timestamps}
+                insideChange={changeable ? "To change these, use Edit properties or Fresh Document on the Overview tab." : null}
+                officeChangeable={changeable}
+                busy={busy}
+                dates={dates}
+              />
             </div>
           </>
         )}

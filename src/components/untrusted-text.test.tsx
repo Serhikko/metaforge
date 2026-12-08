@@ -207,7 +207,14 @@ describe("untrusted text renders as text only", () => {
   });
 
   it("in the timestamps tab", () => {
-    expect(render(<TimestampsTab file={file} report={timestamps} office busy={false} dates={{ message: null, starting: ignore, applied: ignore }} />)).toContain(ESCAPED);
+    expect(render(<TimestampsTab
+          file={file}
+          report={timestamps}
+          insideChange={VALUE}
+          officeChangeable
+          busy={false}
+          dates={{ message: null, starting: ignore, applied: ignore }}
+        />)).toContain(ESCAPED);
   });
 
   it("in the file list", () => {

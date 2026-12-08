@@ -3,6 +3,7 @@
 
 pub mod container;
 pub mod detect;
+pub mod excel_stream;
 pub mod ole2;
 pub mod parts;
 pub mod presets;
@@ -36,12 +37,17 @@ use crate::safety::replace::{
 use crate::safety::staging::{PrivateTempFile, StagedFile, StagingJournal, check_free_space};
 
 use container::{
-    InflationBudget, MAX_XML_PART_BYTES, ValidatedContainer, open_validated_archive,
-    read_entry_bounded, validate_zip_container, write_rebuilt_container,
+    InflationBudget, MAX_STREAMED_INFLATED_BYTES, MAX_XML_PART_BYTES, StreamedRewrites,
+    ValidatedContainer, open_entry_stream, open_validated_archive, read_entry_bounded,
+    validate_zip_container, write_rebuilt_container,
 };
 use detect::{
     FindingAction, OoxmlCoverageMatrix, OoxmlFinding, PrivacySeverity, TrackedChangesSummary,
     coverage_matrix_for,
+};
+use excel_stream::{
+    ExcelPartOptions, ExcelPartPlan, excel_part_has_removable, read_excel_part_facts,
+    rewrite_excel_part,
 };
 use parts::{
     OoxmlKind, OoxmlSupport, REL_ATTACHED_TEMPLATE_STRICT, REL_ATTACHED_TEMPLATE_TRANSITIONAL,
@@ -56,17 +62,15 @@ use parts::{
     REL_PRINTER_SETTINGS_STRICT, REL_PRINTER_SETTINGS_TRANSITIONAL, REL_THUMBNAIL, REL_VBA_PROJECT,
     REL_VML_DRAWING_STRICT, REL_VML_DRAWING_TRANSITIONAL, REL_WORKSHEET_STRICT,
     REL_WORKSHEET_TRANSITIONAL, classify_main_part, find_part_entry, find_target_entry,
-    is_comment_or_author_rel, is_core_properties_rel, rels_path_for, resolve_target,
-    resolve_target_raw,
+    is_comment_or_author_rel, is_core_properties_rel, is_excel_change_history_rel, rels_path_for,
+    resolve_target, resolve_target_raw,
 };
 use presets::{FieldEdit, OfficeSaveRequest, OoxmlEditRequest};
 use props::{AppProperties, ContentTypes, CoreProperties, CustomProperties, Relationships};
 use story::{
-    CustomXmlClass, ExcelPartOptions, TransformOutcome, VmlStripOutcome, WordPartOptions,
-    classify_custom_xml, excel_revision_id_count, excel_sheet_legacy_drawing_ids,
+    CustomXmlClass, TransformOutcome, VmlStripOutcome, WordPartOptions, classify_custom_xml,
     part_relationship_references, ppt_notes_slide_has_text, scan_excel_workbook, scan_word_part,
-    scan_word_people_presence, strip_excel_vml_notes, transform_excel_part,
-    transform_excel_sheet_remove_legacy_drawing, transform_ppt_slide_remove_comment_rels,
+    scan_word_people_presence, strip_excel_vml_notes, transform_ppt_slide_remove_comment_rels,
     transform_word_part,
 };
 use xml_guard::validate_xml_namespaces;
@@ -182,6 +186,8 @@ struct DiscoveredGraph {
     printer_settings_parts: Vec<String>,
     pivot_cache_parts: Vec<String>,
     external_link_parts: Vec<String>,
+    /// Revision headers, revision logs and user names of a shared workbook (legacy Track Changes).
+    excel_change_history_parts: Vec<String>,
     embedded_parts: Vec<String>,
     media_parts: Vec<String>,
     vba_parts: Vec<String>,
@@ -302,7 +308,7 @@ pub fn inspect_ooxml_reader<R: Read + Seek>(
         tracked_changes: package.tracked_changes,
         findings: package.findings,
         unknown_relationship_types: package.graph.unknown_rel_types,
-        coverage: coverage_matrix_for(package.graph.kind),
+        coverage: coverage_matrix_for(package.graph.kind, &package.graph.support),
     })
 }
 
@@ -358,6 +364,13 @@ fn read_package<R: Read + Seek>(reader: &mut R) -> Result<Package, AppError> {
         &mut tracked_changes,
         &mut findings,
     )?;
+    // Nothing removes a finding from a file MetaForge only inspects (README: "Removed: nothing in this
+    // version"), so none is labelled as one a clean-up removes.
+    if matches!(graph.support, OoxmlSupport::InspectOnly { .. }) {
+        for finding in &mut findings {
+            finding.action = FindingAction::DetectedOnly;
+        }
+    }
     drop(archive);
 
     Ok(Package {
@@ -398,6 +411,7 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
             &HashSet::new(),
             &HashMap::new(),
             &[],
+            None,
             None,
         )?;
         return Ok((out_w, OoxmlVerifyInvariants::unchanged(crc_map)));
@@ -619,36 +633,44 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
 
     // 11. Excel: the workbook's `x15ac:absPath`, Excel's revision identifiers (`xr:revisionPtr` with
     //     its `documentId`, and the `xr*:uid` of sheets, windows, tables, notes...) in every kept
-    //     SpreadsheetML part, then the `<legacyDrawing>` of sheets whose notes were removed.
+    //     SpreadsheetML part, and the `<legacyDrawing>` of sheets whose notes were removed. A sheet
+    //     can hold far more XML than the whole-part limits allow, so these parts are streamed: each
+    //     is read only until something to remove shows up (for a part Excel wrote, its root tag),
+    //     and the parts that change are rewritten one event at a time while the archive is copied.
+    let mut excel_plans: HashMap<String, ExcelPartPlan> = HashMap::new();
+    let mut stream_budget = InflationBudget::new(MAX_STREAMED_INFLATED_BYTES);
     if graph.kind == OoxmlKind::Xlsx {
-        for part in &graph.excel_xml_parts {
-            if remove_lower.contains(&part.to_ascii_lowercase()) {
-                continue;
-            }
-            let opts = ExcelPartOptions {
-                strip_abs_path: request.remove_excel_abs_path
-                    && part.eq_ignore_ascii_case(&graph.main_part),
-                strip_revision_ids: request.remove_rsids_and_doc_ids,
-            };
-            if !opts.any() {
-                continue;
-            }
-            let bytes = read_entry_bounded(&mut archive, part, &mut budget, MAX_XML_PART_BYTES)?;
-            if let TransformOutcome::Modified(out) = transform_excel_part(&bytes, opts)? {
-                replace_parts.insert(part.clone(), out);
+        let mut candidates: Vec<&String> = graph.excel_xml_parts.iter().collect();
+        for sheet in sheet_legacy_drawing_rids.keys() {
+            if !candidates.iter().any(|p| p.eq_ignore_ascii_case(sheet)) {
+                candidates.push(sheet);
             }
         }
-        for (sheet_path, remove_rids) in &sheet_legacy_drawing_rids {
-            let bytes = match replace_parts.get(sheet_path) {
-                Some(already) => already.clone(),
-                None => {
-                    read_entry_bounded(&mut archive, sheet_path, &mut budget, MAX_XML_PART_BYTES)?
-                }
+        for part in candidates {
+            let Some(entry) = validated.find_entry(part) else {
+                return Err(AppError::MalformedPackage);
             };
-            if let TransformOutcome::Modified(out) =
-                transform_excel_sheet_remove_legacy_drawing(&bytes, remove_rids)?
-            {
-                replace_parts.insert(sheet_path.clone(), out);
+            if remove_lower.contains(&entry.name.to_ascii_lowercase()) {
+                continue;
+            }
+            let plan = ExcelPartPlan {
+                opts: ExcelPartOptions {
+                    strip_abs_path: request.remove_excel_abs_path
+                        && part.eq_ignore_ascii_case(&graph.main_part),
+                    strip_revision_ids: request.remove_rsids_and_doc_ids,
+                },
+                legacy_drawing_rids: sheet_legacy_drawing_rids
+                    .iter()
+                    .filter(|(sheet, _)| sheet.eq_ignore_ascii_case(part))
+                    .flat_map(|(_, rids)| rids.iter().cloned())
+                    .collect(),
+            };
+            if plan.is_empty() {
+                continue;
+            }
+            let original = open_entry_stream(&mut archive, &validated, part, &mut stream_budget)?;
+            if excel_part_has_removable(original, &plan)? {
+                excel_plans.insert(entry.name.clone(), plan);
             }
         }
     }
@@ -721,11 +743,21 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
     }
 
     // Build pre-replace invariants before writing (F2).
+    if excel_plans
+        .keys()
+        .any(|name| replace_parts.contains_key(name))
+    {
+        // No step rewrites an Excel part in memory as well.
+        return Err(AppError::Internal);
+    }
     let mut unchanged_entries = HashMap::new();
     let mut payload_identical_entries = HashMap::new();
     for entry in &validated.entries {
         let lower = entry.name.to_ascii_lowercase();
-        if remove_lower.contains(&lower) || replace_parts.contains_key(&entry.name) {
+        if remove_lower.contains(&lower)
+            || replace_parts.contains_key(&entry.name)
+            || excel_plans.contains_key(&entry.name)
+        {
             continue;
         }
         if request.normalise_zip_timestamps_1980 && !entry.is_office_clean() {
@@ -736,10 +768,16 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         }
     }
     let mut rewritten_parts: Vec<String> = replace_parts.keys().cloned().collect();
+    rewritten_parts.extend(excel_plans.keys().cloned());
     rewritten_parts.extend(add_parts.iter().map(|(name, _)| name.clone()));
     rewritten_parts.sort();
 
     drop(archive);
+    let streamed_names: HashSet<String> = excel_plans.keys().cloned().collect();
+    let mut rewrite_excel = |name: &str, original: &mut dyn Read, out: &mut dyn Write| {
+        let plan = excel_plans.get(name).ok_or(AppError::Internal)?;
+        rewrite_excel_part(original, out, plan)
+    };
     let out_w = write_rebuilt_container(
         src_reader,
         &validated,
@@ -748,6 +786,11 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         &replace_parts,
         &add_parts,
         request.normalise_zip_timestamps_1980.then_some(&mut budget),
+        Some(StreamedRewrites {
+            names: &streamed_names,
+            budget: &mut stream_budget,
+            rewrite: &mut rewrite_excel,
+        }),
     )?;
 
     let invariants = OoxmlVerifyInvariants {
@@ -984,9 +1027,20 @@ fn verify_staged_reader<R: Read + Seek>(
     let mut archive = open_validated_archive(&mut *reader, &validated)?;
     let mut budget = InflationBudget::default_ooxml();
     let graph = discover_graph(&mut archive, &validated, &mut budget)?;
+    // SpreadsheetML parts can be far larger than the whole-part limits: they are checked below, one
+    // streamed read each, and skipped by the whole-part checks.
+    let excel_lower: HashSet<String> = graph
+        .excel_xml_parts
+        .iter()
+        .chain(&graph.excel_sheets)
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
 
     // Every written part must be namespace-well-formed XML.
     for name in &invariants.rewritten_parts {
+        if excel_lower.contains(&name.to_ascii_lowercase()) {
+            continue;
+        }
         let bytes = read_entry_bounded(&mut archive, name, &mut budget, MAX_XML_PART_BYTES)?;
         validate_xml_namespaces(&bytes)?;
     }
@@ -1053,7 +1107,8 @@ fn verify_staged_reader<R: Read + Seek>(
         let Some(entry) = validated.find_entry(source) else {
             continue;
         };
-        if !entry.name.to_ascii_lowercase().ends_with(".xml") {
+        let lower = entry.name.to_ascii_lowercase();
+        if !lower.ends_with(".xml") || excel_lower.contains(&lower) {
             continue;
         }
         let name = entry.name.clone();
@@ -1079,45 +1134,64 @@ fn verify_staged_reader<R: Read + Seek>(
         }
     }
 
-    // Excel: the folder path is gone, and every `<legacyDrawing>` left in a rewritten sheet still
-    // points at a relationship of that sheet.
-    if invariants.expect_no_abs_path {
-        let bytes = read_entry_bounded(
-            &mut archive,
-            &graph.main_part,
-            &mut budget,
-            MAX_XML_PART_BYTES,
-        )?;
-        if scan_excel_workbook(&bytes)?.abs_path.is_some() {
-            return Err(AppError::VerificationFailed);
-        }
-    }
-    if invariants.expect_no_excel_revision_ids {
-        for part in &graph.excel_xml_parts {
-            let bytes = read_entry_bounded(&mut archive, part, &mut budget, MAX_XML_PART_BYTES)?;
-            if excel_revision_id_count(&bytes)? > 0 {
-                return Err(AppError::VerificationFailed);
-            }
-        }
-    }
-    for sheet in &graph.excel_sheets {
-        let rels_name = rels_path_for(sheet);
-        let touched = invariants
-            .rewritten_parts
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(sheet) || p.eq_ignore_ascii_case(&rels_name));
-        if !touched {
+    // SpreadsheetML parts, one streamed read each: a written part is namespace-well-formed XML; the
+    // folder path and Excel's revision identifiers are gone when their removal was asked for; every
+    // `<legacyDrawing>` left in a sheet whose part or relationships changed still points at a
+    // relationship of that sheet; and no part refers to a relationship the rewrite removed from it.
+    let rewritten_lower: HashSet<String> = invariants
+        .rewritten_parts
+        .iter()
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+    let sheets_lower: HashSet<String> = graph
+        .excel_sheets
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let mut stream_budget = InflationBudget::new(MAX_STREAMED_INFLATED_BYTES);
+    let mut checked = HashSet::new();
+    for part in graph.excel_xml_parts.iter().chain(&graph.excel_sheets) {
+        let lower = part.to_ascii_lowercase();
+        if !checked.insert(lower.clone()) {
             continue;
         }
-        let bytes = read_entry_bounded(&mut archive, sheet, &mut budget, MAX_XML_PART_BYTES)?;
-        let sheet_rels = graph
-            .rels_files
+        let rewritten = rewritten_lower.contains(&lower);
+        let rels_name = rels_path_for(part);
+        let touched_sheet = sheets_lower.contains(&lower)
+            && (rewritten || rewritten_lower.contains(&rels_name.to_ascii_lowercase()));
+        let removed_ids = invariants
+            .removed_rel_ids
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&rels_name))
-            .map(|(_, rels)| rels);
-        for id in excel_sheet_legacy_drawing_ids(&bytes)? {
-            if !sheet_rels.is_some_and(|r| r.items.iter().any(|rel| rel.id == id)) {
-                return Err(AppError::VerificationFailed);
+            .find(|(source, _)| source.eq_ignore_ascii_case(part))
+            .map(|(_, ids)| ids);
+        let check_abs_path =
+            invariants.expect_no_abs_path && part.eq_ignore_ascii_case(&graph.main_part);
+        if !(rewritten
+            || touched_sheet
+            || removed_ids.is_some()
+            || check_abs_path
+            || invariants.expect_no_excel_revision_ids)
+        {
+            continue;
+        }
+        let part_stream = open_entry_stream(&mut archive, &validated, part, &mut stream_budget)?;
+        let facts = read_excel_part_facts(part_stream, rewritten)?;
+        if (invariants.expect_no_excel_revision_ids && facts.revision_ids > 0)
+            || (check_abs_path && facts.abs_paths > 0)
+            || removed_ids.is_some_and(|ids| !facts.relationship_refs.is_disjoint(ids))
+        {
+            return Err(AppError::VerificationFailed);
+        }
+        if touched_sheet {
+            let sheet_rels = graph
+                .rels_files
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&rels_name))
+                .map(|(_, rels)| rels);
+            for id in &facts.legacy_drawing_ids {
+                if !sheet_rels.is_some_and(|r| r.items.iter().any(|rel| rel.id == *id)) {
+                    return Err(AppError::VerificationFailed);
+                }
             }
         }
     }
@@ -1392,6 +1466,7 @@ fn discover_graph<R: Read + Seek>(
     let mut printer_settings_parts = Vec::new();
     let mut pivot_cache_parts = Vec::new();
     let mut external_link_parts = Vec::new();
+    let mut excel_change_history_parts = Vec::new();
     let mut embedded_parts = Vec::new();
     let mut vba_parts = Vec::new();
     let mut edges: HashMap<String, Vec<String>> = HashMap::new();
@@ -1487,6 +1562,8 @@ fn discover_graph<R: Read + Seek>(
                 pivot_cache_parts.push(actual.clone());
             } else if rt == REL_EXTERNAL_LINK_TRANSITIONAL || rt == REL_EXTERNAL_LINK_STRICT {
                 external_link_parts.push(actual.clone());
+            } else if is_excel_change_history_rel(rt) {
+                excel_change_history_parts.push(actual.clone());
             } else if rt == REL_EMBEDDED_PACKAGE_TRANSITIONAL
                 || rt == REL_EMBEDDED_PACKAGE_STRICT
                 || rt == REL_OLE_OBJECT_TRANSITIONAL
@@ -1622,6 +1699,7 @@ fn discover_graph<R: Read + Seek>(
         printer_settings_parts,
         pivot_cache_parts,
         external_link_parts,
+        excel_change_history_parts,
         embedded_parts,
         media_parts,
         vba_parts,
@@ -1830,6 +1908,8 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
     tracked_changes: &mut TrackedChangesSummary,
     findings: &mut Vec<OoxmlFinding>,
 ) -> Result<(), AppError> {
+    // What a clean-up would do is said only for a file MetaForge can change.
+    let changeable = matches!(graph.support, OoxmlSupport::Supported);
     if !graph.thumbnail_parts.is_empty() {
         findings.push(OoxmlFinding {
             id: "ooxml_thumbnail",
@@ -1920,8 +2000,11 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
                     "{} tracked change(s) ({} deleted text segment(s))",
                     tracked_changes.revision_count, tracked_changes.deleted_text_count
                 ),
-                explanation: "Tracked changes keep reviewer names, dates and deleted text. Accept or reject them in Word before sharing. MetaForge will not clean this document unless you choose to replace reviewer names and dates; the changes themselves stay."
-                    .to_owned(),
+                explanation: explained(
+                    "Tracked changes keep reviewer names, dates and deleted text. Accept or reject them in Word before sharing.",
+                    "MetaForge will not clean this document unless you choose to replace reviewer names and dates; the changes themselves stay.",
+                    changeable,
+                ),
             });
         }
         if !all_fields.is_empty() {
@@ -1954,12 +2037,38 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
                     .to_owned(),
             });
         }
+        // Each part is streamed and read only until its first identifier (for a part Excel wrote,
+        // its root tag), so a large workbook is inspected about as quickly as a small one. A part
+        // that cannot be read for this is reported; it does not stop the inspection.
         let mut id_parts = Vec::new();
+        let mut unread_parts = Vec::new();
+        let mut stream_budget = InflationBudget::new(MAX_STREAMED_INFLATED_BYTES);
+        let plan = ExcelPartPlan::revision_ids();
         for part in &graph.excel_xml_parts {
-            let bytes = read_entry_bounded(archive, part, budget, MAX_XML_PART_BYTES)?;
-            if excel_revision_id_count(&bytes)? > 0 {
-                id_parts.push(part.clone());
+            let found = open_entry_stream(archive, validated, part, &mut stream_budget)
+                .and_then(|part_stream| excel_part_has_removable(part_stream, &plan));
+            match found {
+                Ok(true) => id_parts.push(part.clone()),
+                Ok(false) => {}
+                Err(_) => unread_parts.push(part.clone()),
             }
+        }
+        if !unread_parts.is_empty() {
+            findings.push(OoxmlFinding {
+                id: "ooxml_excel_parts_unread",
+                severity: PrivacySeverity::Low,
+                action: FindingAction::DetectedOnly,
+                location: unread_parts.join(", "),
+                title: format!(
+                    "{} part(s) of the workbook could not be checked for identifiers",
+                    unread_parts.len()
+                ),
+                explanation: explained(
+                    "MetaForge could not read these parts to look for Excel's document, sheet and window identifiers: they use an unusual text encoding, are damaged, or hold more data than MetaForge reads in one go.",
+                    "A clean-up that removes the identifiers stops rather than leave these parts unchecked.",
+                    changeable,
+                ),
+            });
         }
         if !id_parts.is_empty() {
             findings.push(OoxmlFinding {
@@ -1984,6 +2093,22 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
                     .to_owned(),
             });
         }
+    }
+
+    // A shared workbook's change history (legacy Track Changes), which every action keeps.
+    if !graph.excel_change_history_parts.is_empty() {
+        let mut parts = graph.excel_change_history_parts.clone();
+        parts.sort();
+        parts.dedup();
+        findings.push(OoxmlFinding {
+            id: "ooxml_excel_change_history",
+            severity: PrivacySeverity::High,
+            action: FindingAction::DetectedOnly,
+            location: parts.join(", "),
+            title: "Shared-workbook change history present (legacy Track Changes)".to_owned(),
+            explanation: "Excel's legacy Track Changes keeps a log of the workbook's changes: who made each one, when, and what the cells held before. MetaForge keeps this log. Excel deletes it when change tracking for the shared workbook is turned off."
+                .to_owned(),
+        });
     }
 
     // PowerPoint speaker notes scan
@@ -2178,8 +2303,11 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
                 "{} file(s) inside the package that the document does not use",
                 graph.unreferenced_parts.len()
             ),
-            explanation: "Nothing in the document refers to these files, so Office never shows them, but they can still hold old content or metadata. Corporate Clean removes them."
-                .to_owned(),
+            explanation: explained(
+                "Nothing in the document refers to these files, so Office never shows them, but they can still hold old content or metadata.",
+                "Corporate Clean removes them.",
+                changeable,
+            ),
         });
     }
     if validated.has_zip_comments() {
@@ -2189,8 +2317,11 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
             action: FindingAction::Removable,
             location: "ZIP container".to_owned(),
             title: "Comments stored in the ZIP container".to_owned(),
-            explanation: "The file's ZIP container carries comment text outside the document content. Normalising archive timestamps removes it."
-                .to_owned(),
+            explanation: explained(
+                "The file's ZIP container carries comment text outside the document content.",
+                "Normalising archive timestamps removes it.",
+                changeable,
+            ),
         });
     }
     if !validated.archive_timestamps.all_office_1980 {
@@ -2200,11 +2331,24 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
             action: FindingAction::Removable,
             location: "ZIP central directory".to_owned(),
             title: "Archive entries carry non-1980 timestamps".to_owned(),
-            explanation: "Office writes 1980-01-01 on every ZIP entry. Normalise archive timestamps to remove processing dates."
-                .to_owned(),
+            explanation: explained(
+                "Office writes 1980-01-01 on every ZIP entry.",
+                "Normalise archive timestamps to remove processing dates.",
+                changeable,
+            ),
         });
     }
     Ok(())
+}
+
+/// A finding's explanation, with the sentence saying what removes it only when MetaForge can change the
+/// file (an inspect-only file is not changed by any action).
+fn explained(text: &str, remedy: &str, changeable: bool) -> String {
+    if changeable {
+        format!("{text} {remedy}")
+    } else {
+        text.to_owned()
+    }
 }
 
 fn build_internal_timestamp_entries(

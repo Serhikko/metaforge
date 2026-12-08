@@ -163,7 +163,14 @@ export function PdfInspector({ file, onFileReplaced, onBusyChange, onRisk }: Ins
               ) : null}
             </div>
             <div hidden={tab !== "timestamps"}>
-              <TimestampsTab file={file} report={inspection.report.timestamps} office={false} busy={busy} dates={dates} />
+              <TimestampsTab
+                file={file}
+                report={inspection.report.timestamps}
+                insideChange={changeable ? "To change these, use Edit on the Overview tab." : null}
+                officeChangeable={false}
+                busy={busy}
+                dates={dates}
+              />
             </div>
           </>
         )}

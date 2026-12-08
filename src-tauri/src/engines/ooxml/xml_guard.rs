@@ -195,7 +195,7 @@ fn scan_xml_safety(utf8_bytes: &[u8]) -> Result<(), AppError> {
 /// Encodings accepted in the declaration of the (already UTF-8) bytes being scanned. UTF-16 input
 /// had its declaration rewritten during decoding, so a remaining UTF-16 declaration means UTF-8 bytes
 /// that claim to be UTF-16, which .NET refuses ("There is no Unicode byte order mark").
-fn is_allowed_encoding(enc: &str) -> bool {
+pub(super) fn is_allowed_encoding(enc: &str) -> bool {
     matches!(
         enc.trim().to_ascii_uppercase().as_str(),
         "UTF-8" | "UTF8" | "US-ASCII" | "ASCII"

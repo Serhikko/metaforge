@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::parts::OoxmlKind;
+use super::parts::{OoxmlKind, OoxmlSupport};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -50,25 +50,30 @@ pub struct OoxmlCoverageMatrix {
     pub not_examined: Vec<&'static str>,
 }
 
-/// Returns the authoritative v1 Coverage Matrix for a given OOXML format (O4).
-pub fn coverage_matrix_for(kind: OoxmlKind) -> OoxmlCoverageMatrix {
+/// Returns the authoritative v1 Coverage Matrix for a given OOXML format (O4). A package MetaForge only
+/// inspects (macro-enabled, template, binary workbook, Strict, or digitally signed, whatever its main part)
+/// gets the inspect-only list: nothing is removed from it.
+pub fn coverage_matrix_for(kind: OoxmlKind, support: &OoxmlSupport) -> OoxmlCoverageMatrix {
+    if matches!(support, OoxmlSupport::InspectOnly { .. }) {
+        return inspect_only_coverage(kind);
+    }
     match kind {
         OoxmlKind::Docx => OoxmlCoverageMatrix {
             format: kind,
             removed: vec![
-                "Core properties (docProps/core.xml: creator, lastModifiedBy, title, subject, keywords, description, revision, dates, lastPrinted)",
-                "Extended properties (docProps/app.xml: Company, Manager, Template, TotalTime, HyperlinkBase); the program's name and version (Application, AppVersion) stay",
+                "Core properties (docProps/core.xml: creator, lastModifiedBy, title, subject, keywords, description, revision, dates, lastPrinted); category, contentStatus, identifier, language and version stay",
+                "Extended properties (docProps/app.xml: Company, Manager, Template, TotalTime, HyperlinkBase); the program's name and version (Application, AppVersion) stay, as does every other element of app.xml, such as the statistics and TitlesOfParts, which can hold the document's title",
                 "Custom properties (docProps/custom.xml — blocked from auto-removal when MSIP_Label_* sensitivity labels are present)",
                 "Embedded thumbnail (docProps/thumbnail.*)",
                 "Word comments (comments, commentsExtended, commentsIds, commentsExtensible), people.xml (including presenceInfo), comment anchors anywhere in the document (including text boxes), and pictures used only by comments",
-                "Revision session IDs (w:rsid* attributes and w:rsid / w:rsids elements in every Word part: body, headers, footers, notes, comments, styles, settings, glossary) and document IDs (w14:docId, w15:docId)",
+                "Revision session IDs (w:rsid* attributes and w:rsid / w:rsids elements in every Word part the document uses: body, headers, footers, notes, comments, styles, settings, glossary) and document IDs (w14:docId, w15:docId)",
                 "SharePoint and document-management customXml parts (preserving bibliography/citations and content controls)",
-                "Tracked-change authors and dates in every Word part, including moves and their range markers, and word/people.xml (only when the owner explicitly chooses to anonymise instead of being blocked)",
+                "Tracked-change authors and dates in every Word part the document uses, including moves and their range markers, and word/people.xml (only when the owner explicitly chooses to anonymise instead of being blocked)",
                 "ZIP entries rewritten as Office stores them: 1980-01-01 00:00:00 timestamps, no extra fields (such as NTFS times) and no ZIP comments",
                 "Files inside the package that nothing in the document refers to",
             ],
             detected_only: vec![
-                "Tracked changes and deleted text (w:delText) in any Word part — blocks clean until accepted/rejected in Word or explicitly overridden",
+                "Tracked changes and deleted text (w:delText) in any Word part the document uses — blocks clean until accepted/rejected in Word or explicitly overridden",
                 "Sensitivity labels (docMetadata/LabelInfo.xml, MSIP_Label_* custom properties), and other custom properties kept in the same part",
                 "Bibliography / citation customXml parts and cover-page properties",
                 "External relationships (TargetMode=\"External\", including attached templates and UNC/local paths)",
@@ -88,11 +93,12 @@ pub fn coverage_matrix_for(kind: OoxmlKind) -> OoxmlCoverageMatrix {
         OoxmlKind::Xlsx => OoxmlCoverageMatrix {
             format: kind,
             removed: vec![
-                "Core properties (docProps/core.xml) and Extended properties (docProps/app.xml); the program's name and version (Application, AppVersion, and fileVersion in xl/workbook.xml) stay",
+                "Core properties (docProps/core.xml: creator, lastModifiedBy, title, subject, keywords, description, revision, dates, lastPrinted); category, contentStatus, identifier, language and version stay",
+                "Extended properties (docProps/app.xml: Company, Manager, Template, TotalTime, HyperlinkBase); the program's name and version (Application, AppVersion, and fileVersion in xl/workbook.xml) stay, as does every other element of app.xml, such as TitlesOfParts, which lists the sheets (hidden ones too) and named ranges",
                 "Custom properties (docProps/custom.xml — preserved when MSIP_Label_* sensitivity labels are present)",
                 "Embedded thumbnail (docProps/thumbnail.*)",
                 "Workbook last-saved folder path (x15ac:absPath in xl/workbook.xml)",
-                "Document, sheet and window identifiers that a copy keeps from its original (xr:revisionPtr with its documentId in xl/workbook.xml; xr:uid, xr2:uid, xr3:uid and the like in every SpreadsheetML part)",
+                "Document, sheet and window identifiers that a copy keeps from its original (xr:revisionPtr with its documentId in xl/workbook.xml; xr:uid, xr2:uid, xr3:uid and the like on sheets, windows, tables, pivot tables, notes, filters, hyperlinks and data validations, in every SpreadsheetML part the workbook uses)",
                 "Legacy notes (comments*.xml, Note shapes in vmlDrawing*.vml keeping form controls, <legacyDrawing>, relationships, overrides, and pictures used only by removed drawings)",
                 "Threaded comments (xl/threadedComments/* and xl/persons/*)",
                 "SharePoint and document-management customXml parts",
@@ -105,6 +111,7 @@ pub fn coverage_matrix_for(kind: OoxmlKind) -> OoxmlCoverageMatrix {
                 "External workbook links (xl/externalLinks/*) and TargetMode=\"External\" relationships",
                 "Sensitivity labels (docMetadata/LabelInfo.xml, MSIP_Label_*), and other custom properties kept in the same part",
                 "Printer settings parts, embedded media (xl/media/*), and embedded OLE objects and chart workbooks at any depth",
+                "A shared workbook's change history from legacy Track Changes (xl/revisions/*: who made each change, when, and what the cells held before), which every action keeps",
                 "Unknown OPC relationship types",
             ],
             not_examined: vec![
@@ -116,7 +123,8 @@ pub fn coverage_matrix_for(kind: OoxmlKind) -> OoxmlCoverageMatrix {
         OoxmlKind::Pptx => OoxmlCoverageMatrix {
             format: kind,
             removed: vec![
-                "Core properties (docProps/core.xml) and Extended properties (docProps/app.xml); the program's name and version (Application, AppVersion) stay",
+                "Core properties (docProps/core.xml: creator, lastModifiedBy, title, subject, keywords, description, revision, dates, lastPrinted); category, contentStatus, identifier, language and version stay",
+                "Extended properties (docProps/app.xml: Company, Manager, Template, TotalTime, HyperlinkBase); the program's name and version (Application, AppVersion) stay, as does every other element of app.xml, such as the statistics and TitlesOfParts, which lists the fonts, the theme and the slide titles",
                 "Custom properties (docProps/custom.xml — preserved when MSIP_Label_* sensitivity labels are present)",
                 "Embedded slide thumbnail (docProps/thumbnail.*)",
                 "Modern and legacy slide comments (ppt/comments/*, ppt/authors.xml, ppt/commentAuthors.xml) with relationships and overrides",
@@ -136,13 +144,18 @@ pub fn coverage_matrix_for(kind: OoxmlKind) -> OoxmlCoverageMatrix {
                 "Identifiers of slides, layouts and masters (p14:creationId) and of shapes (a16:creationId), which a copy shares with its original",
             ],
         },
-        other => OoxmlCoverageMatrix {
-            format: other,
-            removed: vec![],
-            detected_only: vec![
-                "Inspect-only in v1 (macro-enabled, template, binary .xlsb, Strict OOXML, or digitally signed package)",
-            ],
-            not_examined: vec!["VBA macro streams, binary workbook records, digital signatures"],
-        },
+        other => inspect_only_coverage(other),
+    }
+}
+
+/// The list for a package MetaForge shows but does not change (README: "Removed: nothing in this version").
+fn inspect_only_coverage(kind: OoxmlKind) -> OoxmlCoverageMatrix {
+    OoxmlCoverageMatrix {
+        format: kind,
+        removed: vec![],
+        detected_only: vec![
+            "Inspect-only in v1 (macro-enabled, template, binary .xlsb, Strict OOXML, or digitally signed package): the properties and privacy findings are shown, and nothing is removed",
+        ],
+        not_examined: vec!["VBA macro streams, binary workbook records, digital signatures"],
     }
 }

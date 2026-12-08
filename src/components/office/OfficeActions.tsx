@@ -179,7 +179,7 @@ function CustomForm({ report, busy, onEdit }: CustomFormProps) {
       <fieldset className="space-y-1.5">
         <legend className="mb-1 text-xs font-medium tracking-wide text-muted-foreground uppercase">Also remove</legend>
         {toggle("removeCommentsAndAuthors", "Comments and their authors (with the pictures only comments use)")}
-        {toggle("removeCustomProperties", "Custom properties (sensitivity labels are kept)")}
+        {toggle("removeCustomProperties", "Custom properties, unless they include a sensitivity label (then all of them stay)")}
         {toggle("removeThumbnail", "The thumbnail picture of the first page")}
         {word ? toggle("removeRsidsAndDocIds", "Revision session and document identifiers, which can link versions of a document") : null}
         {excel ? toggle("removeExcelAbsPath", "The folder the workbook was last saved in") : null}
@@ -237,10 +237,12 @@ export function OfficeActions({ report, busy, onRequest }: OfficeActionsProps) {
         <p className="text-sm text-muted-foreground">
           For sharing outside your organisation. Removes the author, the last person to save it, company, manager, template,
           hyperlink base and last-printed date; resets the revision number and editing time; removes comments with their
-          authors, custom properties (sensitivity labels are kept), the thumbnail, {word ? "revision session identifiers, " : ""}
+          authors, custom properties unless they include a sensitivity label (then all of them stay), the thumbnail,{" "}
+          {word ? "revision session and document identifiers, " : ""}
           {excel ? "the folder it was last saved in, its document, sheet and window identifiers, " : ""}SharePoint data and files
           nothing uses; and stores the archive as Office does. The created and modified dates stay, and so do the name and version
-          of the program that saved it. Tracked changes stop the clean-up, unless you choose to keep them anonymised.
+          of the program that saved it.
+          {word ? " Tracked changes stop the clean-up, unless you choose to keep them anonymised." : ""}
         </p>
       ) : null}
       {preset === "freshDocument" ? (
@@ -259,7 +261,7 @@ export function OfficeActions({ report, busy, onRequest }: OfficeActionsProps) {
               <input type="checkbox" className="mt-1" checked={removeRsids} disabled={busy} onChange={(event) => setRemoveRsids(event.target.checked)} />
               <span>
                 {word
-                  ? "Also remove revision session identifiers, which can link this document to its earlier versions."
+                  ? "Also remove revision session and document identifiers, which can link this document to its earlier versions."
                   : "Also remove the document, sheet and window identifiers, which can link this workbook to its earlier versions."}
               </span>
             </label>

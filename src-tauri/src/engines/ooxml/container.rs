@@ -6,8 +6,9 @@
 //! `zip::ZipArchive` reads any entry.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
+use zip::read::ZipFile;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
@@ -21,6 +22,11 @@ pub const MAX_ZIP_ENTRIES: usize = 10_000;
 pub const MAX_XML_PART_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum total actual inflated bytes read across one inspect/clean pass (1 GiB, O7).
 pub const MAX_TOTAL_INFLATED_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum inflated bytes that the streamed reads of SpreadsheetML parts may take together in one
+/// inspection, clean or verification (8 GiB, on top of [`MAX_TOTAL_INFLATED_BYTES`]). A streamed
+/// read holds one XML event at a time, never the whole part, so this bounds time, not memory; each
+/// read is also held to the size its directory entry declares ([`EntryStream`]).
+pub const MAX_STREAMED_INFLATED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 const SIG_LOCAL_HEADER: u32 = 0x0403_4B50;
 const SIG_CENTRAL_HEADER: u32 = 0x0201_4B50;
@@ -749,6 +755,92 @@ pub fn read_entry_bounded<R: Read + Seek>(
     budget.read_bounded(&mut entry, part_cap)
 }
 
+/// An I/O error that carries an [`AppError`], so a reader can say why it stopped (a limit, or an
+/// entry longer or shorter than declared) through code that only passes I/O errors on.
+pub fn fault(error: AppError) -> io::Error {
+    io::Error::other(error)
+}
+
+/// The [`AppError`] an I/O error carries, when [`fault`] made it.
+pub fn app_error_in(error: &io::Error) -> Option<AppError> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<AppError>())
+        .cloned()
+}
+
+/// One entry's inflated content, read as it arrives instead of being collected first. The stream
+/// is held to the size the central directory declares: more bytes, or fewer by its end, fail as
+/// [`AppError::MalformedPackage`]. Every byte is charged to `budget`, which fails as
+/// [`AppError::ArchiveLimitExceeded`] once spent. Both failures travel as [`fault`]s. The `zip`
+/// reader checks the entry's CRC-32 when the stream reaches its end.
+pub struct EntryStream<'b, R> {
+    inner: R,
+    declared: u64,
+    read: u64,
+    budget: &'b mut InflationBudget,
+}
+
+impl<'b, R: Read> EntryStream<'b, R> {
+    pub fn new(inner: R, declared: u64, budget: &'b mut InflationBudget) -> Self {
+        Self {
+            inner,
+            declared,
+            read: 0,
+            budget,
+        }
+    }
+}
+
+impl<R: Read> Read for EntryStream<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(out)?;
+        if n == 0 {
+            if self.read != self.declared {
+                return Err(fault(AppError::MalformedPackage));
+            }
+            return Ok(0);
+        }
+        let n64 = n as u64;
+        self.read = self.read.saturating_add(n64);
+        if self.read > self.declared {
+            return Err(fault(AppError::MalformedPackage));
+        }
+        self.budget.charge(n64).map_err(fault)?;
+        Ok(n)
+    }
+}
+
+/// Opens an entry of an already-validated archive as an [`EntryStream`].
+pub fn open_entry_stream<'a, R: Read + Seek>(
+    archive: &'a mut ZipArchive<R>,
+    validated: &ValidatedContainer,
+    name: &str,
+    budget: &'a mut InflationBudget,
+) -> Result<EntryStream<'a, ZipFile<'a, R>>, AppError> {
+    let meta = validated
+        .find_entry(name)
+        .ok_or(AppError::MalformedPackage)?;
+    let entry = archive
+        .by_name(&meta.name)
+        .map_err(|_| AppError::MalformedPackage)?;
+    Ok(EntryStream::new(entry, meta.uncompressed_size, budget))
+}
+
+/// Entries rewritten while the archive is copied, without ever being held whole in memory: each is
+/// read from the source as it inflates (an [`EntryStream`] charged to `budget`), and `rewrite`
+/// writes its new content straight into the output entry.
+pub struct StreamedRewrites<'a> {
+    /// Exact names of the entries to rewrite.
+    pub names: &'a HashSet<String>,
+    pub budget: &'a mut InflationBudget,
+    pub rewrite: &'a mut RewriteEntry<'a>,
+}
+
+/// Writes the new content of the named entry from its original content.
+pub type RewriteEntry<'a> =
+    dyn FnMut(&str, &mut dyn Read, &mut dyn Write) -> Result<(), AppError> + 'a;
+
 /// Rewrites an OOXML package preserving original entry order (O2):
 /// - Entries in `remove` are omitted.
 /// - Entries in `replace` are written with explicit `1980-01-01 00:00:00` timestamp and no extra fields.
@@ -763,8 +855,12 @@ pub fn read_entry_bounded<R: Read + Seek>(
 ///   decompressed and recompressed instead, and the size the central directory declares for each is
 ///   charged to the budget first; their content (CRC-32 and size) is unchanged and is checked again
 ///   by the verifier.
+/// - Entries named in `streamed` are rewritten as they are copied (see [`StreamedRewrites`]) and
+///   written like replaced entries; whatever the rewrite leaves unread is still read, so the size
+///   the directory declares and the CRC-32 are checked for every one of them.
 /// - New entries in `add` (if any, not already in original) are appended at the end with `1980-01-01`.
 /// - The archive-level comment is never copied.
+#[allow(clippy::too_many_arguments)]
 pub fn write_rebuilt_container<R: Read + Seek, W: Write + Seek>(
     src_reader: R,
     validated: &ValidatedContainer,
@@ -773,6 +869,7 @@ pub fn write_rebuilt_container<R: Read + Seek, W: Write + Seek>(
     replace: &HashMap<String, Vec<u8>>,
     add: &[(String, Vec<u8>)],
     mut normalise: Option<&mut InflationBudget>,
+    mut streamed: Option<StreamedRewrites<'_>>,
 ) -> Result<W, AppError> {
     let mut src = open_validated_archive(src_reader, validated)?;
     let mut dst = ZipWriter::new(dst_writer);
@@ -784,6 +881,26 @@ pub fn write_rebuilt_container<R: Read + Seek, W: Write + Seek>(
     for entry_meta in &validated.entries {
         let lower = entry_meta.name.to_ascii_lowercase();
         if remove.contains(&lower) {
+            continue;
+        }
+        if let Some(streamed) = streamed.as_mut()
+            && streamed.names.contains(&entry_meta.name)
+        {
+            if replace.contains_key(&entry_meta.name) {
+                return Err(AppError::Internal);
+            }
+            let entry = src
+                .by_name(&entry_meta.name)
+                .map_err(|_| AppError::MalformedPackage)?;
+            let mut original =
+                EntryStream::new(entry, entry_meta.uncompressed_size, streamed.budget);
+            let options =
+                office_options.large_file(entry_meta.uncompressed_size >= u64::from(u32::MAX));
+            dst.start_file(&entry_meta.name, options)
+                .map_err(zip_write_err)?;
+            (streamed.rewrite)(&entry_meta.name, &mut original, &mut dst)?;
+            io::copy(&mut original, &mut io::sink())
+                .map_err(|e| app_error_in(&e).unwrap_or(AppError::MalformedPackage))?;
             continue;
         }
         if let Some(new_bytes) = replace.get(&entry_meta.name) {
@@ -1186,6 +1303,7 @@ mod tests {
             &HashMap::new(),
             &[],
             Some(&mut InflationBudget::default_ooxml()),
+            None,
         )
         .unwrap()
         .into_inner();
@@ -1226,6 +1344,7 @@ mod tests {
             &HashMap::new(),
             &[],
             Some(&mut InflationBudget::default_ooxml()),
+            None,
         )
         .unwrap()
         .into_inner();
@@ -1293,6 +1412,7 @@ mod tests {
             &HashMap::new(),
             &[],
             Some(budget),
+            None,
         )?
         .into_inner())
     }

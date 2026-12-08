@@ -13,7 +13,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use metaforge_lib::engines::ooxml::container::{
     InflationBudget, read_entry_bounded, validate_zip_container,
 };
-use metaforge_lib::engines::ooxml::detect::{FindingAction, OoxmlFinding, coverage_matrix_for};
+use metaforge_lib::engines::ooxml::detect::{
+    FindingAction, OoxmlFinding, PrivacySeverity, coverage_matrix_for,
+};
 use metaforge_lib::engines::ooxml::ole2::Ole2Kind;
 use metaforge_lib::engines::ooxml::parts::{OoxmlKind, OoxmlSupport};
 use metaforge_lib::engines::ooxml::presets::{
@@ -370,7 +372,10 @@ fn inspects_real_microsoft_365_fixtures_with_accurate_findings_and_coverage() {
     let w = inspect_ooxml_path(&fixture_path("word_sample.docx")).unwrap();
     assert_eq!(w.kind, OoxmlKind::Docx);
     assert_eq!(w.support, OoxmlSupport::Supported);
-    assert_eq!(w.coverage, coverage_matrix_for(OoxmlKind::Docx));
+    assert_eq!(
+        w.coverage,
+        coverage_matrix_for(OoxmlKind::Docx, &OoxmlSupport::Supported)
+    );
     assert_eq!(
         w.core.as_ref().unwrap().title.as_deref(),
         Some("Quarterly Lab Summary")
@@ -402,7 +407,10 @@ fn inspects_real_microsoft_365_fixtures_with_accurate_findings_and_coverage() {
     // Excel sample
     let x = inspect_ooxml_path(&fixture_path("excel_sample.xlsx")).unwrap();
     assert_eq!(x.kind, OoxmlKind::Xlsx);
-    assert_eq!(x.coverage, coverage_matrix_for(OoxmlKind::Xlsx));
+    assert_eq!(
+        x.coverage,
+        coverage_matrix_for(OoxmlKind::Xlsx, &OoxmlSupport::Supported)
+    );
     let x_ids: Vec<&str> = x.findings.iter().map(|f| f.id).collect();
     assert!(x_ids.contains(&"ooxml_excel_abs_path"));
     assert!(x_ids.contains(&"ooxml_excel_hidden_sheets"));
@@ -426,7 +434,10 @@ fn inspects_real_microsoft_365_fixtures_with_accurate_findings_and_coverage() {
     // PowerPoint sample
     let p = inspect_ooxml_path(&fixture_path("ppt_sample.pptx")).unwrap();
     assert_eq!(p.kind, OoxmlKind::Pptx);
-    assert_eq!(p.coverage, coverage_matrix_for(OoxmlKind::Pptx));
+    assert_eq!(
+        p.coverage,
+        coverage_matrix_for(OoxmlKind::Pptx, &OoxmlSupport::Supported)
+    );
     let p_ids: Vec<&str> = p.findings.iter().map(|f| f.id).collect();
     assert!(p_ids.contains(&"ooxml_comments_or_authors"));
     assert!(p_ids.contains(&"ooxml_thumbnail"));
@@ -2591,6 +2602,59 @@ fn excel_revision_identifiers_go_only_when_asked_and_the_verify_gate_checks_them
 }
 
 #[test]
+fn an_excel_part_that_cannot_be_read_is_reported_and_stops_only_the_identifier_clean_up() {
+    // The sample workbook with one sheet declaring an encoding MetaForge does not read.
+    let orig = read_fixture("excel_sample.xlsx");
+    let (order, parts) = read_all_zip_parts(&orig);
+    let sheet_name = "xl/worksheets/sheet2.xml";
+    let sheet = String::from_utf8(parts[sheet_name].clone()).unwrap();
+    let latin1 = sheet.replacen(r#"encoding="UTF-8""#, r#"encoding="ISO-8859-1""#, 1);
+    assert_ne!(latin1, sheet);
+    let entries: Vec<(&str, &[u8])> = order
+        .iter()
+        .map(|name| {
+            let data = if name == sheet_name {
+                latin1.as_bytes()
+            } else {
+                parts[name].as_slice()
+            };
+            (name.as_str(), data)
+        })
+        .collect();
+    let bytes = build_zip(&entries, DateTime::default());
+
+    // Inspection goes on, says which part it could not check, and still checks the others.
+    let report = inspect_bytes(&bytes);
+    let unread = find_finding(&report, "ooxml_excel_parts_unread").expect("unread part reported");
+    assert_eq!(unread.location, sheet_name);
+    assert_eq!(unread.action, FindingAction::DetectedOnly);
+    let ids = find_finding(&report, "ooxml_excel_revision_ids").expect("identifiers elsewhere");
+    assert!(ids.location.contains("xl/workbook.xml"));
+    assert!(!ids.location.contains(sheet_name));
+
+    // Removing the identifiers stops rather than leave that part unchecked...
+    for request in [
+        OoxmlEditRequest::corporate_clean(false),
+        OoxmlEditRequest::fresh_document(OoxmlKind::Xlsx, SystemTime::now(), false, true).unwrap(),
+    ] {
+        assert!(matches!(
+            rewrite_ooxml_stream(Cursor::new(&bytes), Cursor::new(Vec::new()), &request),
+            Err(AppError::MalformedPackage)
+        ));
+    }
+    // ...while a change that leaves the workbook's own parts alone goes ahead.
+    let title_only = OoxmlEditRequest {
+        title: FieldEdit::Set {
+            value: "Budget".to_owned(),
+        },
+        ..OoxmlEditRequest::default()
+    };
+    let out = rewrite_and_verify(&bytes, &title_only);
+    let (_, out_parts) = read_all_zip_parts(&out);
+    assert_eq!(out_parts[sheet_name], latin1.as_bytes());
+}
+
+#[test]
 fn streamed_zip_with_data_descriptors_is_inspected_cleaned_and_verified() {
     let orig = read_fixture("word_sample.docx");
     let (order, parts) = read_all_zip_parts(&orig);
@@ -2621,5 +2685,189 @@ fn streamed_zip_with_data_descriptors_is_inspected_cleaned_and_verified() {
         let cleaned = inspect_bytes(&out);
         assert_eq!(cleaned.core.as_ref().unwrap().creator, None);
         assert_no_removable_findings(&cleaned);
+    }
+}
+
+/// The sample workbook's parts with some replaced or added, rebuilt with entry times `stamp`.
+fn rebuilt_sample_workbook(changes: &[(&str, &[u8])], stamp: DateTime) -> Vec<u8> {
+    let (mut order, mut parts) = read_all_zip_parts(&read_fixture("excel_sample.xlsx"));
+    for (name, data) in changes {
+        if parts.insert((*name).to_owned(), data.to_vec()).is_none() {
+            order.push((*name).to_owned());
+        }
+    }
+    let entries: Vec<(&str, &[u8])> = order
+        .iter()
+        .map(|name| (name.as_str(), parts[name].as_slice()))
+        .collect();
+    build_zip(&entries, stamp)
+}
+
+#[test]
+fn signed_and_macro_enabled_workbooks_are_reported_without_promising_a_clean_up() {
+    // As it is, the sample workbook has findings a clean-up removes.
+    let supported = inspect_bytes(&read_fixture("excel_sample.xlsx"));
+    assert!(
+        supported
+            .findings
+            .iter()
+            .any(|f| f.action == FindingAction::Removable)
+    );
+    assert!(!supported.coverage.removed.is_empty());
+
+    // Signed, or saved as a macro-enabled workbook, it is only inspected. Entry times other than
+    // 1980 add the archive's findings.
+    let (_, parts) = read_all_zip_parts(&read_fixture("excel_sample.xlsx"));
+    let content_types = String::from_utf8(parts["[Content_Types].xml"].clone()).unwrap();
+    let macro_enabled_types = content_types.replacen(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+        "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+        1,
+    );
+    assert_ne!(macro_enabled_types, content_types);
+    let stamp = DateTime::from_date_and_time(2025, 3, 14, 15, 9, 26).unwrap();
+    let signed = rebuilt_sample_workbook(&[("_xmlsignatures/origin.sigs", b"<sig/>")], stamp);
+    let macro_enabled = rebuilt_sample_workbook(
+        &[("[Content_Types].xml", macro_enabled_types.as_bytes())],
+        stamp,
+    );
+
+    for (bytes, kind) in [
+        (signed, OoxmlKind::Xlsx),
+        (macro_enabled, OoxmlKind::MacroEnabledSheet),
+    ] {
+        let report = inspect_bytes(&bytes);
+        assert_eq!(report.kind, kind);
+        assert!(matches!(report.support, OoxmlSupport::InspectOnly { .. }));
+        // The inspect-only list, whatever the main part: nothing is removed.
+        assert_eq!(report.coverage, coverage_matrix_for(kind, &report.support));
+        assert!(report.coverage.removed.is_empty());
+        assert!(
+            report
+                .coverage
+                .detected_only
+                .iter()
+                .any(|item| item.contains("digitally signed"))
+        );
+        // Everything is still reported...
+        for id in [
+            "ooxml_excel_abs_path",
+            "ooxml_excel_revision_ids",
+            "ooxml_non_1980_zip_times",
+        ] {
+            assert!(find_finding(&report, id).is_some(), "{id} missing");
+        }
+        // ...as reported only, and no explanation offers a clean-up.
+        assert_no_removable_findings(&report);
+        for finding in &report.findings {
+            for promise in [
+                "Corporate Clean",
+                "Normalis",
+                "A clean-up",
+                "will not clean",
+            ] {
+                assert!(
+                    !finding.explanation.contains(promise),
+                    "{}: {}",
+                    finding.id,
+                    finding.explanation
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_shared_workbooks_change_history_is_reported_and_kept() {
+    const NS_MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let (_, parts) = read_all_zip_parts(&read_fixture("excel_sample.xlsx"));
+    let content_types = String::from_utf8(parts["[Content_Types].xml"].clone())
+        .unwrap()
+        .replacen(
+            "</Types>",
+            "<Override PartName=\"/xl/revisions/revisionHeaders.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.revisionHeaders+xml\"/>\
+             <Override PartName=\"/xl/revisions/revisionLog1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.revisionLog+xml\"/>\
+             <Override PartName=\"/xl/revisions/userNames.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.userNames+xml\"/></Types>",
+            1,
+        );
+    let workbook_rels = String::from_utf8(parts["xl/_rels/workbook.xml.rels"].clone())
+        .unwrap()
+        .replacen(
+            "</Relationships>",
+            &format!(
+                "{}{}</Relationships>",
+                rel(
+                    "rIdHistory1",
+                    "revisionHeaders",
+                    "revisions/revisionHeaders.xml"
+                ),
+                rel("rIdHistory2", "usernames", "revisions/userNames.xml")
+            ),
+            1,
+        );
+    let headers = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><headers xmlns="{NS_MAIN}" xmlns:r="{NS_R}" guid="{{00000000-0000-0000-0000-0000000000a2}}" lastGuid="{{00000000-0000-0000-0000-0000000000a2}}" shared="1" diskRevisions="1" revisionId="1" version="2"><header guid="{{00000000-0000-0000-0000-0000000000a2}}" dateTime="2026-01-02T03:04:05" maxSheetId="4" userName="Person A" r:id="rId1"><sheetIdMap count="1"><sheetId val="1"/></sheetIdMap></header></headers>"#
+    );
+    let headers_rels = rels_xml(&rel("rId1", "revisionLog", "revisionLog1.xml"));
+    let log = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><revisions xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><rcc rId="1" sId="1"><oc r="A1" t="n"><v>1</v></oc><nc r="A1" t="n"><v>2</v></nc></rcc></revisions>"#
+    );
+    let users = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><users xmlns="{NS_MAIN}" count="1"><userInfo guid="{{00000000-0000-0000-0000-0000000000a3}}" name="Person A" id="1" dateTime="2026-01-02T03:04:05"/></users>"#
+    );
+    let history: [(&str, &[u8]); 4] = [
+        ("xl/revisions/revisionHeaders.xml", headers.as_bytes()),
+        (
+            "xl/revisions/_rels/revisionHeaders.xml.rels",
+            headers_rels.as_bytes(),
+        ),
+        ("xl/revisions/revisionLog1.xml", log.as_bytes()),
+        ("xl/revisions/userNames.xml", users.as_bytes()),
+    ];
+    let mut changes = vec![
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", workbook_rels.as_bytes()),
+    ];
+    changes.extend(history);
+    let bytes = rebuilt_sample_workbook(&changes, DateTime::default());
+
+    let report = inspect_bytes(&bytes);
+    let found =
+        find_finding(&report, "ooxml_excel_change_history").expect("change history reported");
+    assert_eq!(found.severity, PrivacySeverity::High);
+    assert_eq!(found.action, FindingAction::DetectedOnly);
+    assert_eq!(
+        found.location,
+        "xl/revisions/revisionHeaders.xml, xl/revisions/revisionLog1.xml, xl/revisions/userNames.xml"
+    );
+    // Reported by its own finding, not among the parts MetaForge does not know.
+    assert!(
+        report
+            .unknown_relationship_types
+            .iter()
+            .all(|t| !t.ends_with("/revisionHeaders") && !t.ends_with("/usernames")),
+        "{:?}",
+        report.unknown_relationship_types
+    );
+    assert!(
+        report
+            .coverage
+            .detected_only
+            .iter()
+            .any(|item| item.contains("xl/revisions/"))
+    );
+
+    // Every action keeps it as it is, as the Coverage list says.
+    for request in [
+        OoxmlEditRequest::corporate_clean(false),
+        OoxmlEditRequest::fresh_document(OoxmlKind::Xlsx, SystemTime::now(), true, true).unwrap(),
+    ] {
+        let out = rewrite_and_verify(&bytes, &request);
+        let (_, out_parts) = read_all_zip_parts(&out);
+        for (name, data) in history {
+            assert_eq!(out_parts[name], data, "{name} changed");
+        }
+        assert!(find_finding(&inspect_bytes(&out), "ooxml_excel_change_history").is_some());
     }
 }

@@ -147,7 +147,20 @@ export function MediaInspector({ file, onFileReplaced, onBusyChange, onRisk }: I
               ) : null}
             </div>
             <div hidden={tab !== "timestamps"}>
-              <TimestampsTab file={file} report={inspection.report.timestamps} office={false} busy={busy} dates={dates} />
+              <TimestampsTab
+                file={file}
+                report={inspection.report.timestamps}
+                insideChange={
+                  canEdit
+                    ? "To change these, use Edit fields or Strip metadata on the Overview tab."
+                    : canStrip
+                      ? `To change these, strip the ${video ? "container tags" : "metadata"} on the Overview tab.`
+                      : null
+                }
+                officeChangeable={false}
+                busy={busy}
+                dates={dates}
+              />
             </div>
             <div hidden={tab !== "tags"} className="p-4">
               <TagTable rows={inspection.report.tags} truncated={inspection.report.tagsTruncated} />
