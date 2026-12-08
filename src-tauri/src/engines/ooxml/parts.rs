@@ -190,6 +190,32 @@ pub enum OoxmlSupport {
     InspectOnly { reason: String },
 }
 
+/// The program whose XML a package's main part holds, known by the part's content type: the
+/// documents, templates and macro-enabled files of one program share their XML, signed or not, and
+/// Strict Open XML keeps Transitional's content types. A binary workbook (.xlsb) holds records, not
+/// XML, so it has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OoxmlFamily {
+    Word,
+    Excel,
+    PowerPoint,
+}
+
+/// The family of a package whose main part has this content type.
+pub fn family_of(main_content_type: Option<&str>) -> Option<OoxmlFamily> {
+    let ct = main_content_type?;
+    let is_one_of = |types: &[&str]| types.iter().any(|t| ct.eq_ignore_ascii_case(t));
+    if is_one_of(&[CT_DOCX, CT_DOCM, CT_DOTX, CT_DOTM]) {
+        Some(OoxmlFamily::Word)
+    } else if is_one_of(&[CT_XLSX, CT_XLSM, CT_XLTX, CT_XLTM]) {
+        Some(OoxmlFamily::Excel)
+    } else if is_one_of(&[CT_PPTX, CT_PPTM, CT_POTX, CT_POTM, CT_PPSX, CT_PPSM]) {
+        Some(OoxmlFamily::PowerPoint)
+    } else {
+        None
+    }
+}
+
 pub fn classify_main_part(
     rel_type: &str,
     content_type: Option<&str>,

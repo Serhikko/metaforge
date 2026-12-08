@@ -46,24 +46,25 @@ use detect::{
     coverage_matrix_for,
 };
 use excel_stream::{
-    ExcelPartOptions, ExcelPartPlan, excel_part_has_removable, read_excel_part_facts,
-    rewrite_excel_part,
+    ExcelPartOptions, ExcelPartPlan, ExcelPartQuery, excel_part_has_removable,
+    read_excel_part_facts, rewrite_excel_part,
 };
 use parts::{
-    OoxmlKind, OoxmlSupport, REL_ATTACHED_TEMPLATE_STRICT, REL_ATTACHED_TEMPLATE_TRANSITIONAL,
-    REL_CORE_PROPERTIES, REL_CUSTOM_PROPERTIES_STRICT, REL_CUSTOM_PROPERTIES_TRANSITIONAL,
-    REL_CUSTOM_XML_PROPS_STRICT, REL_CUSTOM_XML_PROPS_TRANSITIONAL, REL_CUSTOM_XML_STRICT,
-    REL_CUSTOM_XML_TRANSITIONAL, REL_DIGITAL_SIGNATURE_ORIGIN, REL_EMBEDDED_PACKAGE_STRICT,
-    REL_EMBEDDED_PACKAGE_TRANSITIONAL, REL_EXTENDED_PROPERTIES_STRICT,
-    REL_EXTENDED_PROPERTIES_TRANSITIONAL, REL_EXTERNAL_LINK_STRICT, REL_EXTERNAL_LINK_TRANSITIONAL,
-    REL_LABEL_INFO, REL_NOTES_SLIDE_STRICT, REL_NOTES_SLIDE_TRANSITIONAL,
-    REL_OFFICE_DOCUMENT_STRICT, REL_OFFICE_DOCUMENT_TRANSITIONAL, REL_OLE_OBJECT_STRICT,
-    REL_OLE_OBJECT_TRANSITIONAL, REL_PIVOT_CACHE_DEF_STRICT, REL_PIVOT_CACHE_DEF_TRANSITIONAL,
-    REL_PRINTER_SETTINGS_STRICT, REL_PRINTER_SETTINGS_TRANSITIONAL, REL_THUMBNAIL, REL_VBA_PROJECT,
-    REL_VML_DRAWING_STRICT, REL_VML_DRAWING_TRANSITIONAL, REL_WORKSHEET_STRICT,
-    REL_WORKSHEET_TRANSITIONAL, classify_main_part, find_part_entry, find_target_entry,
-    is_comment_or_author_rel, is_core_properties_rel, is_excel_change_history_rel, rels_path_for,
-    resolve_target, resolve_target_raw,
+    OoxmlFamily, OoxmlKind, OoxmlSupport, REL_ATTACHED_TEMPLATE_STRICT,
+    REL_ATTACHED_TEMPLATE_TRANSITIONAL, REL_CORE_PROPERTIES, REL_CUSTOM_PROPERTIES_STRICT,
+    REL_CUSTOM_PROPERTIES_TRANSITIONAL, REL_CUSTOM_XML_PROPS_STRICT,
+    REL_CUSTOM_XML_PROPS_TRANSITIONAL, REL_CUSTOM_XML_STRICT, REL_CUSTOM_XML_TRANSITIONAL,
+    REL_DIGITAL_SIGNATURE_ORIGIN, REL_EMBEDDED_PACKAGE_STRICT, REL_EMBEDDED_PACKAGE_TRANSITIONAL,
+    REL_EXTENDED_PROPERTIES_STRICT, REL_EXTENDED_PROPERTIES_TRANSITIONAL, REL_EXTERNAL_LINK_STRICT,
+    REL_EXTERNAL_LINK_TRANSITIONAL, REL_LABEL_INFO, REL_NOTES_SLIDE_STRICT,
+    REL_NOTES_SLIDE_TRANSITIONAL, REL_OFFICE_DOCUMENT_STRICT, REL_OFFICE_DOCUMENT_TRANSITIONAL,
+    REL_OLE_OBJECT_STRICT, REL_OLE_OBJECT_TRANSITIONAL, REL_PIVOT_CACHE_DEF_STRICT,
+    REL_PIVOT_CACHE_DEF_TRANSITIONAL, REL_PRINTER_SETTINGS_STRICT,
+    REL_PRINTER_SETTINGS_TRANSITIONAL, REL_THUMBNAIL, REL_VBA_PROJECT, REL_VML_DRAWING_STRICT,
+    REL_VML_DRAWING_TRANSITIONAL, REL_WORKSHEET_STRICT, REL_WORKSHEET_TRANSITIONAL,
+    classify_main_part, family_of, find_part_entry, find_target_entry, is_comment_or_author_rel,
+    is_core_properties_rel, is_excel_change_history_rel, rels_path_for, resolve_target,
+    resolve_target_raw,
 };
 use presets::{FieldEdit, OfficeSaveRequest, OoxmlEditRequest};
 use props::{AppProperties, ContentTypes, CoreProperties, CustomProperties, Relationships};
@@ -160,6 +161,9 @@ pub struct OoxmlInspectReport {
 #[derive(Clone, Debug)]
 struct DiscoveredGraph {
     kind: OoxmlKind,
+    /// Whose XML the package holds; also known for templates, Strict and signed packages, so that
+    /// a file MetaForge only inspects is scanned as its program's documents are.
+    family: Option<OoxmlFamily>,
     support: OoxmlSupport,
     main_part: String,
     core_part: Option<String>,
@@ -170,7 +174,8 @@ struct DiscoveredGraph {
     /// settings, numbering, glossary...), main part first.
     word_xml_parts: Vec<String>,
     /// Every reachable SpreadsheetML XML part (workbook, sheets, tables, notes, pivot tables,
-    /// connections, slicers...), main part first.
+    /// connections, slicers...), main part first, and every sheet, whatever content type it claims:
+    /// inspection, the clean-up and its check read the same parts.
     excel_xml_parts: Vec<String>,
     excel_sheets: Vec<String>,
     ppt_notes_slides: Vec<String>,
@@ -308,7 +313,11 @@ pub fn inspect_ooxml_reader<R: Read + Seek>(
         tracked_changes: package.tracked_changes,
         findings: package.findings,
         unknown_relationship_types: package.graph.unknown_rel_types,
-        coverage: coverage_matrix_for(package.graph.kind, &package.graph.support),
+        coverage: coverage_matrix_for(
+            package.graph.kind,
+            package.graph.family,
+            &package.graph.support,
+        ),
     })
 }
 
@@ -355,7 +364,13 @@ fn read_package<R: Read + Seek>(reader: &mut R) -> Result<Package, AppError> {
     let mut findings = Vec::new();
     let mut tracked_changes = TrackedChangesSummary::default();
 
-    collect_property_findings(&core, &app, &custom, &mut findings);
+    collect_property_findings(
+        &core,
+        &app,
+        &custom,
+        matches!(graph.support, OoxmlSupport::Supported),
+        &mut findings,
+    );
     collect_graph_and_story_findings(
         &mut archive,
         &validated,
@@ -415,6 +430,13 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
             None,
         )?;
         return Ok((out_w, OoxmlVerifyInvariants::unchanged(crc_map)));
+    }
+
+    // A shared workbook's change history (Excel's legacy Track Changes) stops a clean-up before
+    // anything is read: MetaForge does not change it, and Excel deletes it when change tracking is
+    // turned off.
+    if !graph.excel_change_history_parts.is_empty() && request.conflicts_with_change_history() {
+        return Err(AppError::ExcelChangeHistoryPresent);
     }
 
     let is_docx = graph.kind == OoxmlKind::Docx;
@@ -601,12 +623,7 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
     // Removing files nothing refers to leaves the kept parts, and so their tracked changes, alone:
     // on its own it does not make the request a clean that tracked changes would contradict, so
     // Fresh Document (which removes them since 2026-12-07) blocks only with its rsid option.
-    let is_privacy_clean = request.remove_comments_and_authors
-        || request.remove_rsids_and_doc_ids
-        || request.remove_custom_properties
-        || request.remove_thumbnail
-        || request.remove_sharepoint_custom_xml;
-    if is_docx && is_privacy_clean && !request.anonymise_tracked_changes_override {
+    if is_docx && request.is_privacy_clean() && !request.anonymise_tracked_changes_override {
         let mut tracked_count = 0usize;
         let mut deleted_text_count = 0usize;
         for part in &kept_word_parts {
@@ -1174,25 +1191,30 @@ fn verify_staged_reader<R: Read + Seek>(
         {
             continue;
         }
-        let part_stream = open_entry_stream(&mut archive, &validated, part, &mut stream_budget)?;
-        let facts = read_excel_part_facts(part_stream, rewritten)?;
-        if (invariants.expect_no_excel_revision_ids && facts.revision_ids > 0)
-            || (check_abs_path && facts.abs_paths > 0)
-            || removed_ids.is_some_and(|ids| !facts.relationship_refs.is_disjoint(ids))
-        {
-            return Err(AppError::VerificationFailed);
-        }
-        if touched_sheet {
-            let sheet_rels = graph
+        // The ids of the sheet's relationships as written (none when it has no relationships left).
+        let sheet_rel_ids: Option<HashSet<String>> = touched_sheet.then(|| {
+            graph
                 .rels_files
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case(&rels_name))
-                .map(|(_, rels)| rels);
-            for id in &facts.legacy_drawing_ids {
-                if !sheet_rels.is_some_and(|r| r.items.iter().any(|rel| rel.id == *id)) {
-                    return Err(AppError::VerificationFailed);
-                }
-            }
+                .map(|(_, rels)| rels.items.iter().map(|rel| rel.id.clone()).collect())
+                .unwrap_or_default()
+        });
+        let part_stream = open_entry_stream(&mut archive, &validated, part, &mut stream_budget)?;
+        let facts = read_excel_part_facts(
+            part_stream,
+            ExcelPartQuery {
+                check_namespaces: rewritten,
+                refs: removed_ids,
+                legacy_drawing_ids: sheet_rel_ids.as_ref(),
+            },
+        )?;
+        if (invariants.expect_no_excel_revision_ids && facts.revision_ids > 0)
+            || (check_abs_path && facts.abs_paths > 0)
+            || facts.refs_found > 0
+            || facts.unknown_legacy_drawings > 0
+        {
+            return Err(AppError::VerificationFailed);
         }
     }
 
@@ -1602,9 +1624,10 @@ fn discover_graph<R: Read + Seek>(
     let (main_rel_type, main_part) = main_rel.ok_or(AppError::MalformedPackage)?;
     let main_ct = content_types.content_type_for(&main_part);
     let (kind, support) = classify_main_part(&main_rel_type, main_ct, is_digitally_signed);
+    let family = family_of(main_ct);
 
     let mut word_xml_parts = Vec::new();
-    if kind == OoxmlKind::Docx || kind == OoxmlKind::MacroEnabledDoc {
+    if family == Some(OoxmlFamily::Word) {
         word_xml_parts.push(main_part.clone());
         for part in &reachable_in_order {
             if !part.eq_ignore_ascii_case(&main_part)
@@ -1615,13 +1638,21 @@ fn discover_graph<R: Read + Seek>(
         }
     }
     let mut excel_xml_parts = Vec::new();
-    if kind == OoxmlKind::Xlsx || kind == OoxmlKind::MacroEnabledSheet {
+    if family == Some(OoxmlFamily::Excel) {
         excel_xml_parts.push(main_part.clone());
         for part in &reachable_in_order {
             if !part.eq_ignore_ascii_case(&main_part)
                 && is_spreadsheet_xml_content_type(content_types.content_type_for(part))
             {
                 excel_xml_parts.push(part.clone());
+            }
+        }
+        for sheet in &excel_sheets {
+            if !excel_xml_parts
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(sheet))
+            {
+                excel_xml_parts.push(sheet.clone());
             }
         }
     }
@@ -1680,6 +1711,7 @@ fn discover_graph<R: Read + Seek>(
 
     Ok(DiscoveredGraph {
         kind,
+        family,
         support,
         main_part,
         core_part,
@@ -1787,10 +1819,12 @@ fn inspect_custom_xml_item<R: Read + Seek>(
     })
 }
 
+/// `changeable`: MetaForge can change the file (see [`explained`]).
 fn collect_property_findings(
     core: &Option<CoreProperties>,
     app: &Option<AppProperties>,
     custom: &Option<CustomProperties>,
+    changeable: bool,
     findings: &mut Vec<OoxmlFinding>,
 ) {
     if let Some(c) = core {
@@ -1888,13 +1922,11 @@ fn collect_property_findings(
                 },
                 location: "docProps/custom.xml".to_owned(),
                 title: format!("{other_count} custom document property(ies)"),
-                explanation: if has_labels {
-                    "Custom properties can hold internal workflow IDs, client codes, or reviewer notes. They are kept because the same part holds a sensitivity label, which MetaForge does not remove."
-                        .to_owned()
-                } else {
-                    "Custom properties can hold internal workflow IDs, client codes, or reviewer notes."
-                        .to_owned()
-                },
+                explanation: explained(
+                    "Custom properties can hold internal workflow IDs, client codes, or reviewer notes.",
+                    "They are kept because the same part holds a sensitivity label, which MetaForge does not remove.",
+                    changeable && has_labels,
+                ),
             });
         }
     }
@@ -1955,8 +1987,9 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
         }
     }
 
-    // Word part scans (body, headers, footers, notes, comments, styles, settings, glossary...)
-    if graph.kind == OoxmlKind::Docx || graph.kind == OoxmlKind::MacroEnabledDoc {
+    // Word part scans (body, headers, footers, notes, comments, styles, settings, glossary...), for
+    // every Word file: templates, Strict and signed ones too.
+    if graph.family == Some(OoxmlFamily::Word) {
         let mut id_parts = Vec::new();
         let mut field_parts = Vec::new();
         let mut all_fields: HashSet<String> = HashSet::new();
@@ -2022,8 +2055,8 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
         }
     }
 
-    // Excel workbook scan
-    if graph.kind == OoxmlKind::Xlsx || graph.kind == OoxmlKind::MacroEnabledSheet {
+    // Excel workbook scan, for every workbook made of XML: templates, Strict and signed ones too.
+    if graph.family == Some(OoxmlFamily::Excel) {
         let wb_bytes = read_entry_bounded(archive, &graph.main_part, budget, MAX_XML_PART_BYTES)?;
         let sig = scan_excel_workbook(&wb_bytes)?;
         if sig.abs_path.is_some() {
@@ -2095,7 +2128,7 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
         }
     }
 
-    // A shared workbook's change history (legacy Track Changes), which every action keeps.
+    // A shared workbook's change history (legacy Track Changes), which stops a clean-up.
     if !graph.excel_change_history_parts.is_empty() {
         let mut parts = graph.excel_change_history_parts.clone();
         parts.sort();
@@ -2106,8 +2139,11 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
             action: FindingAction::DetectedOnly,
             location: parts.join(", "),
             title: "Shared-workbook change history present (legacy Track Changes)".to_owned(),
-            explanation: "Excel's legacy Track Changes keeps a log of the workbook's changes: who made each one, when, and what the cells held before. MetaForge keeps this log. Excel deletes it when change tracking for the shared workbook is turned off."
-                .to_owned(),
+            explanation: explained(
+                "Excel's legacy Track Changes keeps a log of the workbook's changes: who made each one, when, and what the cells held before. Excel deletes it when change tracking for the workbook is turned off.",
+                "MetaForge does not change this log, so Corporate Clean, Fresh Document and the clean-ups of Edit properties stop until it is gone.",
+                changeable,
+            ),
         });
     }
 
@@ -2143,8 +2179,11 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
                     action: FindingAction::Removable,
                     location: item.item_part.clone(),
                     title: "SharePoint / document-management customXml metadata".to_owned(),
-                    explanation: "Stores SharePoint or server content-type metadata; safe to remove without affecting citations."
-                        .to_owned(),
+                    explanation: explained(
+                        "Stores SharePoint or server content-type metadata.",
+                        "A clean-up can remove it without affecting citations.",
+                        changeable,
+                    ),
                 });
             }
             CustomXmlClass::Bibliography => {

@@ -53,6 +53,8 @@ export function OfficeOverview({ report }: { report: OfficeReport }) {
   const app = report.app;
   const custom = report.custom?.properties ?? [];
   const findings = [...report.findings].sort((a, b) => ["high", "medium", "low"].indexOf(a.severity) - ["high", "medium", "low"].indexOf(b.severity));
+  const supported = report.support.mode === "supported";
+  const changeHistory = report.findings.some((finding) => finding.id === "ooxml_excel_change_history");
   return (
     <div className="space-y-5">
       <div className="space-y-1">
@@ -72,6 +74,13 @@ export function OfficeOverview({ report }: { report: OfficeReport }) {
           {report.trackedChanges.deletedTextCount > 0 ? `, ${report.trackedChanges.deletedTextCount} with deleted text that is still in the file` : ""}.
           Each names its author and date. Accept or reject them in Word
           {report.support.mode === "supported" ? <>, or let a clean-up keep them with &quot;Author&quot; as their author</> : null}.
+        </p>
+      ) : null}
+
+      {changeHistory ? (
+        <p className="rounded-md border border-warning/30 bg-warning/10 p-2 text-sm">
+          {"This workbook keeps a change history from Excel's legacy Track Changes: who changed each cell, when, and what it held before. Turning off change tracking in Excel deletes it"}
+          {supported ? "; until then, Corporate Clean, Fresh Document and the clean-ups of Edit properties stop" : ""}.
         </p>
       ) : null}
 
@@ -154,7 +163,9 @@ export function OfficeOverview({ report }: { report: OfficeReport }) {
         <section className="space-y-1">
           <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">Parts MetaForge does not know</h3>
           <p className="text-sm text-muted-foreground">
-            The file links parts of kinds MetaForge does not recognise. It keeps them unchanged and does not examine them.
+            The file links parts of kinds MetaForge does not recognise. It keeps them: one that holds Word or Excel content is{" "}
+            {supported ? "examined and cleaned" : "examined"} like the file&apos;s other parts of that kind, and any other is not
+            examined{supported ? " and stays unchanged" : ""}.
           </p>
           <ul className="selectable list-disc pl-5 text-xs break-all text-muted-foreground">
             {report.unknownRelationshipTypes.map((type) => (

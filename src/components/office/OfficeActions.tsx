@@ -187,6 +187,11 @@ function CustomForm({ report, busy, onEdit }: CustomFormProps) {
         {toggle("removeSharepointCustomXml", "SharePoint and document-management data")}
         {toggle("removeUnreferencedParts", "Files inside the document that nothing in it uses")}
         {toggle("normaliseZipTimestamps1980", "Store archive dates as Office does (1980-01-01, without extra fields)")}
+        {keepsChangeHistory(report) ? (
+          <p className="text-xs text-muted-foreground">
+            {"This workbook's change history (legacy Track Changes) stops each of these but the last two: turn off change tracking in Excel first, which deletes it."}
+          </p>
+        ) : null}
       </fieldset>
     </div>
   );
@@ -199,6 +204,11 @@ interface OfficeActionsProps {
   onRequest: (request: OfficeSaveRequest | null, title: string, problem: string | null) => void;
 }
 
+/** True for a workbook that keeps a change history from Excel's legacy Track Changes, which stops a clean-up. */
+function keepsChangeHistory(report: OfficeReport): boolean {
+  return report.findings.some((finding) => finding.id === "ooxml_excel_change_history");
+}
+
 /** Corporate Clean, Fresh Document (PLAN §5.1, O14) and a custom edit of an Office file. */
 export function OfficeActions({ report, busy, onRequest }: OfficeActionsProps) {
   const [preset, setPreset] = useState<Preset>("corporateClean");
@@ -207,6 +217,7 @@ export function OfficeActions({ report, busy, onRequest }: OfficeActionsProps) {
   const [custom, setCustom] = useState<{ edit: OfficeEdit | null; problem: string | null }>({ edit: null, problem: null });
   const word = report.kind === "docx";
   const excel = report.kind === "xlsx";
+  const changeHistory = keepsChangeHistory(report);
   const customEdit = useCallback(
     (edit: OfficeEdit | null, problem: string | null) => setCustom((was) => (was.edit === edit && was.problem === problem ? was : { edit, problem })),
     [],
@@ -243,6 +254,9 @@ export function OfficeActions({ report, busy, onRequest }: OfficeActionsProps) {
           nothing uses; and stores the archive as Office does. The created and modified dates stay, and so do the name and version
           of the program that saved it.
           {word ? " Tracked changes stop the clean-up, unless you choose to keep them anonymised." : ""}
+          {changeHistory
+            ? " This workbook's change history (legacy Track Changes) stops the clean-up: turn off change tracking in Excel first, which deletes it."
+            : ""}
         </p>
       ) : null}
       {preset === "freshDocument" ? (
@@ -251,6 +265,9 @@ export function OfficeActions({ report, busy, onRequest }: OfficeActionsProps) {
             Makes the file look newly made: created and modified become now, the revision number and editing time are reset, the
             last-printed date is removed, files nothing uses are removed and the archive is stored as Office does. Comments and
             content stay.
+            {changeHistory
+              ? " This workbook's change history (legacy Track Changes) stops it: turn off change tracking in Excel first, which deletes it."
+              : ""}
           </p>
           <label className="flex items-start gap-2">
             <input type="checkbox" className="mt-1" checked={clearAuthors} disabled={busy} onChange={(event) => setClearAuthors(event.target.checked)} />

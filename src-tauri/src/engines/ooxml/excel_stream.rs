@@ -37,6 +37,10 @@ const EXCEL_NS_BASE: &str = "http://schemas.microsoft.com/office/spreadsheetml/"
 const MAX_EVENT_BYTES: u64 = MAX_XML_PART_BYTES;
 /// Largest `mc:AlternateContent` wrapper held back while it is not yet known whether it stays.
 const MAX_HELD_BYTES: u64 = MAX_XML_PART_BYTES;
+/// Most bytes of start tags open at once. The XML reader keeps the name and the namespace
+/// declarations of every open element until its end tag; a part Excel writes keeps a few kilobytes
+/// open, and this keeps a crafted part from making it hold gigabytes.
+const MAX_OPEN_TAG_BYTES: usize = 16 * 1024 * 1024;
 /// Bytes read from the entry at a time.
 const CHUNK: usize = 64 * 1024;
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
@@ -87,17 +91,32 @@ impl ExcelPartPlan {
     }
 }
 
-/// What a full read of one SpreadsheetML part found.
+/// What a full read of one SpreadsheetML part found. It holds counts only, so reading a part of any
+/// size keeps memory to one event.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExcelPartFacts {
     /// `xr:revisionPtr` elements and `uid` attributes in Excel's revision namespaces.
     pub revision_ids: usize,
     /// `x15ac:absPath` elements.
     pub abs_paths: usize,
-    /// The `r:id` of every `<legacyDrawing>`.
-    pub legacy_drawing_ids: Vec<String>,
-    /// Every relationship-id attribute value (`r:id`, `r:embed`, `r:link`...).
-    pub relationship_refs: HashSet<String>,
+    /// Relationship-id attributes (`r:id`, `r:embed`, `r:link`...) whose value is one of
+    /// [`ExcelPartQuery::refs`].
+    pub refs_found: usize,
+    /// `<legacyDrawing>` elements whose `r:id` is not one of [`ExcelPartQuery::legacy_drawing_ids`].
+    pub unknown_legacy_drawings: usize,
+}
+
+/// What a full read looks for besides what [`ExcelPartFacts`] always counts.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExcelPartQuery<'q> {
+    /// Every element and attribute prefix must be declared, as for every part a rewrite wrote (an
+    /// undeclared prefix makes .NET, and therefore Office tooling, refuse the part).
+    pub check_namespaces: bool,
+    /// Relationship ids to look for (ones a rewrite removed from the part's relationships).
+    pub refs: Option<&'q HashSet<String>>,
+    /// The ids a `<legacyDrawing>` may point at (those of the sheet's relationships); `None` skips
+    /// the check.
+    pub legacy_drawing_ids: Option<&'q HashSet<String>>,
 }
 
 /// True as soon as the part holds something `plan` removes. Reading stops there, so for a part
@@ -115,15 +134,13 @@ pub fn excel_part_has_removable<'a, R: Read + 'a>(
     Ok(found)
 }
 
-/// Reads the whole part and reports what it holds. With `check_namespaces`, every element and
-/// attribute prefix must also be declared, as for every part a rewrite wrote (an undeclared prefix
-/// makes .NET, and therefore Office tooling, refuse the part).
+/// Reads the whole part and reports what it holds, as `query` asks.
 pub fn read_excel_part_facts<'a, R: Read + 'a>(
     src: R,
-    check_namespaces: bool,
+    query: ExcelPartQuery<'_>,
 ) -> Result<ExcelPartFacts, AppError> {
     let mut facts = ExcelPartFacts::default();
-    scan_part(src, check_namespaces, |reader, e, ns| {
+    scan_part(src, query.check_namespaces, |reader, e, ns| {
         let local_name = e.local_name();
         let local = local_name.as_ref();
         if is_excel_revision_ptr(ns, local) {
@@ -132,7 +149,9 @@ pub fn read_excel_part_facts<'a, R: Read + 'a>(
         if matches_ns(ns, NS_X15AC) && local == "absPath" {
             facts.abs_paths += 1;
         }
-        let is_legacy_drawing = is_spreadsheet_ns(ns) && local == "legacyDrawing";
+        let known_drawing_ids = query
+            .legacy_drawing_ids
+            .filter(|_| is_spreadsheet_ns(ns) && local == "legacyDrawing");
         for attr in e.attributes() {
             let attr = attr.map_err(|_| AppError::MalformedPackage)?;
             let (attr_ns, attr_local) = reader.resolver().resolve_attribute(attr.key);
@@ -141,15 +160,21 @@ pub fn read_excel_part_facts<'a, R: Read + 'a>(
             {
                 facts.revision_ids += 1;
             }
-            if matches_ns(&attr_ns, NS_R_TRANSITIONAL) || matches_ns(&attr_ns, NS_R_STRICT) {
+            let wanted = query.refs.is_some() || known_drawing_ids.is_some();
+            if wanted
+                && (matches_ns(&attr_ns, NS_R_TRANSITIONAL) || matches_ns(&attr_ns, NS_R_STRICT))
+            {
                 let value = attr
                     .normalized_value(XmlVersion::Explicit1_0)
-                    .map_err(|_| AppError::MalformedPackage)?
-                    .into_owned();
-                if is_legacy_drawing && attr_local.as_ref() == "id" {
-                    facts.legacy_drawing_ids.push(value.clone());
+                    .map_err(|_| AppError::MalformedPackage)?;
+                if query.refs.is_some_and(|refs| refs.contains(value.as_ref())) {
+                    facts.refs_found += 1;
                 }
-                facts.relationship_refs.insert(value);
+                if attr_local.as_ref() == "id"
+                    && known_drawing_ids.is_some_and(|ids| !ids.contains(value.as_ref()))
+                {
+                    facts.unknown_legacy_drawings += 1;
+                }
             }
         }
         Ok(true)
@@ -388,10 +413,13 @@ fn scan_part<'a, R: Read + 'a>(
     }
 }
 
-/// The checks [`validate_and_decode_xml`] makes on a whole part, made one event at a time.
+/// The checks [`validate_and_decode_xml`] makes on a whole part, made one event at a time, and a
+/// cap on what the reader keeps for the elements still open ([`MAX_OPEN_TAG_BYTES`]).
 #[derive(Default)]
 struct Guard {
-    depth: usize,
+    /// The size of each open start tag, innermost last.
+    open: Vec<usize>,
+    open_bytes: usize,
 }
 
 impl Guard {
@@ -406,14 +434,22 @@ impl Guard {
                 }
             }
             Event::DocType(_) => return Err(AppError::MalformedPackage),
-            Event::Start(_) => {
-                self.depth += 1;
-                if self.depth > MAX_XML_DEPTH {
+            Event::Start(e) => {
+                if self.open.len() >= MAX_XML_DEPTH {
                     return Err(AppError::MalformedPackage);
                 }
+                self.open_bytes += e.len();
+                if self.open_bytes > MAX_OPEN_TAG_BYTES {
+                    return Err(AppError::ArchiveLimitExceeded);
+                }
+                self.open.push(e.len());
             }
-            Event::End(_) => self.depth = self.depth.saturating_sub(1),
-            Event::Eof if self.depth != 0 => return Err(AppError::MalformedPackage),
+            Event::End(_) => {
+                if let Some(len) = self.open.pop() {
+                    self.open_bytes -= len;
+                }
+            }
+            Event::Eof if !self.open.is_empty() => return Err(AppError::MalformedPackage),
             _ => {}
         }
         Ok(())
@@ -690,8 +726,14 @@ mod tests {
         }
     }
 
+    const CHECK_NAMESPACES: ExcelPartQuery<'static> = ExcelPartQuery {
+        check_namespaces: true,
+        refs: None,
+        legacy_drawing_ids: None,
+    };
+
     fn facts(part: &[u8]) -> ExcelPartFacts {
-        read_excel_part_facts(part, true).unwrap()
+        read_excel_part_facts(part, CHECK_NAMESPACES).unwrap()
     }
 
     fn plan(opts: ExcelPartOptions) -> ExcelPartPlan {
@@ -865,10 +907,22 @@ mod tests {
     #[test]
     fn sheet_legacy_drawing_is_removed_by_relationship_id_in_the_same_pass() {
         let sheet = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision" xr:uid="{7}"><sheetData/><hyperlinks><hyperlink ref="A1" r:id="rId1" xr:uid="{8}"/></hyperlinks><legacyDrawing r:id="rId2"/></worksheet>"#;
-        let before = facts(sheet);
-        assert_eq!(before.legacy_drawing_ids, vec!["rId2".to_owned()]);
-        assert!(before.relationship_refs.contains("rId1"));
+        // As the check after a clean-up sees the sheet: its relationships now hold only rId3, and
+        // rId1 and rId9 were removed from them.
+        let kept_ids = HashSet::from(["rId3".to_owned()]);
+        let removed_ids = HashSet::from(["rId1".to_owned(), "rId9".to_owned()]);
+        let query = ExcelPartQuery {
+            check_namespaces: true,
+            refs: Some(&removed_ids),
+            legacy_drawing_ids: Some(&kept_ids),
+        };
+        let before = read_excel_part_facts(&sheet[..], query).unwrap();
+        assert_eq!(before.refs_found, 1, "the hyperlink's rId1");
+        assert_eq!(before.unknown_legacy_drawings, 1, "the notes' rId2");
         assert_eq!(before.revision_ids, 2);
+        // Without a query nothing is looked up.
+        assert_eq!(facts(sheet).refs_found, 0);
+        assert_eq!(facts(sheet).unknown_legacy_drawings, 0);
 
         let only_drawing = ExcelPartPlan {
             opts: ExcelPartOptions::default(),
@@ -890,9 +944,10 @@ mod tests {
             legacy_drawing_rids: HashSet::from(["rId2".to_owned()]),
         };
         let out = rewrite(sheet, &both).unwrap();
-        let after = facts(out.as_bytes());
+        let after = read_excel_part_facts(out.as_bytes(), query).unwrap();
         assert_eq!(after.revision_ids, 0);
-        assert!(after.legacy_drawing_ids.is_empty());
+        assert_eq!(after.unknown_legacy_drawings, 0);
+        assert_eq!(after.refs_found, 1);
         assert!(out.ends_with(r#"<hyperlink ref="A1" r:id="rId1"/></hyperlinks></worksheet>"#));
     }
 
@@ -915,7 +970,7 @@ mod tests {
         for part in &refused {
             let shown = String::from_utf8_lossy(part);
             assert_eq!(
-                read_excel_part_facts(part.as_slice(), false),
+                read_excel_part_facts(part.as_slice(), ExcelPartQuery::default()),
                 Err(AppError::MalformedPackage),
                 "{shown}"
             );
@@ -935,7 +990,7 @@ mod tests {
             deep.push_str("</a>");
         }
         assert_eq!(
-            read_excel_part_facts(deep.as_bytes(), false),
+            read_excel_part_facts(deep.as_bytes(), ExcelPartQuery::default()),
             Err(AppError::MalformedPackage)
         );
 
@@ -946,10 +1001,48 @@ mod tests {
         assert!(out.starts_with("<?xml"));
         assert!(!out.contains("uid"));
         let undeclared = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:y/></worksheet>"#;
-        assert!(read_excel_part_facts(&undeclared[..], false).is_ok());
+        assert!(read_excel_part_facts(&undeclared[..], ExcelPartQuery::default()).is_ok());
         assert_eq!(
-            read_excel_part_facts(&undeclared[..], true),
+            read_excel_part_facts(&undeclared[..], CHECK_NAMESPACES),
             Err(AppError::MalformedPackage)
+        );
+    }
+
+    #[test]
+    fn open_start_tags_are_capped_and_closed_ones_are_not_kept() {
+        // Seventeen nested elements, each declaring a namespace a mebibyte long: the reader would
+        // keep every declaration until the end tags, so reads and rewrites refuse the part.
+        let long = "x".repeat(1 << 20);
+        let mut nested = String::new();
+        for i in 0..17 {
+            nested.push_str(&format!(r#"<a xmlns:p{i}="urn:{long}">"#));
+        }
+        nested.push_str(&"</a>".repeat(17));
+        assert_eq!(
+            read_excel_part_facts(nested.as_bytes(), ExcelPartQuery::default()),
+            Err(AppError::ArchiveLimitExceeded)
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            rewrite_excel_part(nested.as_bytes(), &mut out, &ExcelPartPlan::revision_ids()),
+            Err(AppError::ArchiveLimitExceeded)
+        );
+
+        // The same tags one after another are open one at a time.
+        let mut siblings = String::from("<root>");
+        for i in 0..17 {
+            siblings.push_str(&format!(r#"<a xmlns:p{i}="urn:{long}"></a>"#));
+        }
+        siblings.push_str("</root>");
+        assert!(read_excel_part_facts(siblings.as_bytes(), ExcelPartQuery::default()).is_ok());
+        let mut out = Vec::new();
+        assert!(
+            rewrite_excel_part(
+                siblings.as_bytes(),
+                &mut out,
+                &ExcelPartPlan::revision_ids()
+            )
+            .is_ok()
         );
     }
 
@@ -1040,7 +1133,7 @@ mod tests {
             &mut budget,
         );
         assert_eq!(
-            read_excel_part_facts(stream, false),
+            read_excel_part_facts(stream, ExcelPartQuery::default()),
             Err(AppError::ArchiveLimitExceeded)
         );
     }

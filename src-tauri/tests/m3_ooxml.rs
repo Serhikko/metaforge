@@ -17,7 +17,7 @@ use metaforge_lib::engines::ooxml::detect::{
     FindingAction, OoxmlFinding, PrivacySeverity, coverage_matrix_for,
 };
 use metaforge_lib::engines::ooxml::ole2::Ole2Kind;
-use metaforge_lib::engines::ooxml::parts::{OoxmlKind, OoxmlSupport};
+use metaforge_lib::engines::ooxml::parts::{OoxmlFamily, OoxmlKind, OoxmlSupport};
 use metaforge_lib::engines::ooxml::presets::{
     FieldEdit, OfficeEdit, OfficeSaveRequest, OoxmlEditRequest,
 };
@@ -264,7 +264,7 @@ fn routes_inspect_only_ooxml_variants_and_refuses_writes() {
   <Relationship Id="rId1" Type="{rel_type}" Target="word/document.xml"/>
 </Relationships>"#
         );
-        let doc_xml = br#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#;
+        let doc_xml = br#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p w:rsidR="00A1B2C3"/></w:body></w:document>"#;
         let mut entries: Vec<(&str, &[u8])> = vec![
             ("[Content_Types].xml", ct_xml.as_bytes()),
             ("_rels/.rels", rels_xml.as_bytes()),
@@ -294,6 +294,21 @@ fn routes_inspect_only_ooxml_variants_and_refuses_writes() {
         )
         .unwrap_err();
         assert!(matches!(err, AppError::UnsupportedFormat(_)));
+
+        // Macro-enabled, Strict, template or signed: it is scanned as a Word document is, and the
+        // list says what Word's own list leaves unexamined.
+        let report = inspect_bytes(&zip_bytes);
+        let ids = find_finding(&report, "ooxml_rsids_and_doc_ids")
+            .unwrap_or_else(|| panic!("{expected_kind:?}: session ids not reported"));
+        assert_eq!(ids.action, FindingAction::DetectedOnly);
+        assert!(
+            report
+                .coverage
+                .not_examined
+                .iter()
+                .any(|item| item.starts_with("Identifiers of paragraphs")),
+            "{expected_kind:?}"
+        );
     }
 }
 
@@ -374,7 +389,11 @@ fn inspects_real_microsoft_365_fixtures_with_accurate_findings_and_coverage() {
     assert_eq!(w.support, OoxmlSupport::Supported);
     assert_eq!(
         w.coverage,
-        coverage_matrix_for(OoxmlKind::Docx, &OoxmlSupport::Supported)
+        coverage_matrix_for(
+            OoxmlKind::Docx,
+            Some(OoxmlFamily::Word),
+            &OoxmlSupport::Supported
+        )
     );
     assert_eq!(
         w.core.as_ref().unwrap().title.as_deref(),
@@ -409,7 +428,11 @@ fn inspects_real_microsoft_365_fixtures_with_accurate_findings_and_coverage() {
     assert_eq!(x.kind, OoxmlKind::Xlsx);
     assert_eq!(
         x.coverage,
-        coverage_matrix_for(OoxmlKind::Xlsx, &OoxmlSupport::Supported)
+        coverage_matrix_for(
+            OoxmlKind::Xlsx,
+            Some(OoxmlFamily::Excel),
+            &OoxmlSupport::Supported
+        )
     );
     let x_ids: Vec<&str> = x.findings.iter().map(|f| f.id).collect();
     assert!(x_ids.contains(&"ooxml_excel_abs_path"));
@@ -436,7 +459,11 @@ fn inspects_real_microsoft_365_fixtures_with_accurate_findings_and_coverage() {
     assert_eq!(p.kind, OoxmlKind::Pptx);
     assert_eq!(
         p.coverage,
-        coverage_matrix_for(OoxmlKind::Pptx, &OoxmlSupport::Supported)
+        coverage_matrix_for(
+            OoxmlKind::Pptx,
+            Some(OoxmlFamily::PowerPoint),
+            &OoxmlSupport::Supported
+        )
     );
     let p_ids: Vec<&str> = p.findings.iter().map(|f| f.id).collect();
     assert!(p_ids.contains(&"ooxml_comments_or_authors"));
@@ -2598,6 +2625,47 @@ fn excel_revision_identifiers_go_only_when_asked_and_the_verify_gate_checks_them
         Err(AppError::VerificationFailed)
     ));
 
+    // Sheet 1's notes went, with relationships of the sheet. A reference left to one of them is
+    // refused, and so is a <legacyDrawing> pointing at no relationship the sheet still has.
+    let ids_in = |rels: &[u8]| -> Vec<String> {
+        String::from_utf8_lossy(rels)
+            .split(" Id=\"")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap().to_owned())
+            .collect()
+    };
+    let before_ids = ids_in(&read_all_zip_parts(&orig).1["xl/worksheets/_rels/sheet1.xml.rels"]);
+    let after_ids = parts
+        .get("xl/worksheets/_rels/sheet1.xml.rels")
+        .map(|rels| ids_in(rels))
+        .unwrap_or_default();
+    let removed = before_ids
+        .iter()
+        .find(|id| !after_ids.contains(id))
+        .expect("a relationship of sheet 1 was removed");
+    let sheet1 = String::from_utf8(parts["xl/worksheets/sheet1.xml"].clone()).unwrap();
+    assert!(!sheet1.contains("legacyDrawing"));
+    let with_ref = sheet1.replacen(
+        "</worksheet>",
+        &format!(r#"<drawing r:id="{removed}"/></worksheet>"#),
+        1,
+    );
+    assert!(matches!(
+        repack_and_verify("removed-ref", Some(("xl/worksheets/sheet1.xml", with_ref))),
+        Err(AppError::VerificationFailed)
+    ));
+    let unknown_id = "rIdNowhere";
+    assert!(!before_ids.iter().any(|id| id == unknown_id));
+    let with_drawing = sheet1.replacen(
+        "</worksheet>",
+        &format!(r#"<legacyDrawing r:id="{unknown_id}"/></worksheet>"#),
+        1,
+    );
+    assert!(matches!(
+        repack_and_verify("dangling", Some(("xl/worksheets/sheet1.xml", with_drawing))),
+        Err(AppError::VerificationFailed)
+    ));
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2718,19 +2786,60 @@ fn signed_and_macro_enabled_workbooks_are_reported_without_promising_a_clean_up(
     // Signed, or saved as a macro-enabled workbook, it is only inspected. Entry times other than
     // 1980 add the archive's findings.
     let (_, parts) = read_all_zip_parts(&read_fixture("excel_sample.xlsx"));
-    let content_types = String::from_utf8(parts["[Content_Types].xml"].clone()).unwrap();
+    // Both also carry a sensitivity label and SharePoint data, whose findings offer no clean-up
+    // either.
+    let content_types = String::from_utf8(parts["[Content_Types].xml"].clone())
+        .unwrap()
+        .replacen(
+            "</Types>",
+            r#"<Override PartName="/customXml/itemProps1.xml" ContentType="application/vnd.openxmlformats-officedocument.customXmlProperties+xml"/></Types>"#,
+            1,
+        );
     let macro_enabled_types = content_types.replacen(
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
         "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
         1,
     );
     assert_ne!(macro_enabled_types, content_types);
+    let workbook_rels = String::from_utf8(parts["xl/_rels/workbook.xml.rels"].clone())
+        .unwrap()
+        .replacen(
+            "</Relationships>",
+            &format!(
+                "{}</Relationships>",
+                rel("rIdData1", "customXml", "../customXml/item1.xml")
+            ),
+            1,
+        );
+    let extra: [(&str, &[u8]); 5] = [
+        ("xl/_rels/workbook.xml.rels", workbook_rels.as_bytes()),
+        (
+            "docProps/custom.xml",
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="MSIP_Label_00000000-0000-0000-0000-000000000000_Enabled"><vt:lpwstr>true</vt:lpwstr></property><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="ClientCode"><vt:lpwstr>NW-2026-01</vt:lpwstr></property></Properties>"#,
+        ),
+        (
+            "customXml/item1.xml",
+            br#"<?xml version="1.0"?><p:properties xmlns:p="http://schemas.microsoft.com/office/2006/metadata/properties"><documentManagement/></p:properties>"#,
+        ),
+        (
+            "customXml/_rels/item1.xml.rels",
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps" Target="itemProps1.xml"/></Relationships>"#,
+        ),
+        (
+            "customXml/itemProps1.xml",
+            br#"<?xml version="1.0"?><ds:datastoreItem xmlns:ds="http://schemas.openxmlformats.org/officeDocument/2006/customXml" ds:itemID="{00000000-0000-0000-0000-0000000000c1}"/>"#,
+        ),
+    ];
     let stamp = DateTime::from_date_and_time(2025, 3, 14, 15, 9, 26).unwrap();
-    let signed = rebuilt_sample_workbook(&[("_xmlsignatures/origin.sigs", b"<sig/>")], stamp);
-    let macro_enabled = rebuilt_sample_workbook(
-        &[("[Content_Types].xml", macro_enabled_types.as_bytes())],
-        stamp,
-    );
+    let mut signed_changes = vec![
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("_xmlsignatures/origin.sigs", &b"<sig/>"[..]),
+    ];
+    signed_changes.extend(extra);
+    let signed = rebuilt_sample_workbook(&signed_changes, stamp);
+    let mut macro_changes = vec![("[Content_Types].xml", macro_enabled_types.as_bytes())];
+    macro_changes.extend(extra);
+    let macro_enabled = rebuilt_sample_workbook(&macro_changes, stamp);
 
     for (bytes, kind) in [
         (signed, OoxmlKind::Xlsx),
@@ -2739,21 +2848,49 @@ fn signed_and_macro_enabled_workbooks_are_reported_without_promising_a_clean_up(
         let report = inspect_bytes(&bytes);
         assert_eq!(report.kind, kind);
         assert!(matches!(report.support, OoxmlSupport::InspectOnly { .. }));
-        // The inspect-only list, whatever the main part: nothing is removed.
-        assert_eq!(report.coverage, coverage_matrix_for(kind, &report.support));
+        // The inspect-only list, whatever the main part: nothing is removed, and what Excel's
+        // own list reports only or leaves unexamined is there too, without a clean-up's terms.
+        assert_eq!(
+            report.coverage,
+            coverage_matrix_for(kind, Some(OoxmlFamily::Excel), &report.support)
+        );
         assert!(report.coverage.removed.is_empty());
+        let coverage = &report.coverage;
         assert!(
-            report
-                .coverage
+            coverage
                 .detected_only
                 .iter()
                 .any(|item| item.contains("digitally signed"))
         );
+        assert!(
+            coverage
+                .detected_only
+                .iter()
+                .any(|item| item.starts_with("Hidden and veryHidden worksheets"))
+        );
+        assert!(
+            coverage
+                .not_examined
+                .iter()
+                .any(|item| item.starts_with("Visible cell values"))
+        );
+        for item in coverage.detected_only.iter().chain(&coverage.not_examined) {
+            for promise in [
+                "Corporate Clean",
+                "clean-up",
+                "blocks clean",
+                "stay with it",
+            ] {
+                assert!(!item.contains(promise), "{item}");
+            }
+        }
         // Everything is still reported...
         for id in [
             "ooxml_excel_abs_path",
             "ooxml_excel_revision_ids",
             "ooxml_non_1980_zip_times",
+            "ooxml_sharepoint_custom_xml",
+            "ooxml_custom_properties",
         ] {
             assert!(find_finding(&report, id).is_some(), "{id} missing");
         }
@@ -2765,6 +2902,8 @@ fn signed_and_macro_enabled_workbooks_are_reported_without_promising_a_clean_up(
                 "Normalis",
                 "A clean-up",
                 "will not clean",
+                "kept because",
+                "safe to remove",
             ] {
                 assert!(
                     !finding.explanation.contains(promise),
@@ -2778,7 +2917,7 @@ fn signed_and_macro_enabled_workbooks_are_reported_without_promising_a_clean_up(
 }
 
 #[test]
-fn a_shared_workbooks_change_history_is_reported_and_kept() {
+fn a_shared_workbooks_change_history_is_reported_and_stops_a_clean_up() {
     const NS_MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     const NS_R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     let (_, parts) = read_all_zip_parts(&read_fixture("excel_sample.xlsx"));
@@ -2858,16 +2997,125 @@ fn a_shared_workbooks_change_history_is_reported_and_kept() {
             .any(|item| item.contains("xl/revisions/"))
     );
 
-    // Every action keeps it as it is, as the Coverage list says.
-    for request in [
+    assert!(
+        found
+            .explanation
+            .contains("Corporate Clean, Fresh Document")
+    );
+
+    // Corporate Clean and Fresh Document, whatever their options, and every clean-up of Edit
+    // properties stop before anything is written (decided by the project owner on 2026-12-08).
+    let now = SystemTime::now();
+    let mut refused = vec![
         OoxmlEditRequest::corporate_clean(false),
-        OoxmlEditRequest::fresh_document(OoxmlKind::Xlsx, SystemTime::now(), true, true).unwrap(),
-    ] {
-        let out = rewrite_and_verify(&bytes, &request);
+        OoxmlEditRequest::corporate_clean(true),
+    ];
+    for clear_authors in [false, true] {
+        for remove_ids in [false, true] {
+            refused.push(
+                OoxmlEditRequest::fresh_document(OoxmlKind::Xlsx, now, clear_authors, remove_ids)
+                    .unwrap(),
+            );
+        }
+    }
+    for removal in 0..6 {
+        let mut request = OoxmlEditRequest::default();
+        match removal {
+            0 => request.remove_comments_and_authors = true,
+            1 => request.remove_custom_properties = true,
+            2 => request.remove_thumbnail = true,
+            3 => request.remove_rsids_and_doc_ids = true,
+            4 => request.remove_excel_abs_path = true,
+            _ => request.remove_sharepoint_custom_xml = true,
+        }
+        refused.push(request);
+    }
+    for request in &refused {
+        let err = rewrite_ooxml_stream(Cursor::new(&bytes), Cursor::new(Vec::new()), request)
+            .unwrap_err();
+        assert_eq!(err, AppError::ExcelChangeHistoryPresent, "{request:?}");
+    }
+
+    // Changing a property, storing the archive as Office does or removing files nothing refers
+    // to is not a clean-up the history contradicts: it goes ahead and keeps the history as it is.
+    let allowed = [
+        OoxmlEditRequest {
+            title: FieldEdit::Set {
+                value: "Q3".to_owned(),
+            },
+            creator: FieldEdit::Clear,
+            ..OoxmlEditRequest::default()
+        },
+        OoxmlEditRequest {
+            normalise_zip_timestamps_1980: true,
+            remove_unreferenced_parts: true,
+            ..OoxmlEditRequest::default()
+        },
+    ];
+    for request in &allowed {
+        let out = rewrite_and_verify(&bytes, request);
         let (_, out_parts) = read_all_zip_parts(&out);
         for (name, data) in history {
             assert_eq!(out_parts[name], data, "{name} changed");
         }
         assert!(find_finding(&inspect_bytes(&out), "ooxml_excel_change_history").is_some());
     }
+
+    // Signed, the workbook is only inspected: the finding names no action.
+    let mut signed_changes = changes.clone();
+    signed_changes.push(("_xmlsignatures/origin.sigs", &b"<sig/>"[..]));
+    let signed = inspect_bytes(&rebuilt_sample_workbook(
+        &signed_changes,
+        DateTime::default(),
+    ));
+    let kept = find_finding(&signed, "ooxml_excel_change_history").unwrap();
+    assert!(
+        !kept.explanation.contains("Corporate Clean"),
+        "{}",
+        kept.explanation
+    );
+    assert!(
+        signed
+            .coverage
+            .detected_only
+            .iter()
+            .any(|item| item.contains("xl/revisions/") && !item.contains("Corporate Clean"))
+    );
+}
+
+#[test]
+fn a_sheet_is_inspected_cleaned_and_checked_whatever_content_type_it_claims() {
+    // Sheet 2 claims a plain XML content type. It is still a sheet of the workbook, so inspection,
+    // the clean-up and the check of its result all read it.
+    let (_, parts) = read_all_zip_parts(&read_fixture("excel_sample.xlsx"));
+    let sheet2 = String::from_utf8(parts["xl/worksheets/sheet2.xml"].clone()).unwrap();
+    assert!(
+        sheet2.contains("xr:uid"),
+        "the fixture's sheet 2 has an identifier"
+    );
+    let content_types = String::from_utf8(parts["[Content_Types].xml"].clone()).unwrap();
+    let plain = content_types.replacen(
+        r#"PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml""#,
+        r#"PartName="/xl/worksheets/sheet2.xml" ContentType="application/xml""#,
+        1,
+    );
+    assert_ne!(plain, content_types);
+    let bytes = rebuilt_sample_workbook(
+        &[("[Content_Types].xml", plain.as_bytes())],
+        DateTime::default(),
+    );
+
+    let report = inspect_bytes(&bytes);
+    let ids = find_finding(&report, "ooxml_excel_revision_ids").unwrap();
+    assert!(
+        ids.location.contains("xl/worksheets/sheet2.xml"),
+        "{}",
+        ids.location
+    );
+
+    let out = rewrite_and_verify(&bytes, &OoxmlEditRequest::corporate_clean(false));
+    let (_, out_parts) = read_all_zip_parts(&out);
+    let cleaned = String::from_utf8(out_parts["xl/worksheets/sheet2.xml"].clone()).unwrap();
+    assert!(!cleaned.contains("xr:uid"));
+    assert!(find_finding(&inspect_bytes(&out), "ooxml_excel_revision_ids").is_none());
 }

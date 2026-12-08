@@ -1034,6 +1034,35 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    #[test]
+    fn an_entry_stream_is_held_to_its_declared_size_and_charges_every_byte() {
+        let read_all = |data: &[u8], declared: u64, budget: &mut InflationBudget| {
+            let mut out = Vec::new();
+            EntryStream::new(data, declared, budget)
+                .read_to_end(&mut out)
+                .map(|_| out)
+                .map_err(|e| app_error_in(&e))
+        };
+        let mut budget = InflationBudget::new(100);
+        assert_eq!(read_all(b"abcdef", 6, &mut budget), Ok(b"abcdef".to_vec()));
+        // More bytes than declared, or fewer by the end: the entry is not what the archive says.
+        assert_eq!(
+            read_all(b"abcdef", 5, &mut budget),
+            Err(Some(AppError::MalformedPackage))
+        );
+        assert_eq!(
+            read_all(b"abcdef", 7, &mut budget),
+            Err(Some(AppError::MalformedPackage))
+        );
+        // Every byte is charged: 6 + 6 of the 100 are spent, and a smaller budget runs out.
+        assert_eq!(budget.remaining(), 88);
+        let mut small = InflationBudget::new(4);
+        assert_eq!(
+            read_all(b"abcdef", 6, &mut small),
+            Err(Some(AppError::ArchiveLimitExceeded))
+        );
+    }
+
     fn make_minimal_zip(entries: &[(&str, &[u8])], stamp: DateTime) -> Vec<u8> {
         let mut cursor = Cursor::new(Vec::new());
         {

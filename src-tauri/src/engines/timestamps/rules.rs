@@ -341,7 +341,7 @@ pub fn analyze_timestamps(
             id: "archive_non_1980_timestamps",
             severity: FindingSeverity::Notable,
             title: "Archive entries carry processing timestamps".to_owned(),
-            explanation: "Microsoft Office writes 1980-01-01 into every ZIP entry. Non-1980 dates inside this archive can reveal when another tool processed or re-zipped the file. You can normalise them to 1980-01-01.".to_owned(),
+            explanation: "Microsoft Office writes 1980-01-01 into every ZIP entry. Non-1980 dates inside this archive can reveal when another tool processed or re-zipped the file.".to_owned(),
         });
     }
 
@@ -617,6 +617,13 @@ mod tests {
                 "internal_modified_later_than_os",
             ]
         );
+        // The finding is shown for files MetaForge only inspects too, so it offers no change; the
+        // Timestamps tab says which actions store the dates as Office does, for files it can change.
+        let archive_finding = findings
+            .iter()
+            .find(|f| f.id == "archive_non_1980_timestamps")
+            .unwrap();
+        assert!(!archive_finding.explanation.contains("normalise"));
 
         // QuickTime timestamps must stay out of naive cross-layer mismatch rules (E9).
         let qt = vec![internal_entry(

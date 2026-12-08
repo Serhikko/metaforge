@@ -110,3 +110,37 @@ describe("an Office file MetaForge only inspects", () => {
     expect(changeable).toContain("Corporate Clean and Fresh Document store the entries as Office does");
   });
 });
+
+describe("a shared workbook's change history", () => {
+  const withHistory = (support: OfficeSupport): OfficeReport => ({
+    ...report("xlsx", support),
+    trackedChanges: { revisionCount: 0, deletedTextCount: 0, parts: [] },
+    findings: [
+      { id: "ooxml_excel_change_history", severity: "high", action: "detectedOnly", location: "xl/revisions/revisionHeaders.xml", title: "History", explanation: "Reported." },
+    ],
+    unknownRelationshipTypes: ["urn:example:unknown"],
+  });
+
+  it("is said to stop Corporate Clean, only for a workbook that keeps one", () => {
+    const words = text(renderToStaticMarkup(<OfficeActions report={withHistory(supported)} busy={false} onRequest={ignore} />));
+    expect(words).toContain("This workbook's change history (legacy Track Changes) stops the clean-up: turn off change tracking in Excel first");
+    const without = text(renderToStaticMarkup(<OfficeActions report={report("xlsx", supported)} busy={false} onRequest={ignore} />));
+    expect(without).not.toContain("change history");
+  });
+
+  it("is explained on the Overview, naming the clean-ups it stops only when the file can be changed", () => {
+    const changeable = text(renderToStaticMarkup(<OfficeOverview report={withHistory(supported)} />));
+    expect(changeable).toContain("Turning off change tracking in Excel deletes it; until then, Corporate Clean, Fresh Document and the clean-ups of Edit properties stop.");
+    const shown = text(renderToStaticMarkup(<OfficeOverview report={withHistory(inspectOnly)} />));
+    expect(shown).toContain("Turning off change tracking in Excel deletes it.");
+    expect(shown).not.toContain("Corporate Clean");
+  });
+
+  it("comes with parts MetaForge does not know, which are cleaned only when the file can be changed", () => {
+    const changeable = text(renderToStaticMarkup(<OfficeOverview report={withHistory(supported)} />));
+    expect(changeable).toContain("one that holds Word or Excel content is examined and cleaned like the file's other parts of that kind, and any other is not examined and stays unchanged.");
+    const shown = text(renderToStaticMarkup(<OfficeOverview report={withHistory(inspectOnly)} />));
+    expect(shown).toContain("one that holds Word or Excel content is examined like the file's other parts of that kind, and any other is not examined.");
+    expect(shown).not.toContain("cleaned");
+  });
+});

@@ -63,6 +63,31 @@ impl OoxmlEditRequest {
         *self == Self::default()
     }
 
+    /// True for a privacy clean-up of the parts the file keeps: removing comments and authors,
+    /// identifiers, custom properties, the thumbnail or SharePoint data. Word's tracked changes
+    /// contradict such a request, so they stop it unless their authors are anonymised (O10).
+    /// Removing files nothing refers to is not one: it leaves the kept parts alone.
+    pub fn is_privacy_clean(&self) -> bool {
+        self.remove_comments_and_authors
+            || self.remove_rsids_and_doc_ids
+            || self.remove_custom_properties
+            || self.remove_thumbnail
+            || self.remove_sharepoint_custom_xml
+    }
+
+    /// True when a shared workbook's change history (Excel's legacy Track Changes) stops the
+    /// request. The history records who changed each cell, when, and what it held before, and
+    /// MetaForge does not change it, so it contradicts a privacy clean-up (removing the folder path
+    /// included) and a request that starts the revision number and editing time again, as Corporate
+    /// Clean and Fresh Document do (decided by the project owner on 2026-12-08). Changing a property
+    /// is not stopped, as tracked changes do not stop it in Word.
+    pub fn conflicts_with_change_history(&self) -> bool {
+        self.is_privacy_clean()
+            || self.remove_excel_abs_path
+            || !matches!(self.revision, FieldEdit::Leave)
+            || !matches!(self.total_time, FieldEdit::Leave)
+    }
+
     /// **Corporate Clean** preset (PLAN.md §5.1 `O14`):
     /// - Clears `dc:creator`, `cp:lastModifiedBy`, `Company`, `Manager`, `Template`,
     ///   `HyperlinkBase`, `cp:lastPrinted`.
@@ -73,7 +98,8 @@ impl OoxmlEditRequest {
     ///   `people.xml`/`authors.xml`, `custom.xml` (unless sensitivity labels are present),
     ///   thumbnails, `rsids`, `docIds`, `absPath`, SharePoint `customXml`, and files the
     ///   document does not use.
-    /// - Blocks if Word tracked changes exist unless `allow_tracked_changes_override` is explicitly true.
+    /// - Blocks if Word tracked changes exist unless `allow_tracked_changes_override` is explicitly true,
+    ///   and always on a shared workbook's change history ([`Self::conflicts_with_change_history`]).
     pub fn corporate_clean(allow_tracked_changes_override: bool) -> Self {
         Self {
             creator: FieldEdit::Clear,
@@ -107,6 +133,7 @@ impl OoxmlEditRequest {
     ///   optionally removes `rsids`/`docIds` if `remove_rsids_and_doc_ids` is true.
     /// - Removes files the document does not use, as Corporate Clean does (decided by the project
     ///   owner on 2026-12-07: Office never shows them, but they can hold old pictures or data).
+    /// - Blocks on a shared workbook's change history ([`Self::conflicts_with_change_history`]).
     pub fn fresh_document(
         kind: OoxmlKind,
         now: SystemTime,

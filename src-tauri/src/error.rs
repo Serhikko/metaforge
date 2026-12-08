@@ -99,6 +99,10 @@ pub enum AppError {
         count: usize,
         deleted_text_count: usize,
     },
+    #[error(
+        "This workbook keeps a change history from Excel's legacy Track Changes: who changed each cell, when, and what it held before. MetaForge does not change this history, so it does not clean the workbook while the history is there. Turn off change tracking for the workbook in Excel first (Excel then deletes the history), and try again."
+    )]
+    ExcelChangeHistoryPresent,
     #[error("{0}")]
     InvalidProperty(String),
     #[error(
@@ -197,6 +201,7 @@ impl AppError {
             Self::PolyglotFile => "polyglot_file",
             Self::UnsupportedFormat(_) => "unsupported_format",
             Self::TrackedChangesPresent { .. } => "tracked_changes_present",
+            Self::ExcelChangeHistoryPresent => "excel_change_history_present",
             Self::InvalidProperty(_) => "invalid_property",
             Self::PdfEncrypted => "pdf_encrypted",
             Self::PdfDamaged => "pdf_damaged",
