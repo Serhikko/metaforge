@@ -120,7 +120,7 @@ function CustomForm({ report, busy, onEdit }: CustomFormProps) {
       created,
       modified,
       ...removals,
-      removeRsidsAndDocIds: word && removals.removeRsidsAndDocIds,
+      removeRsidsAndDocIds: (word || excel) && removals.removeRsidsAndDocIds,
       removeExcelAbsPath: excel && removals.removeExcelAbsPath,
       anonymiseTrackedChanges: false,
     };
@@ -183,6 +183,7 @@ function CustomForm({ report, busy, onEdit }: CustomFormProps) {
         {toggle("removeThumbnail", "The thumbnail picture of the first page")}
         {word ? toggle("removeRsidsAndDocIds", "Revision session and document identifiers, which can link versions of a document") : null}
         {excel ? toggle("removeExcelAbsPath", "The folder the workbook was last saved in") : null}
+        {excel ? toggle("removeRsidsAndDocIds", "The workbook's document, sheet and window identifiers, which can link a copy to its original") : null}
         {toggle("removeSharepointCustomXml", "SharePoint and document-management data")}
         {toggle("removeUnreferencedParts", "Files inside the document that nothing in it uses")}
         {toggle("normaliseZipTimestamps1980", "Store archive dates as Office does (1980-01-01, without extra fields)")}
@@ -205,6 +206,7 @@ export function OfficeActions({ report, busy, onRequest }: OfficeActionsProps) {
   const [removeRsids, setRemoveRsids] = useState(true);
   const [custom, setCustom] = useState<{ edit: OfficeEdit | null; problem: string | null }>({ edit: null, problem: null });
   const word = report.kind === "docx";
+  const excel = report.kind === "xlsx";
   const customEdit = useCallback(
     (edit: OfficeEdit | null, problem: string | null) => setCustom((was) => (was.edit === edit && was.problem === problem ? was : { edit, problem })),
     [],
@@ -212,10 +214,11 @@ export function OfficeActions({ report, busy, onRequest }: OfficeActionsProps) {
 
   useEffect(() => {
     if (preset === "corporateClean") onRequest({ preset, anonymiseTrackedChanges: false }, "Corporate Clean", null);
-    else if (preset === "freshDocument") onRequest({ preset, clearAuthors, removeRsidsAndDocIds: word && removeRsids, anonymiseTrackedChanges: false }, "Fresh Document", null);
+    else if (preset === "freshDocument")
+      onRequest({ preset, clearAuthors, removeRsidsAndDocIds: (word || excel) && removeRsids, anonymiseTrackedChanges: false }, "Fresh Document", null);
     else
       onRequest(custom.edit ? { preset, edit: custom.edit } : null, "Edit properties", custom.problem ?? (custom.edit ? null : "Change a property or tick a clean-up to review an edit."));
-  }, [preset, clearAuthors, removeRsids, word, custom, onRequest]);
+  }, [preset, clearAuthors, removeRsids, word, excel, custom, onRequest]);
 
   return (
     <div className="space-y-3">
@@ -235,9 +238,9 @@ export function OfficeActions({ report, busy, onRequest }: OfficeActionsProps) {
           For sharing outside your organisation. Removes the author, the last person to save it, company, manager, template,
           hyperlink base and last-printed date; resets the revision number and editing time; removes comments with their
           authors, custom properties (sensitivity labels are kept), the thumbnail, {word ? "revision session identifiers, " : ""}
-          {report.kind === "xlsx" ? "the folder it was last saved in, " : ""}SharePoint data and files nothing uses; and stores
-          the archive as Office does. The created and modified dates stay. Tracked changes stop the clean-up, unless you choose
-          to keep them anonymised.
+          {excel ? "the folder it was last saved in, its document, sheet and window identifiers, " : ""}SharePoint data and files
+          nothing uses; and stores the archive as Office does. The created and modified dates stay, and so do the name and version
+          of the program that saved it. Tracked changes stop the clean-up, unless you choose to keep them anonymised.
         </p>
       ) : null}
       {preset === "freshDocument" ? (
@@ -251,10 +254,14 @@ export function OfficeActions({ report, busy, onRequest }: OfficeActionsProps) {
             <input type="checkbox" className="mt-1" checked={clearAuthors} disabled={busy} onChange={(event) => setClearAuthors(event.target.checked)} />
             <span>Also remove the author and the last person to save it.</span>
           </label>
-          {word ? (
+          {word || excel ? (
             <label className="flex items-start gap-2">
               <input type="checkbox" className="mt-1" checked={removeRsids} disabled={busy} onChange={(event) => setRemoveRsids(event.target.checked)} />
-              <span>Also remove revision session identifiers, which can link this document to its earlier versions.</span>
+              <span>
+                {word
+                  ? "Also remove revision session identifiers, which can link this document to its earlier versions."
+                  : "Also remove the document, sheet and window identifiers, which can link this workbook to its earlier versions."}
+              </span>
             </label>
           ) : null}
         </div>

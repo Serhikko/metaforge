@@ -57,7 +57,7 @@ pub fn coverage_matrix_for(kind: OoxmlKind) -> OoxmlCoverageMatrix {
             format: kind,
             removed: vec![
                 "Core properties (docProps/core.xml: creator, lastModifiedBy, title, subject, keywords, description, revision, dates, lastPrinted)",
-                "Extended properties (docProps/app.xml: Company, Manager, Template, TotalTime, Application, AppVersion, HyperlinkBase)",
+                "Extended properties (docProps/app.xml: Company, Manager, Template, TotalTime, HyperlinkBase); the program's name and version (Application, AppVersion) stay",
                 "Custom properties (docProps/custom.xml — blocked from auto-removal when MSIP_Label_* sensitivity labels are present)",
                 "Embedded thumbnail (docProps/thumbnail.*)",
                 "Word comments (comments, commentsExtended, commentsIds, commentsExtensible), people.xml (including presenceInfo), comment anchors anywhere in the document (including text boxes), and pictures used only by comments",
@@ -82,15 +82,17 @@ pub fn coverage_matrix_for(kind: OoxmlKind) -> OoxmlCoverageMatrix {
                 "Visible document body text, headers, footers, watermarks, or hidden-font styling",
                 "Cropped regions inside embedded images",
                 "Binary internals of embedded OLE objects or printerSettings blobs",
+                "Identifiers of paragraphs (w14:paraId, w14:textId) and of drawings (a16:creationId), which a copy shares with its original",
             ],
         },
         OoxmlKind::Xlsx => OoxmlCoverageMatrix {
             format: kind,
             removed: vec![
-                "Core properties (docProps/core.xml) and Extended properties (docProps/app.xml)",
+                "Core properties (docProps/core.xml) and Extended properties (docProps/app.xml); the program's name and version (Application, AppVersion, and fileVersion in xl/workbook.xml) stay",
                 "Custom properties (docProps/custom.xml — preserved when MSIP_Label_* sensitivity labels are present)",
                 "Embedded thumbnail (docProps/thumbnail.*)",
                 "Workbook last-saved folder path (x15ac:absPath in xl/workbook.xml)",
+                "Document, sheet and window identifiers that a copy keeps from its original (xr:revisionPtr with its documentId in xl/workbook.xml; xr:uid, xr2:uid, xr3:uid and the like in every SpreadsheetML part)",
                 "Legacy notes (comments*.xml, Note shapes in vmlDrawing*.vml keeping form controls, <legacyDrawing>, relationships, overrides, and pictures used only by removed drawings)",
                 "Threaded comments (xl/threadedComments/* and xl/persons/*)",
                 "SharePoint and document-management customXml parts",
@@ -108,12 +110,13 @@ pub fn coverage_matrix_for(kind: OoxmlKind) -> OoxmlCoverageMatrix {
             not_examined: vec![
                 "Visible cell values, formulas, defined names, or hidden rows/columns",
                 "Data cached inside PivotTables or chart source caches",
+                "Identifiers of shapes and charts in drawings (a16:creationId), which a copy shares with its original",
             ],
         },
         OoxmlKind::Pptx => OoxmlCoverageMatrix {
             format: kind,
             removed: vec![
-                "Core properties (docProps/core.xml) and Extended properties (docProps/app.xml)",
+                "Core properties (docProps/core.xml) and Extended properties (docProps/app.xml); the program's name and version (Application, AppVersion) stay",
                 "Custom properties (docProps/custom.xml — preserved when MSIP_Label_* sensitivity labels are present)",
                 "Embedded slide thumbnail (docProps/thumbnail.*)",
                 "Modern and legacy slide comments (ppt/comments/*, ppt/authors.xml, ppt/commentAuthors.xml) with relationships and overrides",
@@ -130,6 +133,7 @@ pub fn coverage_matrix_for(kind: OoxmlKind) -> OoxmlCoverageMatrix {
             not_examined: vec![
                 "Visible slide text, off-slide objects, or cropped image areas",
                 "Revision tracking blobs inside binary extensions",
+                "Identifiers of slides, layouts and masters (p14:creationId) and of shapes (a16:creationId), which a copy shares with its original",
             ],
         },
         other => OoxmlCoverageMatrix {

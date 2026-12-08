@@ -62,11 +62,12 @@ use parts::{
 use presets::{FieldEdit, OfficeSaveRequest, OoxmlEditRequest};
 use props::{AppProperties, ContentTypes, CoreProperties, CustomProperties, Relationships};
 use story::{
-    CustomXmlClass, TransformOutcome, VmlStripOutcome, WordPartOptions, classify_custom_xml,
-    excel_sheet_legacy_drawing_ids, part_relationship_references, ppt_notes_slide_has_text,
-    scan_excel_workbook, scan_word_part, scan_word_people_presence, strip_excel_vml_notes,
-    transform_excel_sheet_remove_legacy_drawing, transform_excel_workbook,
-    transform_ppt_slide_remove_comment_rels, transform_word_part,
+    CustomXmlClass, ExcelPartOptions, TransformOutcome, VmlStripOutcome, WordPartOptions,
+    classify_custom_xml, excel_revision_id_count, excel_sheet_legacy_drawing_ids,
+    part_relationship_references, ppt_notes_slide_has_text, scan_excel_workbook, scan_word_part,
+    scan_word_people_presence, strip_excel_vml_notes, transform_excel_part,
+    transform_excel_sheet_remove_legacy_drawing, transform_ppt_slide_remove_comment_rels,
+    transform_word_part,
 };
 use xml_guard::validate_xml_namespaces;
 
@@ -164,6 +165,9 @@ struct DiscoveredGraph {
     /// Every reachable WordprocessingML XML part (body, headers, footers, notes, comments, styles,
     /// settings, numbering, glossary...), main part first.
     word_xml_parts: Vec<String>,
+    /// Every reachable SpreadsheetML XML part (workbook, sheets, tables, notes, pivot tables,
+    /// connections, slicers...), main part first.
+    excel_xml_parts: Vec<String>,
     excel_sheets: Vec<String>,
     ppt_notes_slides: Vec<String>,
     comment_and_author_parts: Vec<String>,
@@ -219,6 +223,9 @@ pub struct OoxmlVerifyInvariants {
     pub word_postconditions: WordPartOptions,
     /// When true, the workbook must no longer record `x15ac:absPath`.
     pub expect_no_abs_path: bool,
+    /// When true, no SpreadsheetML part may still hold Excel's revision identifiers
+    /// (`xr:revisionPtr`, `xr*:uid`).
+    pub expect_no_excel_revision_ids: bool,
     /// Core properties the output must carry, when the rewrite wrote `docProps/core.xml`.
     pub expected_core: Option<CoreProperties>,
     /// Extended properties the output must carry, when the rewrite wrote `docProps/app.xml`.
@@ -239,6 +246,7 @@ impl OoxmlVerifyInvariants {
             rewritten_parts: Vec::new(),
             word_postconditions: WordPartOptions::default(),
             expect_no_abs_path: false,
+            expect_no_excel_revision_ids: false,
             expected_core: None,
             expected_app: None,
             removed_rel_ids: HashMap::new(),
@@ -609,22 +617,34 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         }
     }
 
-    // 11. Excel workbook.xml (`x15ac:absPath`) + sheet `<legacyDrawing>` cleanup
+    // 11. Excel: the workbook's `x15ac:absPath`, Excel's revision identifiers (`xr:revisionPtr` with
+    //     its `documentId`, and the `xr*:uid` of sheets, windows, tables, notes...) in every kept
+    //     SpreadsheetML part, then the `<legacyDrawing>` of sheets whose notes were removed.
     if graph.kind == OoxmlKind::Xlsx {
-        if request.remove_excel_abs_path {
-            let bytes = read_entry_bounded(
-                &mut archive,
-                &graph.main_part,
-                &mut budget,
-                MAX_XML_PART_BYTES,
-            )?;
-            if let TransformOutcome::Modified(out) = transform_excel_workbook(&bytes, true)? {
-                replace_parts.insert(graph.main_part.clone(), out);
+        for part in &graph.excel_xml_parts {
+            if remove_lower.contains(&part.to_ascii_lowercase()) {
+                continue;
+            }
+            let opts = ExcelPartOptions {
+                strip_abs_path: request.remove_excel_abs_path
+                    && part.eq_ignore_ascii_case(&graph.main_part),
+                strip_revision_ids: request.remove_rsids_and_doc_ids,
+            };
+            if !opts.any() {
+                continue;
+            }
+            let bytes = read_entry_bounded(&mut archive, part, &mut budget, MAX_XML_PART_BYTES)?;
+            if let TransformOutcome::Modified(out) = transform_excel_part(&bytes, opts)? {
+                replace_parts.insert(part.clone(), out);
             }
         }
         for (sheet_path, remove_rids) in &sheet_legacy_drawing_rids {
-            let bytes =
-                read_entry_bounded(&mut archive, sheet_path, &mut budget, MAX_XML_PART_BYTES)?;
+            let bytes = match replace_parts.get(sheet_path) {
+                Some(already) => already.clone(),
+                None => {
+                    read_entry_bounded(&mut archive, sheet_path, &mut budget, MAX_XML_PART_BYTES)?
+                }
+            };
             if let TransformOutcome::Modified(out) =
                 transform_excel_sheet_remove_legacy_drawing(&bytes, remove_rids)?
             {
@@ -738,6 +758,8 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
         rewritten_parts,
         word_postconditions: word_opts,
         expect_no_abs_path: graph.kind == OoxmlKind::Xlsx && request.remove_excel_abs_path,
+        expect_no_excel_revision_ids: graph.kind == OoxmlKind::Xlsx
+            && request.remove_rsids_and_doc_ids,
         expected_core,
         expected_app,
         removed_rel_ids,
@@ -1068,6 +1090,14 @@ fn verify_staged_reader<R: Read + Seek>(
         )?;
         if scan_excel_workbook(&bytes)?.abs_path.is_some() {
             return Err(AppError::VerificationFailed);
+        }
+    }
+    if invariants.expect_no_excel_revision_ids {
+        for part in &graph.excel_xml_parts {
+            let bytes = read_entry_bounded(&mut archive, part, &mut budget, MAX_XML_PART_BYTES)?;
+            if excel_revision_id_count(&bytes)? > 0 {
+                return Err(AppError::VerificationFailed);
+            }
         }
     }
     for sheet in &graph.excel_sheets {
@@ -1507,6 +1537,17 @@ fn discover_graph<R: Read + Seek>(
             }
         }
     }
+    let mut excel_xml_parts = Vec::new();
+    if kind == OoxmlKind::Xlsx || kind == OoxmlKind::MacroEnabledSheet {
+        excel_xml_parts.push(main_part.clone());
+        for part in &reachable_in_order {
+            if !part.eq_ignore_ascii_case(&main_part)
+                && is_spreadsheet_xml_content_type(content_types.content_type_for(part))
+            {
+                excel_xml_parts.push(part.clone());
+            }
+        }
+    }
 
     // Embedded files and media found by location as well, even when no relationship reaches them.
     for entry in &validated.entries {
@@ -1569,6 +1610,7 @@ fn discover_graph<R: Read + Seek>(
         custom_part,
         thumbnail_parts,
         word_xml_parts,
+        excel_xml_parts,
         excel_sheets,
         ppt_notes_slides,
         comment_and_author_parts,
@@ -1612,6 +1654,15 @@ fn is_word_xml_content_type(content_type: Option<&str>) -> bool {
     content_type.is_some_and(|ct| {
         let ct = ct.to_ascii_lowercase();
         ct.ends_with("+xml") && (ct.contains("wordprocessingml") || ct.contains("ms-word"))
+    })
+}
+
+/// True for SpreadsheetML XML content types (workbook, sheets, tables, notes, pivot tables,
+/// connections, and Excel's own parts such as slicers and threaded comments).
+fn is_spreadsheet_xml_content_type(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|ct| {
+        let ct = ct.to_ascii_lowercase();
+        ct.ends_with("+xml") && (ct.contains("spreadsheetml") || ct.contains("ms-excel"))
     })
 }
 
@@ -1900,6 +1951,25 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
                 location: graph.main_part.clone(),
                 title: "Last-saved absolute folder path recorded (x15ac:absPath)".to_owned(),
                 explanation: "Excel writes the full local folder path (often including your Windows username) into xl/workbook.xml."
+                    .to_owned(),
+            });
+        }
+        let mut id_parts = Vec::new();
+        for part in &graph.excel_xml_parts {
+            let bytes = read_entry_bounded(archive, part, budget, MAX_XML_PART_BYTES)?;
+            if excel_revision_id_count(&bytes)? > 0 {
+                id_parts.push(part.clone());
+            }
+        }
+        if !id_parts.is_empty() {
+            findings.push(OoxmlFinding {
+                id: "ooxml_excel_revision_ids",
+                severity: PrivacySeverity::Medium,
+                action: FindingAction::Removable,
+                location: id_parts.join(", "),
+                title: "Document, sheet and window identifiers present (xr:revisionPtr, xr:uid)"
+                    .to_owned(),
+                explanation: "Excel records an identifier for the workbook (documentId) and for each sheet, window, table and note. A copy keeps them, so they can link it to the workbook it came from."
                     .to_owned(),
             });
         }

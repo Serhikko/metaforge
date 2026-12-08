@@ -18,7 +18,8 @@ What it can change:
 
 | Files | Changes |
 |---|---|
-| Word, Excel and PowerPoint (`.docx`, `.xlsx`, `.pptx` and the macro-enabled `.docm`, `.xlsm`, `.pptm`) | **Corporate Clean**, for sharing outside an organisation; **Fresh Document**, to make the file look newly made; **Edit properties**. Tracked changes stop a clean-up, unless you choose to keep them with their authors anonymised. |
+| Word, Excel and PowerPoint (`.docx`, `.xlsx`, `.pptx`) | **Corporate Clean**, for sharing outside an organisation; **Fresh Document**, to make the file look newly made; **Edit properties**. Tracked changes stop a clean-up, unless you choose to keep them with their authors anonymised. |
+| Macro-enabled Office files (`.docm`, `.xlsm`, `.pptm`), binary workbooks (`.xlsb`), Office templates and slide shows, and Office files that are digitally signed or saved as Strict Open XML | Inspection only in this version, and Windows' Created and Modified dates. |
 | PDF | **Strip metadata**, a full rewrite by qpdf, so earlier revisions are not carried over; **Edit document information** (title, author, subject, keywords, creating application, producer, dates). |
 | Pictures (JPEG, PNG, WebP, HEIC, AVIF, TIFF, GIF, JPEG XL, PSD) | **Strip metadata** (the colour profile stays unless you choose to remove it); **Edit fields**: title, description, creator, copyright, keywords and date taken. |
 | Video (MP4, MOV) | **Strip metadata** from the container. A deep scan lists the metadata inside the video stream, which Strip cannot remove. |
@@ -34,20 +35,24 @@ The pictures show MetaForge with synthetic files and fictional names.
 
 What MetaForge removes, what it only reports, and what it does not look at, per kind of file. The app shows the full list for each file (the Coverage button on its Overview tab).
 
-**Word** (`.docx`, `.docm`)
-- Removed: the core and extended properties (author, last saved by, company, manager, template, title, subject, keywords, dates, revision number, editing time, last printed); custom properties, except when sensitivity labels are present; the thumbnail; comments with their authors, anchors and the pictures only they use; revision session IDs and document IDs in every part; SharePoint and document-management parts; tracked-change authors and dates, only if you choose to anonymise them; files nothing in the document refers to. ZIP entries are stored as Office stores them: dated 1980-01-01, without extra fields or comments.
+**Word** (`.docx`)
+- Removed: the core and extended properties (author, last saved by, company, manager, template, title, subject, keywords, dates, revision number, editing time, last printed), but not the name and version of the program that saved the file, which stay; custom properties, except when sensitivity labels are present; the thumbnail; comments with their authors, anchors and the pictures only they use; revision session IDs and document IDs in every part; SharePoint and document-management parts; tracked-change authors and dates, only if you choose to anonymise them; files nothing in the document refers to. ZIP entries are stored as Office stores them: dated 1980-01-01, without extra fields or comments.
 - Detected only: tracked changes and deleted text, which stop a clean-up until they are accepted or rejected in Word or anonymised; sensitivity labels; bibliography and cover-page parts; links to other files (attached templates, network and local paths); printer settings; cached fields such as AUTHOR, FILENAME and USERNAME; embedded pictures (their own EXIF is not stripped) and embedded objects, including the workbooks behind charts; unknown relationship types.
-- Not examined: the visible text, headers, footers, watermarks and hidden text; cropped parts of pictures; the inside of embedded objects and printer settings.
+- Not examined: the visible text, headers, footers, watermarks and hidden text; cropped parts of pictures; the inside of embedded objects and printer settings; the identifiers of paragraphs and drawings, which a copy shares with its original.
 
-**Excel** (`.xlsx`, `.xlsm`)
-- Removed: the core, extended and custom properties (custom ones stay when sensitivity labels are present); the thumbnail; the folder the workbook was last saved in; notes and threaded comments with their authors; SharePoint and document-management parts; files nothing refers to. ZIP entries are stored as Office stores them.
+**Excel** (`.xlsx`)
+- Removed: the core, extended and custom properties (custom ones stay when sensitivity labels are present), but not the name and version of the program that saved the file, Excel's build number included, which stay; the thumbnail; the folder the workbook was last saved in; the workbook's document, sheet and window identifiers, which a copy would share with its original; notes and threaded comments with their authors; SharePoint and document-management parts; files nothing refers to. ZIP entries are stored as Office stores them.
 - Detected only: hidden and very hidden sheets; PivotTable caches; links to other workbooks and files; sensitivity labels; printer settings, embedded pictures and objects, including chart workbooks; unknown relationship types.
-- Not examined: cell values, formulas, defined names, hidden rows and columns; data cached in PivotTables and charts.
+- Not examined: cell values, formulas, defined names, hidden rows and columns; data cached in PivotTables and charts; the identifiers of shapes and charts in drawings, which a copy shares with its original.
 
-**PowerPoint** (`.pptx`, `.pptm`)
-- Removed: the core, extended and custom properties (custom ones stay when sensitivity labels are present); the slide thumbnail; modern and legacy comments with their authors; SharePoint and document-management parts; files nothing refers to. ZIP entries are stored as Office stores them.
+**PowerPoint** (`.pptx`)
+- Removed: the core, extended and custom properties (custom ones stay when sensitivity labels are present), but not the name and version of the program that saved the file, which stay; the slide thumbnail; modern and legacy comments with their authors; SharePoint and document-management parts; files nothing refers to. ZIP entries are stored as Office stores them.
 - Detected only: speaker notes; sensitivity labels; links to other files, printer settings, embedded pictures and chart workbooks; unknown relationship types.
-- Not examined: the visible slide text, objects off the slide, cropped parts of pictures; revision data inside binary extensions.
+- Not examined: the visible slide text, objects off the slide, cropped parts of pictures; revision data inside binary extensions; the identifiers of slides and shapes, which a copy shares with its original.
+
+**Other Office files** (macro-enabled, binary workbooks, templates and slide shows, Strict Open XML, digitally signed)
+- Removed: nothing in this version. Their properties and privacy findings are shown.
+- Not examined: macros, the records of binary workbooks, digital signatures.
 
 **PDF**
 - Removed: the document information (title, author, subject, keywords, creating application, producer, dates and any other entries); XMP metadata of the document and of its pages, pictures and fonts; the private data of the programs that made or edited it; details producers keep elsewhere (pdfTeX's entries, merged documents' information, layers' creator information); page thumbnails; objects nothing uses and earlier revisions saved as incremental updates. The permanent file identifier is replaced by new random values. Comment authors and dates are removed only with the anonymise option; the comments stay.

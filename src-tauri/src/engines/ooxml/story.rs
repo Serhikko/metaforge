@@ -28,6 +28,11 @@ pub const NS_W16DU: &str = "http://schemas.microsoft.com/office/word/2023/wordml
 pub const NS_S_TRANSITIONAL: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 pub const NS_S_STRICT: &str = "http://purl.oclc.org/ooxml/spreadsheetml/main";
 pub const NS_X15AC: &str = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac";
+/// Excel's first revision namespace (`xr`), which holds `xr:revisionPtr` and `xr:uid`.
+pub const NS_XR: &str = "http://schemas.microsoft.com/office/spreadsheetml/2014/revision";
+/// Excel's revision namespaces are this, a year, `/revision` and a number: `2014/revision` (`xr`),
+/// `2015/revision2` (`xr2`), `2016/revision3` (`xr3`) ... `2017/revision16` (`xr16`).
+const EXCEL_NS_BASE: &str = "http://schemas.microsoft.com/office/spreadsheetml/";
 pub const NS_MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 
 pub const NS_A_TRANSITIONAL: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
@@ -621,7 +626,8 @@ pub fn stream_noop_round_trip(raw: &[u8]) -> Result<Vec<u8>, AppError> {
 }
 
 // =================================================================================================
-// Excel workbook.xml (x15ac:absPath & hidden sheets), sheet*.xml (<legacyDrawing>), vmlDrawing*.vml
+// Excel workbook.xml (x15ac:absPath & hidden sheets), revision identifiers in every SpreadsheetML
+// part (xr:revisionPtr, xr*:uid), sheet*.xml (<legacyDrawing>), vmlDrawing*.vml
 // =================================================================================================
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -691,23 +697,41 @@ pub fn scan_excel_workbook(raw: &[u8]) -> Result<ExcelWorkbookSignals, AppError>
     Ok(sig)
 }
 
+/// What to remove from a SpreadsheetML part (the workbook, a sheet, a table, notes...).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExcelPartOptions {
+    /// Drop `x15ac:absPath`, the folder the workbook was last saved in (`xl/workbook.xml`).
+    pub strip_abs_path: bool,
+    /// Drop Excel's revision identifiers, which a copy keeps from its original: `xr:revisionPtr`
+    /// (with its `documentId`) and every `uid` attribute in a revision namespace (`xr:uid` on
+    /// sheets, tables and notes, `xr2:uid` on windows, `xr3:uid` on table columns...).
+    pub strip_revision_ids: bool,
+}
+
+impl ExcelPartOptions {
+    /// True when at least one clean-up is requested.
+    pub fn any(self) -> bool {
+        self.strip_abs_path || self.strip_revision_ids
+    }
+}
+
 /// An open `<mc:AlternateContent>` whose fate is decided at its end tag.
 struct McFrame {
     start: usize,
     checkpoint: Checkpoint,
     level: usize,
-    had_abs_path: bool,
+    had_removed: bool,
     has_other_elements: bool,
 }
 
-/// Removes `<x15ac:absPath .../>` from `xl/workbook.xml`. If wrapped in an `<mc:AlternateContent>`
-/// whose sole content is `<mc:Choice Requires="x15ac"><x15ac:absPath .../></mc:Choice>`, drops the
-/// empty `<mc:AlternateContent>` wrapper cleanly as well.
-pub fn transform_excel_workbook(
+/// Applies [`ExcelPartOptions`] to one SpreadsheetML part, touching only the affected byte ranges.
+/// A removed element wrapped in an `<mc:AlternateContent>` that holds nothing else (such as
+/// `<mc:Choice Requires="x15ac"><x15ac:absPath .../></mc:Choice>`) takes the wrapper with it.
+pub fn transform_excel_part(
     raw: &[u8],
-    strip_abs_path: bool,
+    opts: ExcelPartOptions,
 ) -> Result<TransformOutcome, AppError> {
-    if !strip_abs_path {
+    if !opts.any() {
         return Ok(TransformOutcome::Unchanged);
     }
     let xml = validate_and_decode_xml(raw)?;
@@ -737,35 +761,44 @@ pub fn transform_excel_workbook(
                 let is_empty = matches!(event, Event::Empty(_));
                 let local_name = e.local_name();
                 let local = local_name.as_ref();
-                let is_abs = matches_ns(&ns, NS_X15AC) && local == "absPath";
+                let drop_element =
+                    (opts.strip_abs_path && matches_ns(&ns, NS_X15AC) && local == "absPath")
+                        || (opts.strip_revision_ids && is_excel_revision_ptr(&ns, local));
                 if let Some(frame) = wrappers.last_mut() {
-                    if is_abs {
-                        frame.had_abs_path = true;
+                    if drop_element {
+                        frame.had_removed = true;
                     } else if !(matches_ns(&ns, NS_MC) && matches!(local, "Choice" | "Fallback")) {
                         frame.has_other_elements = true;
                     }
                 }
-                if is_abs {
+                if drop_element {
                     skip.begin(&mut sp, start, end, is_empty)?;
                     continue;
                 }
+                // The checkpoint comes before any edit of the wrapper's own start tag, so dropping
+                // the wrapper later also undoes that edit.
+                let wrapper = (!is_empty && matches_ns(&ns, NS_MC) && local == "AlternateContent")
+                    .then(|| McFrame {
+                        start,
+                        checkpoint: sp.checkpoint(),
+                        level: depth + 1,
+                        had_removed: false,
+                        has_other_elements: false,
+                    });
+                if opts.strip_revision_ids
+                    && let Some(tag) = rewrite_excel_revision_ids(&reader, e, is_empty)?
+                {
+                    sp.replace(start, end, &tag)?;
+                }
                 if !is_empty {
-                    if matches_ns(&ns, NS_MC) && local == "AlternateContent" {
-                        wrappers.push(McFrame {
-                            start,
-                            checkpoint: sp.checkpoint(),
-                            level: depth + 1,
-                            had_abs_path: false,
-                            has_other_elements: false,
-                        });
-                    }
+                    wrappers.extend(wrapper);
                     depth += 1;
                 }
             }
             Event::End(_) => {
                 if wrappers.last().is_some_and(|f| f.level == depth)
                     && let Some(frame) = wrappers.pop()
-                    && frame.had_abs_path
+                    && frame.had_removed
                     && !frame.has_other_elements
                 {
                     sp.rollback(frame.checkpoint);
@@ -777,6 +810,65 @@ pub fn transform_excel_workbook(
         }
     }
     sp.finish()
+}
+
+/// Returns the start tag without its Excel revision identifiers, or `None` when it holds none.
+fn rewrite_excel_revision_ids(
+    reader: &NsReader<&[u8]>,
+    e: &BytesStart<'_>,
+    is_empty: bool,
+) -> Result<Option<Vec<u8>>, AppError> {
+    let mut found = false;
+    for attr in e.attributes() {
+        let attr = attr.map_err(|_| AppError::MalformedPackage)?;
+        if attr_is_excel_revision_id(reader, attr.key) {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return Ok(None);
+    }
+    let tag = rebuild_start_tag(e, is_empty, |key| {
+        if attr_is_excel_revision_id(reader, key) {
+            AttrAction::Drop
+        } else {
+            AttrAction::Keep
+        }
+    })?;
+    Ok(Some(tag))
+}
+
+/// Counts Excel's revision identifiers in a SpreadsheetML part: `xr:revisionPtr` elements and
+/// `uid` attributes in Excel's revision namespaces (used by inspection and verification).
+pub fn excel_revision_id_count(raw: &[u8]) -> Result<usize, AppError> {
+    let xml = validate_and_decode_xml(raw)?;
+    let mut reader = NsReader::from_reader(xml.as_ref());
+    let mut buf = Vec::new();
+    let mut count = 0usize;
+    loop {
+        buf.clear();
+        let event = reader
+            .read_event_into(&mut buf)
+            .map_err(|_| AppError::MalformedPackage)?;
+        match event {
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let ns = resolve_event_ns(&reader, &event);
+                if is_excel_revision_ptr(&ns, e.local_name().as_ref()) {
+                    count += 1;
+                }
+                for attr in e.attributes() {
+                    let attr = attr.map_err(|_| AppError::MalformedPackage)?;
+                    if attr_is_excel_revision_id(&reader, attr.key) {
+                        count += 1;
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(count)
 }
 
 /// Removes `<legacyDrawing r:id="..."/>` elements whose `r:id` is in `remove_rids` from an Excel worksheet
@@ -1329,6 +1421,37 @@ fn is_doc_id_elem(ns: &ResolveResult<'_>, local: &str) -> bool {
     local == "docId" && (matches_ns(ns, NS_W14) || matches_ns(ns, NS_W15))
 }
 
+/// True for one of Excel's revision namespaces (see [`EXCEL_NS_BASE`]).
+fn is_excel_revision_ns(res: &ResolveResult<'_>) -> bool {
+    let ResolveResult::Bound(ns) = res else {
+        return false;
+    };
+    let Some(rest) = ns.as_ref().strip_prefix(EXCEL_NS_BASE) else {
+        return false;
+    };
+    let Some((year, name)) = rest.split_once('/') else {
+        return false;
+    };
+    let Some(number) = name.strip_prefix("revision") else {
+        return false;
+    };
+    year.len() == 4
+        && year.bytes().all(|b| b.is_ascii_digit())
+        && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `xr:revisionPtr`: the workbook's `documentId`, last-save id and co-authoring versions.
+fn is_excel_revision_ptr(ns: &ResolveResult<'_>, local: &str) -> bool {
+    local == "revisionPtr" && matches_ns(ns, NS_XR)
+}
+
+/// `uid` (or `uidLastSave`) in one of Excel's revision namespaces: `xr:uid`, `xr2:uid`, `xr3:uid`,
+/// `xr16:uid`...
+fn attr_is_excel_revision_id(reader: &NsReader<&[u8]>, key: QName<'_>) -> bool {
+    let (ns, local) = reader.resolver().resolve_attribute(key);
+    matches!(local.as_ref(), "uid" | "uidLastSave") && is_excel_revision_ns(&ns)
+}
+
 fn attr_is_word_rsid(reader: &NsReader<&[u8]>, key: QName<'_>) -> bool {
     let (ns, local) = reader.resolver().resolve_attribute(key);
     is_word_ns(&ns) && local.as_ref().starts_with("rsid")
@@ -1645,10 +1768,19 @@ mod tests {
         assert!(s.contains("id=\"b\""));
     }
 
+    const ABS_PATH_ONLY: ExcelPartOptions = ExcelPartOptions {
+        strip_abs_path: true,
+        strip_revision_ids: false,
+    };
+    const REVISION_IDS_ONLY: ExcelPartOptions = ExcelPartOptions {
+        strip_abs_path: false,
+        strip_revision_ids: true,
+    };
+
     #[test]
     fn workbook_abs_path_and_its_wrapper_are_removed() {
         let wb = br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x15ac="http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac"><fileVersion appName="xl"/><mc:AlternateContent><mc:Choice Requires="x15ac"><x15ac:absPath url="C:\Users\student\Documents\"/></mc:Choice></mc:AlternateContent><sheets><sheet name="A" sheetId="1"/></sheets></workbook>"#;
-        let out = modified(transform_excel_workbook(wb, true).unwrap());
+        let out = modified(transform_excel_part(wb, ABS_PATH_ONLY).unwrap());
         assert!(!out.contains("absPath"));
         assert!(!out.contains("AlternateContent"));
         assert!(out.contains("<fileVersion appName=\"xl\"/><sheets>"));
@@ -1661,8 +1793,111 @@ mod tests {
 
         // A wrapper that also holds something else is kept, only absPath goes.
         let mixed = br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x15ac="http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac"><mc:AlternateContent><mc:Choice Requires="x15ac"><x15ac:absPath url="C:\x\"/><other/></mc:Choice></mc:AlternateContent></workbook>"#;
-        let out = modified(transform_excel_workbook(mixed, true).unwrap());
+        let out = modified(transform_excel_part(mixed, ABS_PATH_ONLY).unwrap());
         assert!(out.contains("<mc:AlternateContent><mc:Choice Requires=\"x15ac\"><other/></mc:Choice></mc:AlternateContent>"));
+    }
+
+    /// The start of `xl/workbook.xml` as Excel 16 writes it, with made-up identifiers.
+    const EXCEL_WORKBOOK: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="x15 xr xr6 xr10 xr2" xmlns:x15="http://schemas.microsoft.com/office/spreadsheetml/2010/11/main" xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision" xmlns:xr6="http://schemas.microsoft.com/office/spreadsheetml/2016/revision6" xmlns:xr10="http://schemas.microsoft.com/office/spreadsheetml/2016/revision10" xmlns:xr2="http://schemas.microsoft.com/office/spreadsheetml/2015/revision2"><fileVersion appName="xl" lastEdited="7" lowestEdited="7" rupBuild="30625"/><workbookPr defaultThemeVersion="202300"/><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="x15"><x15ac:absPath url="C:\Users\student\Documents\" xmlns:x15ac="http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac"/></mc:Choice></mc:AlternateContent><xr:revisionPtr revIDLastSave="0" documentId="8_{99999999-9999-9999-9999-999999999999}" xr6:coauthVersionLast="47" xr6:coauthVersionMax="47" xr10:uidLastSave="{00000000-0000-0000-0000-000000000000}"/><bookViews><workbookView xWindow="-120" yWindow="-120" windowWidth="29040" windowHeight="15720" xr2:uid="{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"/></bookViews><sheets><sheet name="Metrics" sheetId="1" r:id="rId1"/></sheets><calcPr calcId="191029"/></workbook>"#;
+
+    #[test]
+    fn workbook_revision_pointer_and_window_identifier_are_removed() {
+        // The pointer, its `xr10:uidLastSave` and the window's `xr2:uid`.
+        assert_eq!(excel_revision_id_count(EXCEL_WORKBOOK).unwrap(), 3);
+        let out = modified(transform_excel_part(EXCEL_WORKBOOK, REVISION_IDS_ONLY).unwrap());
+        assert!(!out.contains("revisionPtr"));
+        assert!(!out.contains("documentId"));
+        assert!(!out.contains("uid"));
+        assert_eq!(excel_revision_id_count(out.as_bytes()).unwrap(), 0);
+        // Everything else stays as written, the namespace declarations that mc:Ignorable names
+        // included; the folder path stays when only identifiers are asked for.
+        assert!(out.contains(r#"mc:Ignorable="x15 xr xr6 xr10 xr2""#));
+        assert!(out.contains(
+            r#"xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision""#
+        ));
+        assert!(out.contains(
+            r#"<fileVersion appName="xl" lastEdited="7" lowestEdited="7" rupBuild="30625"/>"#
+        ));
+        assert!(out.contains("absPath"));
+        assert!(out.contains(r#"</mc:AlternateContent><bookViews><workbookView xWindow="-120" yWindow="-120" windowWidth="29040" windowHeight="15720"/></bookViews>"#));
+        assert!(out.contains(r#"<calcPr calcId="191029"/></workbook>"#));
+
+        // Both clean-ups in one pass.
+        let both = ExcelPartOptions {
+            strip_abs_path: true,
+            strip_revision_ids: true,
+        };
+        let out = modified(transform_excel_part(EXCEL_WORKBOOK, both).unwrap());
+        assert!(!out.contains("absPath"));
+        assert!(!out.contains("AlternateContent"));
+        assert_eq!(excel_revision_id_count(out.as_bytes()).unwrap(), 0);
+        assert!(out.contains(r#"<workbookPr defaultThemeVersion="202300"/><bookViews>"#));
+    }
+
+    #[test]
+    fn sheet_table_and_note_identifiers_are_removed_in_any_revision_namespace() {
+        let sheet = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="x14ac xr xr2 xr3" xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac" xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision" xmlns:xr2="http://schemas.microsoft.com/office/spreadsheetml/2015/revision2" xmlns:xr3="http://schemas.microsoft.com/office/spreadsheetml/2016/revision3" xr:uid="{55555555-5555-5555-5555-555555555555}"><sheetData><row r="1" x14ac:dyDescent="0.25"><c r="A1"/></row></sheetData></worksheet>"#;
+        assert_eq!(excel_revision_id_count(sheet).unwrap(), 1);
+        let out = modified(transform_excel_part(sheet, REVISION_IDS_ONLY).unwrap());
+        assert_eq!(
+            out,
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="x14ac xr xr2 xr3" xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac" xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision" xmlns:xr2="http://schemas.microsoft.com/office/spreadsheetml/2015/revision2" xmlns:xr3="http://schemas.microsoft.com/office/spreadsheetml/2016/revision3"><sheetData><row r="1" x14ac:dyDescent="0.25"><c r="A1"/></row></sheetData></worksheet>"#
+        );
+
+        // A table names its revision namespaces with other prefixes; matching is by namespace URI.
+        // Later revision namespaces (2017/revision16) count, and a `uid` elsewhere is left alone.
+        let table = br#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:a="http://schemas.microsoft.com/office/spreadsheetml/2014/revision" xmlns:b="http://schemas.microsoft.com/office/spreadsheetml/2016/revision3" xmlns:c="http://schemas.microsoft.com/office/spreadsheetml/2017/revision16" xmlns:o="urn:example:other" id="1" name="T" ref="A1:B2" a:uid="{11111111-1111-1111-1111-111111111111}"><autoFilter ref="A1:B2" a:uid='{22222222-2222-2222-2222-222222222222}'/><tableColumns count="2"><tableColumn id="1" b:uid="{33333333-3333-3333-3333-333333333333}" name="x"/><tableColumn id="2" c:uid="{44444444-4444-4444-4444-444444444444}" o:uid="kept" uid="kept-too" name="y"/></tableColumns></table>"#;
+        assert_eq!(excel_revision_id_count(table).unwrap(), 4);
+        let out = modified(transform_excel_part(table, REVISION_IDS_ONLY).unwrap());
+        assert_eq!(excel_revision_id_count(out.as_bytes()).unwrap(), 0);
+        assert!(out.contains(r#"ref="A1:B2"><autoFilter ref="A1:B2"/>"#));
+        assert!(out.contains(r#"<tableColumn id="1" name="x"/>"#));
+        assert!(out.contains(r#"<tableColumn id="2" o:uid="kept" uid="kept-too" name="y"/>"#));
+
+        // Notes keep their text and authors' ids; only the identifier goes.
+        let comments = br#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="xr" xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision"><authors><author>A</author></authors><commentList><comment ref="A1" authorId="0" shapeId="0" xr:uid="{66666666-6666-6666-6666-666666666666}"><text><t>n</t></text></comment></commentList></comments>"#;
+        let out = modified(transform_excel_part(comments, REVISION_IDS_ONLY).unwrap());
+        assert!(out.contains(
+            r#"<comment ref="A1" authorId="0" shapeId="0"><text><t>n</t></text></comment>"#
+        ));
+    }
+
+    #[test]
+    fn revision_pointer_inside_a_wrapper_takes_the_wrapper_and_non_revision_namespaces_stay() {
+        let wrapped = br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision"><workbookPr/><mc:AlternateContent><mc:Choice Requires="xr"><xr:revisionPtr documentId="13_ncr:1_{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"><xr:extra/></xr:revisionPtr></mc:Choice><mc:Fallback/></mc:AlternateContent><sheets/></workbook>"#;
+        let out = modified(transform_excel_part(wrapped, REVISION_IDS_ONLY).unwrap());
+        assert!(out.ends_with("<workbookPr/><sheets/></workbook>"));
+
+        // Look-alike namespaces are not Excel's revision namespaces.
+        for ns in [
+            "http://schemas.microsoft.com/office/spreadsheetml/2014/revisions",
+            "http://schemas.microsoft.com/office/spreadsheetml/14/revision",
+            "http://schemas.microsoft.com/office/spreadsheetml/2014/revision2x",
+            "http://schemas.microsoft.com/office/spreadsheetml/2014/11/revision",
+            "http://schemas.microsoft.com/office/word/2014/revision",
+        ] {
+            let part = format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:z="{ns}" z:uid="{{1}}"><z:revisionPtr documentId="x"/></worksheet>"#
+            );
+            assert_eq!(excel_revision_id_count(part.as_bytes()).unwrap(), 0, "{ns}");
+            assert_eq!(
+                transform_excel_part(part.as_bytes(), REVISION_IDS_ONLY).unwrap(),
+                TransformOutcome::Unchanged,
+                "{ns}"
+            );
+        }
+
+        // Nothing to remove: the part is not rewritten.
+        let clean = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#;
+        assert_eq!(
+            transform_excel_part(clean, REVISION_IDS_ONLY).unwrap(),
+            TransformOutcome::Unchanged
+        );
+        assert_eq!(
+            transform_excel_part(EXCEL_WORKBOOK, ExcelPartOptions::default()).unwrap(),
+            TransformOutcome::Unchanged
+        );
     }
 
     #[test]

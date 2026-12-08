@@ -406,6 +406,20 @@ fn inspects_real_microsoft_365_fixtures_with_accurate_findings_and_coverage() {
     let x_ids: Vec<&str> = x.findings.iter().map(|f| f.id).collect();
     assert!(x_ids.contains(&"ooxml_excel_abs_path"));
     assert!(x_ids.contains(&"ooxml_excel_hidden_sheets"));
+    // Excel's revision identifiers: the workbook's pointer and window, each sheet, the notes.
+    let x_id_finding = find_finding(&x, "ooxml_excel_revision_ids").expect("Excel identifiers");
+    assert_eq!(x_id_finding.action, FindingAction::Removable);
+    let mut x_id_parts: Vec<&str> = x_id_finding.location.split(", ").collect();
+    x_id_parts.sort_unstable();
+    assert_eq!(
+        x_id_parts,
+        [
+            "xl/comments1.xml",
+            "xl/workbook.xml",
+            "xl/worksheets/sheet1.xml",
+            "xl/worksheets/sheet2.xml"
+        ]
+    );
     assert!(x_ids.contains(&"ooxml_comments_or_authors"));
     assert!(x_ids.contains(&"ooxml_custom_properties"));
 
@@ -580,10 +594,27 @@ fn corporate_clean_excel_fixture_cleans_abs_path_vml_legacy_drawing_and_keeps_sh
     let wb_xml = std::str::from_utf8(parts.get("xl/workbook.xml").unwrap()).unwrap();
     assert!(!wb_xml.contains("absPath"));
     assert!(wb_xml.contains("HiddenData"));
+    // Excel's document and window identifiers go; the program's build stays.
+    assert!(!wb_xml.contains("revisionPtr"));
+    assert!(!wb_xml.contains("documentId"));
+    assert!(!wb_xml.contains("xr2:uid"));
+    assert!(wb_xml.contains(
+        r#"<fileVersion appName="xl" lastEdited="7" lowestEdited="7" rupBuild="30625"/>"#
+    ));
 
     let sheet1 = std::str::from_utf8(parts.get("xl/worksheets/sheet1.xml").unwrap()).unwrap();
     assert!(!sheet1.contains("legacyDrawing"));
     assert!(sheet1.contains("<v>42</v>"));
+    // Both edits of this sheet (the notes' drawing and the sheet's identifier) are in the output.
+    assert!(!sheet1.contains("xr:uid"));
+    let sheet2 = std::str::from_utf8(parts.get("xl/worksheets/sheet2.xml").unwrap()).unwrap();
+    assert!(!sheet2.contains("xr:uid"));
+    assert!(sheet2.contains(r#"mc:Ignorable="x14ac xr xr2 xr3""#));
+
+    // The program's name and version stay, as every Office action leaves them.
+    let app_xml = std::str::from_utf8(parts.get("docProps/app.xml").unwrap()).unwrap();
+    assert!(app_xml.contains("<Application>Microsoft Excel</Application>"));
+    assert!(app_xml.contains("<AppVersion>16.0300</AppVersion>"));
 
     let sheet_rels =
         std::str::from_utf8(parts.get("xl/worksheets/_rels/sheet1.xml.rels").unwrap()).unwrap();
@@ -2463,6 +2494,96 @@ fn verify_gate_rejects_outputs_that_undo_the_requested_cleanup() {
     let original_core = read_all_zip_parts(&orig).1["docProps/core.xml"].clone();
     assert!(matches!(
         repack_and_verify("core", &[("docProps/core.xml", original_core)]),
+        Err(AppError::VerificationFailed)
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn excel_revision_identifiers_go_only_when_asked_and_the_verify_gate_checks_them() {
+    let orig = read_fixture("excel_sample.xlsx");
+    let fixed_now = UNIX_EPOCH + Duration::from_secs(1_764_620_077);
+    let dir = temp_dir("excel-ids");
+
+    // Fresh Document leaves Excel's identifiers without its identifier option and removes them
+    // from every part with it, as it does Word's.
+    for remove_ids in [false, true] {
+        let label = if remove_ids { "removed" } else { "kept" };
+        let request =
+            OoxmlEditRequest::fresh_document(OoxmlKind::Xlsx, fixed_now, false, remove_ids)
+                .unwrap();
+        let (out, inv) =
+            rewrite_ooxml_stream(Cursor::new(&orig), Cursor::new(Vec::new()), &request).unwrap();
+        let out = out.into_inner();
+        let path = dir.join(format!("{label}.xlsx"));
+        fs::write(&path, &out).unwrap();
+        verify_ooxml_staged(&path, &inv).unwrap();
+        let (_, parts) = read_all_zip_parts(&out);
+        let workbook = String::from_utf8_lossy(&parts["xl/workbook.xml"]).into_owned();
+        let sheet = String::from_utf8_lossy(&parts["xl/worksheets/sheet2.xml"]).into_owned();
+        assert_eq!(workbook.contains("documentId="), !remove_ids, "{label}");
+        assert_eq!(workbook.contains("xr2:uid="), !remove_ids, "{label}");
+        assert_eq!(sheet.contains("xr:uid="), !remove_ids, "{label}");
+        // Fresh Document keeps comments, and with them the notes' identifiers unless asked.
+        let notes = String::from_utf8_lossy(&parts["xl/comments1.xml"]).into_owned();
+        assert_eq!(notes.contains("xr:uid="), !remove_ids, "{label}");
+        let report = inspect_ooxml_path(&path).unwrap();
+        assert_eq!(
+            find_finding(&report, "ooxml_excel_revision_ids").is_some(),
+            !remove_ids,
+            "{label}"
+        );
+    }
+
+    // Corporate Clean's output, repacked as it is, passes; with an identifier put back into the
+    // workbook or a sheet, the verify gate refuses it.
+    let (out, inv) = rewrite_ooxml_stream(
+        Cursor::new(&orig),
+        Cursor::new(Vec::new()),
+        &OoxmlEditRequest::corporate_clean(false),
+    )
+    .unwrap();
+    let out = out.into_inner();
+    let (order, parts) = read_all_zip_parts(&out);
+    let repack_and_verify = |label: &str, replace: Option<(&str, String)>| {
+        let entries: Vec<(&str, &[u8])> = order
+            .iter()
+            .map(|name| {
+                let data = match &replace {
+                    Some((n, d)) if n == name => d.as_bytes(),
+                    _ => parts[name].as_slice(),
+                };
+                (name.as_str(), data)
+            })
+            .collect();
+        let path = dir.join(format!("{label}.xlsx"));
+        fs::write(&path, build_zip(&entries, DateTime::default())).unwrap();
+        verify_ooxml_staged(&path, &inv)
+    };
+    repack_and_verify("control", None).unwrap();
+
+    let workbook = String::from_utf8(parts["xl/workbook.xml"].clone()).unwrap();
+    let with_pointer = workbook.replacen(
+        "<bookViews>",
+        r#"<xr:revisionPtr documentId="8_{77777777-7777-7777-7777-777777777777}"/><bookViews>"#,
+        1,
+    );
+    assert_ne!(with_pointer, workbook);
+    assert!(matches!(
+        repack_and_verify("pointer", Some(("xl/workbook.xml", with_pointer))),
+        Err(AppError::VerificationFailed)
+    ));
+
+    let sheet = String::from_utf8(parts["xl/worksheets/sheet2.xml"].clone()).unwrap();
+    let with_uid = sheet.replacen(
+        "<worksheet ",
+        r#"<worksheet xr:uid="{88888888-8888-8888-8888-888888888888}" "#,
+        1,
+    );
+    assert_ne!(with_uid, sheet);
+    assert!(matches!(
+        repack_and_verify("sheet", Some(("xl/worksheets/sheet2.xml", with_uid))),
         Err(AppError::VerificationFailed)
     ));
 

@@ -97,7 +97,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &out_dir,
         "excel_sample.xlsx",
         "excel_fresh_doc.xlsx",
-        &OoxmlEditRequest::fresh_document(OoxmlKind::Xlsx, fixed_now, true, false)?,
+        // With the identifier option, on by default in the app: Excel's revision identifiers go
+        // from every part, the notes Fresh Document keeps included.
+        &OoxmlEditRequest::fresh_document(OoxmlKind::Xlsx, fixed_now, true, true)?,
     )?;
     run_case(
         &fixtures,

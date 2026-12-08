@@ -186,7 +186,8 @@ metaforge/
 | `dcterms:created` / `modified` | Leave as-is | Set both to current UTC time (minute-truncated for Word) |
 | `cp:lastPrinted` | Clear | Clear |
 | ZIP entry timestamps | Normalise to `1980-01-01` | Normalise to `1980-01-01` |
-| Comments, `people.xml`, `custom.xml`, thumbnails, `rsids`, `docIds`, `absPath`, SharePoint `customXml` | Remove (4-layer cleanup; blocks if tracked changes exist unless overridden) | Leave comments/content untouched; normalise ZIP + remove `rsids`/`docIds` optional toggle |
+| Comments, `people.xml`, `custom.xml`, thumbnails, `rsids`, `docIds`, Excel's `xr:revisionPtr` (with its `documentId`) and `xr*:uid`, `absPath`, SharePoint `customXml` | Remove (4-layer cleanup; blocks if tracked changes exist unless overridden) | Leave comments/content untouched; normalise ZIP + remove `rsids`/`docIds` (Word) or `xr:revisionPtr`/`xr*:uid` (Excel) optional toggle |
+| `Application`, `AppVersion` (`app.xml`), Excel's `fileVersion`; identifiers of paragraphs (`w14:paraId`, `w14:textId`), slides (`p14:creationId`) and shapes (`a16:creationId`) | Leave as-is (decided by the project owner on 2026-12-07, ADR-025; the Coverage Matrix says so) | Leave as-is |
 | Files the document does not use (parts no relationship reaches) | Remove | Remove (decided by the project owner on 2026-12-07, ADR-020) |
 
 ### 5.2 Native PDF Engine (`T1`, `P1`–`P6`)
