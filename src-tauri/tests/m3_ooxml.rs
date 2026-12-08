@@ -2038,8 +2038,9 @@ fn unused_parts_hyperlink_base_and_labelled_custom_properties_are_reported_and_h
     let app = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><Application>Synthetic Producer</Application><HyperlinkBase>https://intranet.example.invalid/projects/</HyperlinkBase></Properties>"#;
     let orphan_custom = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ClientCode"><vt:lpwstr>NW-2026-01</vt:lpwstr></property></Properties>"#;
 
-    // docProps/custom.xml without a package relationship, plus a leftover file nothing uses. A
-    // sensitivity label part that nothing refers to is not one of them: labels are kept.
+    // docProps/custom.xml without a package relationship, plus leftover files nothing uses, one of
+    // them an old copy of a label part. Office's own label part is not one of them even when
+    // nothing refers to it: labels are kept.
     let label = br#"<?xml version="1.0" encoding="utf-8" standalone="yes"?><clbl:labelList xmlns:clbl="http://schemas.microsoft.com/office/2020/mipLabelMetadata"><clbl:label id="{00000000-0000-0000-0000-0000000000b1}" enabled="1" method="Standard" siteId="{00000000-0000-0000-0000-0000000000b2}" removed="0"/></clbl:labelList>"#;
     let raw = synthetic_docx(
         body,
@@ -2050,27 +2051,35 @@ fn unused_parts_hyperlink_base_and_labelled_custom_properties_are_reported_and_h
             ("docProps/custom.xml", orphan_custom),
             ("[trash]/0001.dat", b"old content"),
             ("docMetadata/LabelInfo.xml", label),
+            ("[trash]/oldLabelInfo.xml", label),
         ],
     );
     let before = inspect_bytes(&raw);
     let unused = find_finding(&before, "ooxml_unreferenced_parts").expect("unused parts reported");
     assert!(unused.location.contains("docProps/custom.xml"));
     assert!(unused.location.contains("[trash]/0001.dat"));
+    assert!(unused.location.contains("[trash]/oldLabelInfo.xml"));
     assert!(
-        !unused.location.contains("LabelInfo"),
+        !unused.location.contains("docMetadata/LabelInfo.xml"),
         "{}",
         unused.location
     );
     assert!(unused.explanation.ends_with(
         "Corporate Clean and Fresh Document remove them, and so does Edit properties with \"Files inside the document that nothing in it uses\"."
     ), "{}", unused.explanation);
-    assert!(find_finding(&before, "ooxml_sensitivity_label_part").is_some());
+    assert_eq!(
+        find_finding(&before, "ooxml_sensitivity_label_part")
+            .expect("label part reported")
+            .location,
+        "docMetadata/LabelInfo.xml"
+    );
     assert!(find_finding(&before, "ooxml_hyperlink_base").is_some());
 
     let out = rewrite_and_verify(&raw, &OoxmlEditRequest::corporate_clean(false));
     let (names, parts) = read_all_zip_parts(&out);
     assert!(!names.contains(&"docProps/custom.xml".to_owned()));
     assert!(!names.contains(&"[trash]/0001.dat".to_owned()));
+    assert!(!names.contains(&"[trash]/oldLabelInfo.xml".to_owned()));
     assert_eq!(parts["docMetadata/LabelInfo.xml"], label);
     assert!(!String::from_utf8_lossy(&parts["[Content_Types].xml"]).contains("custom.xml"));
     assert!(!String::from_utf8_lossy(&parts["docProps/app.xml"]).contains("HyperlinkBase"));
@@ -2084,6 +2093,7 @@ fn unused_parts_hyperlink_base_and_labelled_custom_properties_are_reported_and_h
     let (names, parts) = read_all_zip_parts(&out);
     assert!(!names.contains(&"docProps/custom.xml".to_owned()));
     assert!(!names.contains(&"[trash]/0001.dat".to_owned()));
+    assert!(!names.contains(&"[trash]/oldLabelInfo.xml".to_owned()));
     assert_eq!(parts["docMetadata/LabelInfo.xml"], label);
     assert!(!String::from_utf8_lossy(&parts["[Content_Types].xml"]).contains("custom.xml"));
     assert!(String::from_utf8_lossy(&parts["docProps/app.xml"]).contains("HyperlinkBase"));
@@ -3300,4 +3310,95 @@ fn a_sheet_is_inspected_cleaned_and_checked_whatever_content_type_it_claims() {
     let cleaned = String::from_utf8(out_parts["xl/worksheets/sheet2.xml"].clone()).unwrap();
     assert!(!cleaned.contains("xr:uid"));
     assert!(find_finding(&inspect_bytes(&out), "ooxml_excel_revision_ids").is_none());
+}
+
+#[test]
+fn the_label_part_is_the_one_its_relationship_reaches_or_office_s_own() {
+    let label = br#"<?xml version="1.0" encoding="utf-8" standalone="yes"?><clbl:labelList xmlns:clbl="http://schemas.microsoft.com/office/2020/mipLabelMetadata"><clbl:label id="{00000000-0000-0000-0000-0000000000c1}" enabled="1" method="Standard" siteId="{00000000-0000-0000-0000-0000000000c2}" removed="0"/></clbl:labelList>"#;
+    let root_rels = |label_target: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/><Relationship Id="rId4" Type="http://schemas.microsoft.com/office/2020/02/relationships/classificationlabels" Target="{label_target}"/></Relationships>"#
+        )
+    };
+    let body = "<w:p><w:r><w:t>Body</w:t></w:r></w:p>";
+
+    // A label part its relationship reaches at another path than Office's: reported where it is,
+    // and kept.
+    let rels = root_rels("docMetadata/Labels.xml");
+    let raw = synthetic_docx(
+        body,
+        "",
+        "",
+        &[
+            ("_rels/.rels", rels.as_bytes()),
+            ("docMetadata/Labels.xml", label),
+        ],
+    );
+    let report = inspect_bytes(&raw);
+    assert_eq!(
+        find_finding(&report, "ooxml_sensitivity_label_part")
+            .expect("label part reported")
+            .location,
+        "docMetadata/Labels.xml"
+    );
+    assert!(find_finding(&report, "ooxml_unreferenced_parts").is_none());
+    let out = rewrite_and_verify(&raw, &OoxmlEditRequest::corporate_clean(false));
+    assert_eq!(read_all_zip_parts(&out).1["docMetadata/Labels.xml"], label);
+
+    // The same, with a file at Office's label path that nothing refers to: the label part is still
+    // the one the relationship reaches, so that file is one nothing uses, and it is removed.
+    let raw = synthetic_docx(
+        body,
+        "",
+        "",
+        &[
+            ("_rels/.rels", rels.as_bytes()),
+            ("docMetadata/Labels.xml", label),
+            ("docMetadata/LabelInfo.xml", label),
+        ],
+    );
+    let report = inspect_bytes(&raw);
+    assert_eq!(
+        find_finding(&report, "ooxml_sensitivity_label_part")
+            .expect("label part reported")
+            .location,
+        "docMetadata/Labels.xml"
+    );
+    let unused = find_finding(&report, "ooxml_unreferenced_parts").expect("unused parts reported");
+    assert!(
+        unused.location.contains("docMetadata/LabelInfo.xml"),
+        "{}",
+        unused.location
+    );
+    let out = rewrite_and_verify(&raw, &OoxmlEditRequest::corporate_clean(false));
+    let (names, out_parts) = read_all_zip_parts(&out);
+    assert!(!names.contains(&"docMetadata/LabelInfo.xml".to_owned()));
+    assert_eq!(out_parts["docMetadata/Labels.xml"], label);
+
+    // A label relationship whose part is missing, and a file named like a label part that nothing
+    // refers to: the package has no label part, and the file is one nothing uses.
+    let rels = root_rels("docMetadata/LabelInfo.xml");
+    let raw = synthetic_docx(
+        body,
+        "",
+        "",
+        &[
+            ("_rels/.rels", rels.as_bytes()),
+            ("word/oldLabelInfo.xml", label),
+        ],
+    );
+    let report = inspect_bytes(&raw);
+    assert!(find_finding(&report, "ooxml_sensitivity_label_part").is_none());
+    let unused = find_finding(&report, "ooxml_unreferenced_parts").expect("unused parts reported");
+    assert!(
+        unused.location.contains("word/oldLabelInfo.xml"),
+        "{}",
+        unused.location
+    );
+    let out = rewrite_and_verify(&raw, &OoxmlEditRequest::corporate_clean(false));
+    assert!(
+        !read_all_zip_parts(&out)
+            .0
+            .contains(&"word/oldLabelInfo.xml".to_owned())
+    );
 }

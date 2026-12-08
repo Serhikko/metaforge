@@ -50,7 +50,7 @@ use excel_stream::{
     read_excel_part_facts, rewrite_excel_part,
 };
 use parts::{
-    OoxmlFamily, OoxmlKind, OoxmlSupport, REL_ATTACHED_TEMPLATE_STRICT,
+    LABEL_INFO_PART, OoxmlFamily, OoxmlKind, OoxmlSupport, REL_ATTACHED_TEMPLATE_STRICT,
     REL_ATTACHED_TEMPLATE_TRANSITIONAL, REL_CORE_PROPERTIES, REL_CUSTOM_PROPERTIES_STRICT,
     REL_CUSTOM_PROPERTIES_TRANSITIONAL, REL_CUSTOM_XML_PROPS_STRICT,
     REL_CUSTOM_XML_PROPS_TRANSITIONAL, REL_CUSTOM_XML_STRICT, REL_CUSTOM_XML_TRANSITIONAL,
@@ -196,7 +196,9 @@ struct DiscoveredGraph {
     embedded_parts: Vec<String>,
     media_parts: Vec<String>,
     vba_parts: Vec<String>,
-    has_label_info_part: bool,
+    /// The sensitivity label part: the part a label relationship reaches or, when none reaches
+    /// one, Office's `docMetadata/LabelInfo.xml`. It is kept even when nothing refers to it.
+    label_info_part: Option<String>,
     unknown_rel_types: Vec<String>,
     content_types: ContentTypes,
     /// Internal relationship edges: source part archive name (`""` for the package) -> target parts.
@@ -454,9 +456,9 @@ pub fn rewrite_ooxml_stream<R: Read + Seek, W: Write + Seek>(
     }
 
     // A shared workbook's change history (Excel's legacy Track Changes) stops a clean-up before a
-    // part is read to be changed and before anything is written (only the package's relationships
-    // have been read): MetaForge does not change it, and Excel deletes it when change tracking is
-    // turned off.
+    // part is read to be changed and before anything is written (by then the archive's directory,
+    // [Content_Types].xml, the relationships and the custom XML items have been read): MetaForge
+    // does not change it, and Excel deletes it when change tracking is turned off.
     if !graph.excel_change_history_parts.is_empty() && request.conflicts_with_change_history() {
         return Err(AppError::ExcelChangeHistoryPresent);
     }
@@ -1497,7 +1499,7 @@ fn discover_graph<R: Read + Seek>(
     let mut custom_part = None;
     let mut thumbnail_parts = Vec::new();
     let mut is_digitally_signed = false;
-    let mut has_label_info_part = false;
+    let mut label_info_part: Option<String> = None;
     let mut external_rels = Vec::new();
     let mut unknown_rel_types_set: HashSet<String> = HashSet::new();
     let mut excel_sheets = Vec::new();
@@ -1536,9 +1538,6 @@ fn discover_graph<R: Read + Seek>(
             }
             if is_root && rt == REL_DIGITAL_SIGNATURE_ORIGIN {
                 is_digitally_signed = true;
-            }
-            if rt == REL_LABEL_INFO {
-                has_label_info_part = true;
             }
             let is_main_rel = is_root
                 && (rt == REL_OFFICE_DOCUMENT_TRANSITIONAL || rt == REL_OFFICE_DOCUMENT_STRICT);
@@ -1581,8 +1580,10 @@ fn discover_graph<R: Read + Seek>(
                 custom_part = Some(actual.clone());
             } else if is_root && rt == REL_THUMBNAIL {
                 thumbnail_parts.push(actual.clone());
-            } else if rt == REL_DIGITAL_SIGNATURE_ORIGIN || rt == REL_LABEL_INFO {
-                // Flags recorded above.
+            } else if rt == REL_DIGITAL_SIGNATURE_ORIGIN {
+                // Flag recorded above.
+            } else if rt == REL_LABEL_INFO {
+                label_info_part.get_or_insert_with(|| actual.clone());
             } else if is_comment_or_author_rel(rt) {
                 if rt == parts::REL_PEOPLE {
                     people_part = Some(actual.clone());
@@ -1632,14 +1633,15 @@ fn discover_graph<R: Read + Seek>(
         rels_files.insert(rels_path, rels);
     }
 
-    // Also catch digital signatures or label parts present in archive even without root rel.
+    // Also catch digital signatures, and Office's label part, present in the archive without a
+    // relationship.
     for entry in &validated.entries {
         let lower = entry.name.to_ascii_lowercase();
         if lower.starts_with("_xmlsignatures/") {
             is_digitally_signed = true;
         }
-        if lower.ends_with("labelinfo.xml") {
-            has_label_info_part = true;
+        if label_info_part.is_none() && entry.name.eq_ignore_ascii_case(LABEL_INFO_PART) {
+            label_info_part = Some(entry.name.clone());
         }
     }
 
@@ -1703,13 +1705,14 @@ fn discover_graph<R: Read + Seek>(
         .iter()
         .filter(|e| {
             let lower = e.name.to_ascii_lowercase();
-            // A sensitivity label part is kept even when nothing refers to it: MetaForge does not
-            // remove labels (O5).
+            // The sensitivity label part inspection reports is kept even when nothing refers to it:
+            // MetaForge does not remove labels (O5). Any other file nothing reaches is unused,
+            // whatever its name or folder.
             if lower.ends_with('/')
                 || lower == "[content_types].xml"
                 || lower == "_rels/.rels"
                 || reachable_lower.contains(&lower)
-                || lower.ends_with("labelinfo.xml")
+                || label_info_part.as_deref() == Some(e.name.as_str())
             {
                 return false;
             }
@@ -1760,7 +1763,7 @@ fn discover_graph<R: Read + Seek>(
         embedded_parts,
         media_parts,
         vba_parts,
-        has_label_info_part,
+        label_info_part,
         unknown_rel_types,
         content_types,
         edges,
@@ -2242,12 +2245,12 @@ fn collect_graph_and_story_findings<R: Read + Seek>(
     }
 
     // Remaining broad detectors (O5)
-    if graph.has_label_info_part {
+    if let Some(label_part) = &graph.label_info_part {
         findings.push(OoxmlFinding {
             id: "ooxml_sensitivity_label_part",
             severity: PrivacySeverity::Medium,
             action: FindingAction::DetectedOnly,
-            location: "docMetadata/LabelInfo.xml".to_owned(),
+            location: label_part.clone(),
             title: "Sensitivity label part present".to_owned(),
             explanation: "Classification label metadata is preserved to avoid breaching organisational policy."
                 .to_owned(),

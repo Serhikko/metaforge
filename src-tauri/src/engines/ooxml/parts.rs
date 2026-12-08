@@ -134,6 +134,8 @@ pub const REL_VBA_PROJECT: &str =
     "http://schemas.microsoft.com/office/2006/relationships/vbaProject";
 pub const REL_LABEL_INFO: &str =
     "http://schemas.microsoft.com/office/2020/02/relationships/classificationlabels";
+/// Where Office writes a document's sensitivity label part (matched without regard to case).
+pub const LABEL_INFO_PART: &str = "docMetadata/LabelInfo.xml";
 pub const REL_ATTACHED_TEMPLATE_TRANSITIONAL: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate";
 pub const REL_ATTACHED_TEMPLATE_STRICT: &str =
